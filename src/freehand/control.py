@@ -135,7 +135,9 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
         elif k in ("bash", "python", "apply_patch", "view_image"):
             r = e.get("result") or {}
-            args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
+            args = e["args"]
+            if "_truncated" in args:
+                args = {"code" if k == "python" else "command": args["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts")}
             if k in ("bash", "python") and r:
@@ -395,11 +397,14 @@ class Controller:
         self.journal_size = self._journal_size()
 
     def close(self) -> None:
-        self.closed = True
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            idle = not self.busy
         self.suggestions.cancel()
-        if self.busy:
-            self.interrupt()
-        else:
+        self.interrupt()
+        if idle:  # an active turn owns its worker until work() finishes
             self.agent.close_python()
 
     def watch(self) -> None:
@@ -536,6 +541,8 @@ class Controller:
             raise ControlError("The message is empty.")
         text = text or "(see the image)"
         with self.lock:
+            if self.closed:
+                raise ControlError("This session is closed.")
             if self.busy:
                 parts = [image_part(data) for _, data in images or []]
                 attachments = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
@@ -795,18 +802,17 @@ class Controller:
             shell = None if self.shell_proc is None else list(self.shell_proc)
             if self.shell_cancel is not None:
                 self.shell_cancel.set()
-        if shell is not None:
-            if shell:
-                inputs.stop_shell(shell[0])
-            return
-        with self.lock:
-            if not self.busy:
-                return
-            first = not self.stopping
-            self.stopping = True
+            # Esc targets the person's shell first. Shutdown must stop both, even during shell startup.
+            stop_turn = self.busy and (shell is None or self.closed)
+            first = stop_turn and not self.stopping
+            if stop_turn:
+                self.stopping = True
         if first:
             self.emit({"type": "stopping"})
-        self.agent.cancel()
+        if stop_turn:
+            self.agent.cancel()
+        if shell:
+            inputs.stop_shell(shell[0])
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -827,6 +833,8 @@ class Controller:
         box: list[Any] = []
         cancel = threading.Event()
         with self.lock:
+            if self.closed:
+                raise ControlError("This session is closed.")
             if self.shell_proc is not None:
                 raise ControlError("A shell command is already running. Stop it before starting another.")
             self.invalidate_suggestion()
@@ -850,7 +858,9 @@ class Controller:
         if share:
             shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
             with self.lock:
-                if self.busy:
+                if self.closed:
+                    share = False
+                elif self.busy:
                     self.agent.queue_message(shared)
                 else:
                     try:

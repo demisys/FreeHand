@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 from rich.console import Console
 
 from fakes import FakeResponses, call, say
@@ -103,3 +106,68 @@ def test_terminal_mixed_commands_and_switch(tmp_path):
     assert "Python: print('test')" in r.group_detail(r.group).plain
     app.open(session.create(tmp_path, interactive=True))
     assert proc.poll() is not None and app.agent._python is None
+
+
+def test_close_waits_for_session_sync_and_rejects_new_commands(client):
+    session.save_setting("python_repl", "stateful")
+    c = client.hub.controller(wb.create(client))
+    assert c.agent.tool_python({"code": "x = 1"}, 1).startswith("[exit 0")
+    proc = c.agent._python.proc
+    closing = threading.Event()
+
+    def close():
+        closing.set()
+        c.close()
+
+    with ThreadPoolExecutor() as pool:
+        with c.lock:  # watch owns the controller until it has adopted the external session's state
+            shutdown = pool.submit(close)
+            assert closing.wait(3)
+            assert not shutdown.done() and not c.closed
+            c.agent.load_state()
+        shutdown.result(timeout=3)
+    assert c.closed and proc.poll() is not None and c.agent._python is None
+    with pytest.raises(control.ControlError, match="closed"):
+        c.send("another message")
+    with pytest.raises(control.ControlError, match="closed"):
+        c.shell("echo never")
+
+
+def test_close_stops_both_user_shell_and_active_python_turn(client):
+    srv = FakeResponses([[call("python", 1, code="import time; time.sleep(20)")]])
+    session.save_setting("api_base", srv.url)
+    session.save_setting("python_repl", "stateful")
+    c = client.hub.controller(wb.create(client))
+    try:
+        c.send("start a long cell")
+        wait_until(lambda: c.agent._proc is not None, timeout=5, what="running Python cell")
+        python = c.agent._python.proc
+        with ThreadPoolExecutor() as pool:
+            shell = pool.submit(c.shell, "sleep 15", share=False)
+            wait_until(lambda: c.shell_proc, timeout=5, what="running user shell")
+            c.interrupt()
+            assert shell.result(timeout=4)["output"].endswith("[stopped]")
+            assert c.busy and python.poll() is None and not c.agent._cancel.is_set()
+            shell = pool.submit(c.shell, "sleep 15", share=True)
+            wait_until(lambda: c.shell_proc, timeout=5, what="second user shell")
+            c.close()
+            stopped = shell.result(timeout=4)
+            assert stopped["output"].endswith("[stopped]") and not stopped["shared"]
+            c.worker.join(4)
+            assert not c.busy and python.poll() is not None and c.agent._python is None
+    finally:
+        c.agent.cancel()
+        if c.worker:
+            c.worker.join(5)
+        srv.close()
+
+
+def test_truncated_source_in_browser_history(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    agent = control.Agent(d)
+    agent.start()
+    agent.journal("tool_call", tool="python", args='{"code":"partial')
+    agent.journal("tool_call", tool="bash", args='{"command":"partial')
+    python, bash = [e for e in control.history(d) if e["type"] == "tool"]
+    assert python["args"] == {"code": '{"code":"partial'}
+    assert bash["args"] == {"command": '{"command":"partial'}

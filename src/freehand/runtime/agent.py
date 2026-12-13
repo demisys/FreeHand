@@ -1557,9 +1557,10 @@ class Agent:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
     def close_python(self) -> None:
-        if self._python is not None:
-            self._python.close()
-            self._python = None
+        with self._cancel_lock:
+            worker, self._python = self._python, None
+        if worker is not None:
+            worker.close()
 
     def _run_python(self, args: dict[str, Any], outfile: Path, cwd: str, env: dict[str, str],
                     timeout: int) -> _python_repl.Result:
