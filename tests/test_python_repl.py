@@ -94,11 +94,19 @@ def test_bundled_cli_uses_python_on_filtered_path(tmp_path, monkeypatch, suffix)
         Worker(str(tmp_path), {"PATH": str(tmp_path / "empty")})
 
 
-@pytest.mark.parametrize("stream", ["stdout", "stderr"])
-def test_closing_stream_does_not_kill_worker_or_lose_state(worker, tmp_path, stream):
+@pytest.mark.parametrize("operation", [
+    "sys.stdout.close()",
+    "sys.stderr.close()",
+    "os.close(1); sys.stdout.close()",
+    "os.close(2); sys.stderr.close()",
+    "os.close(1); raw = sys.stdout.detach()",
+    "sys.stdout.reconfigure(write_through=False); print('pending', end=''); os.close(1)",
+])
+def test_closing_stream_does_not_kill_worker_or_lose_state(worker, tmp_path, operation):
     first = tmp_path / "first"
-    result = worker.execute(f"import sys\nx = 21\nsys.{stream}.close()", first, 5)
-    assert result.exit_code == 0 and first.read_text() == ""
+    result = worker.execute(f"import os, sys\nx = 21\n{operation}", first, 5)
+    assert result.exit_code == 0 and not result.crashed
+    assert first.read_text() == ""
     second = tmp_path / "second"
     assert worker.execute("print(x, file=sys.stderr)\nx * 2", second, 5).exit_code == 0
     assert second.read_text() == "21\n42\n"

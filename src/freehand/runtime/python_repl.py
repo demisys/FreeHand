@@ -36,13 +36,17 @@ def _execute(code: str, namespace: dict[str, Any], errors: TextIO) -> int:
         return 1
 
 
-def _restore_stream(stream: TextIO, fd: int) -> TextIO:
+def _restore_stream(stream: TextIO, fd: int, idle_fd: int) -> TextIO:
     try:
         stream.flush()
         return stream
     except (ValueError, OSError):  # close() or detach() also affects sys.__stdout__ / sys.__stderr__.
-        return io.TextIOWrapper(io.FileIO(fd, "w", closefd=False), encoding="utf-8", write_through=True,
-                                errors="backslashreplace" if fd == 2 else "strict")
+        pass
+    finally:
+        # Detach completed output from background writers and reopen a closed fd before wrapping it.
+        os.dup2(idle_fd, fd)
+    return io.TextIOWrapper(io.FileIO(fd, "w", closefd=False), encoding="utf-8", write_through=True,
+                            errors="backslashreplace" if fd == 2 else "strict")
 
 
 def _serve(channel: socket.socket) -> None:
@@ -63,12 +67,9 @@ def _serve(channel: socket.socket) -> None:
                 stdout, stderr = sys.stdout, sys.stderr
                 try:
                     rc = _execute(code, main.__dict__, log)
-                    sys.stdout = sys.__stdout__ = _restore_stream(stdout, 1)
-                    sys.stderr = sys.__stderr__ = _restore_stream(stderr, 2)
                 finally:
-                    # A background thread writing between calls must not change completed history.
-                    os.dup2(idle.fileno(), 1)
-                    os.dup2(idle.fileno(), 2)
+                    sys.stdout = sys.__stdout__ = _restore_stream(stdout, 1, idle.fileno())
+                    sys.stderr = sys.__stderr__ = _restore_stream(stderr, 2, idle.fileno())
             rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             peak = rss if sys.platform == "darwin" else rss * 1024
             channel.sendall(f"{rc} {peak}\n".encode())
