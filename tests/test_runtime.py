@@ -685,3 +685,25 @@ def test_an_edit_counts_as_viewing_images_only_when_it_adds_images_and_nothing_e
     assert mod.viewed_images(before, [before[0], *labelled[1:2], *before[2:]]) is None
     assert mod.viewed_images(before, [{"role": "user", "content": "rewritten"}, *before[1:], appended[-1]]) is None
     assert mod.viewed_images(before, [*before[1:], appended[-1]]) is None   # an item dropped as well
+
+
+def test_harbor_rejects_invalid_python_experiment_before_starting_a_trial(tmp_path, monkeypatch):
+    import runpy
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    # Exercise the real adapter without installing Harbor or creating a container.
+    class Base:
+        def __init__(self, logs_dir, model_name, *args, **kwargs):
+            self.model_name = model_name
+
+    monkeypatch.setitem(sys.modules, "harbor.agents.base", SimpleNamespace(BaseAgent=Base))
+    monkeypatch.setitem(sys.modules, "harbor.environments.base", SimpleNamespace(BaseEnvironment=object))
+    monkeypatch.setitem(sys.modules, "harbor.models.agent.context", SimpleNamespace(AgentContext=object))
+    adapter = runpy.run_path(str(Path(freehand.__file__).parent / "integrations/harbor.py"))["FreehandAgent"]
+    for invalid in ("on", True, None, "Stateful"):
+        with pytest.raises(ValueError, match="python_repl"):
+            adapter(tmp_path, python_repl=invalid)
+    for mode in ("off", "stateful", "stateless"):
+        assert adapter(tmp_path, python_repl=mode)._config()["python_repl"] == mode

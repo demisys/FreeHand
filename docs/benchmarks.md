@@ -60,8 +60,15 @@ uv run python scripts/compare-python.py jobs/pilot-a jobs/pilot-b jobs/pilot-c
 This reads `config.json`, `.state/meta.json` and `log/journal.jsonl` recursively, without calling a model or
 printing code or replies. The JSON groups sessions by mode. Use separate inputs for different models, efforts or
 task categories. Count the expected trials first: a trial without a downloaded session cannot be included.
+The script skips unreadable configuration or counters and reports the count on stderr. Invalid recorded modes
+are treated as `off`, as in the runtime. Harbor rejects invalid mode overrides before a trial starts.
 
-- `runs` counts sessions; `finished` counts normal completion (`done` or interactive `idle`), **not correctness**.
+Use fresh sessions, not forks: branches copy the original counters and journal, so including both counts shared
+history twice. Overlapping paths to the same session are counted only once. A session with a Python result that
+contradicts the final configured mode is reported under `mixed`. Changes without Python results cannot be detected.
+
+- `runs` counts sessions; `finished` counts normal completion (`done` or interactive `idle`, excluding a final
+  interrupt), **not correctness**.
   For `agent/harness` downloads, `scored` and `mean_reward` use the trial's `result.json` field
   `verifier_result.rewards.reward` or `verifier/reward.txt`. `passed` counts scores of exactly 1. For a binary
   verifier, `cost_per_pass_usd` divides total cost, including failures, by passes. It is `null` with no passes,
@@ -71,7 +78,9 @@ task categories. Count the expected trials first: a trial without a downloaded s
 - `python_runs` and `repeat_python_runs` count sessions executing Python at least once or twice. `reused_worker`
   counts calls to an existing interpreter, not proof of object reuse. `python_via_bash` counts Bash calls matching
   a Python invocation pattern, not a full shell parse. `python_source_chars` measures native source length, not
-  model tokens. `peak_worker_bytes` is the largest worker peak RSS reported by a completed cell, not a sum.
+  model tokens. These source measures use calls with a recorded result, excluding blocked or rejected requests.
+  Legacy truncated arguments may only have a prefix available. `peak_worker_bytes` is the largest worker peak RSS
+  reported by a completed cell, not a sum. Zero means no reading (including missing `/proc` on Linux).
 - `tool_errors` counts nonzero exits, timeouts, crashes and recorded tool exceptions. Inspect `timeouts`, Python
   `resets` and `crashes` separately. Review traces for actual recovery attempts, reused objects and stale-state
   mistakes: e.g. a successful test against an old import can look like a normal call.

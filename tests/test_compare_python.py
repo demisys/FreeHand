@@ -85,3 +85,46 @@ def test_unreadable_rewards_leave_only_those_trials_unscored(tmp_path):
     results = json.loads(report.stdout)["stateful"]
     assert results["runs"] == 5 and results["scored"] == results["passed"] == 1
     assert results["mean_reward"] == 1 and results["cost_per_pass_usd"] is None
+
+
+def test_partial_trials_do_not_abort_report_or_expose_contents(tmp_path):
+    for i, path in enumerate(("config.json", ".state/meta.json")):
+        session = record(tmp_path / str(i), "off")
+        (session / path).write_text('{"incomplete":')
+    session = record(tmp_path / "good", "off")
+    (session / "config.json").write_text('{"python_repl":null}')
+    (session / "log/journal.jsonl").write_bytes(b'{"kind":"tool_error"}\n{"cut":"\xf0')
+    (tmp_path / "good/result.json").write_text(json.dumps({"verifier_result": {"rewards": {"reward": 10**400}}}))
+    report = compare(tmp_path)
+    assert report.returncode == 0 and "Skipped 2" in report.stderr
+    assert "incomplete" not in report.stderr
+    baseline = json.loads(report.stdout)["off"]
+    assert baseline["scored"] == 0 and baseline["tool_errors"] == baseline["runs"] == 1
+
+
+def test_interrupted_runs_and_mixed_modes_do_not_pollute_completion_rate(tmp_path):
+    for name in ("interrupted", "resumed", "mixed"):
+        session = record(tmp_path / name, "stateful")
+        (session / ".state/meta.json").write_text('{"status":"idle"}')
+        events = [{"kind": "interrupt"}, {"kind": "changes"}]
+        if name == "resumed":
+            events.append({"kind": "assistant", "text": "done"})
+        if name == "mixed":
+            events.insert(0, {"kind": "tool_result", "tool": "python", "mode": "stateless"})
+        (session / "log/journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    groups = json.loads(compare(tmp_path).stdout)
+    assert groups["stateful"]["runs"] == 2 and groups["stateful"]["finished"] == 1
+    assert groups["mixed"]["runs"] == 1 and not groups["mixed"]["finished"]
+
+
+def test_only_result_backed_source_is_counted_including_legacy_commands(tmp_path):
+    session = record(tmp_path / "one", "stateful")
+    events = [{"kind": "tool_call", "tool": "python", "args": '{"code":"blocked"}'},
+              {"kind": "tool_call", "tool": "python", "args": '{"code":"123"}'},
+              {"kind": "tool_result", "tool": "python", "peak_bytes": 50},
+              {"kind": "tool_call", "tool": "bash", "args": '{"command": "uv run python3 -c '},
+              {"kind": "tool_result", "tool": "bash", "exit_code": 0},
+              {"kind": "tool_call", "tool": "bash", "args": '{"command":"python"}'}]
+    (session / "log/journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    group = json.loads(compare(tmp_path).stdout)["stateful"]
+    assert group["python_source_chars"] == 3 and group["python_via_bash"] == 1

@@ -5,17 +5,25 @@ import argparse
 import json
 import math
 import re
+import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean
 
-from freehand.export import journal
+from freehand import export
 
 
 # A proxy for shell use, not a shell parser: also catch `uv run python` and paths to a venv.
 PYTHON = re.compile(r"(?:^|[\s/;|&(])python(?:3(?:\.\d+)?)?(?=$|[\s<;|&)])")
 TOTALS = ("turn", "model_calls", "tool_calls", "bash_calls", "python_calls", "elapsed_s", "input_tokens",
           "cached_tokens", "output_tokens")
+
+
+def finite(value: object) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def reward(session: Path) -> float | None:
@@ -29,7 +37,7 @@ def reward(session: Path) -> float | None:
     except (OSError, ValueError, KeyError, TypeError):
         pass
     else:
-        if isinstance(value, (int, float)) and math.isfinite(value):
+        if finite(value):
             return float(value)
     try:
         value = float((trial / "verifier" / "reward.txt").read_text(encoding="utf-8"))
@@ -38,45 +46,69 @@ def reward(session: Path) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def summarize(sessions: list[Path]) -> dict:
-    stats = Counter(finished=0, python_runs=0, repeat_python_runs=0, python_via_bash=0, python_source_chars=0,
-                    tool_errors=0, timeouts=0, reused_worker=0, resets=0, crashes=0, peak_worker_bytes=0)
+def read_run(session: Path) -> tuple[str, Counter, float | None, float | None]:
+    config = json.loads((session / "config.json").read_text(encoding="utf-8"))
+    meta = json.loads((session / ".state/meta.json").read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or not isinstance(meta, dict):
+        raise ValueError("invalid session settings or counters")
+    mode = config.get("python_repl")
+    if mode not in ("stateful", "stateless"):
+        mode = "off"  # matches the runtime for old sessions and invalid settings
+    stats = Counter({k: meta.get(k, 0) for k in TOTALS})
+    if not all(finite(value) for value in stats.values()):
+        raise ValueError("invalid session counters")
+    stats.update(python_runs=int(stats["python_calls"] > 0), repeat_python_runs=int(stats["python_calls"] > 1),
+                 python_via_bash=0, python_source_chars=0, tool_errors=0, timeouts=0, reused_worker=0, resets=0,
+                 crashes=0, peak_worker_bytes=0)
+    interrupted = False
+    pending = {}
+    for event in export.journal(session):
+        kind = event.get("kind")
+        if kind in ("interrupt", "assistant", "finish", "turn_end"):
+            interrupted = kind == "interrupt" or event.get("status") == "interrupted"
+            pending = {}
+        elif kind == "tool_call":
+            pending = event
+        elif kind == "tool_error":
+            stats["tool_errors"] += 1
+            pending = {}
+        elif kind == "tool_result":
+            # A call alone may have been rejected by argument checks or a policy hook.
+            tool = event.get("tool")
+            raw = pending.get("args") if pending.get("tool") == tool else None
+            args = export._args(raw) if isinstance(raw, str) else {}
+            pending = {}
+            stats["tool_errors"] += bool(event.get("exit_code") or event.get("killed") or event.get("crashed"))
+            stats["timeouts"] += bool(event.get("killed"))
+            if tool == "bash" and PYTHON.search(str(args.get("command", ""))):
+                stats["python_via_bash"] += 1
+            if tool == "python":
+                if event.get("mode", mode) != mode:
+                    mode = "mixed"  # don't charge earlier calls to a setting selected later
+                if isinstance(args.get("code"), str):
+                    stats["python_source_chars"] += len(args["code"])
+                stats["reused_worker"] += bool(event.get("reused_worker"))
+                stats["resets"] += bool(event.get("reset"))
+                stats["crashes"] += bool(event.get("crashed"))
+                if finite(event.get("peak_bytes")):
+                    stats["peak_worker_bytes"] = max(stats["peak_worker_bytes"], event["peak_bytes"])
+    stats["finished"] = int(meta.get("status") in ("done", "idle") and not interrupted)
+    cost = meta.get("cost_usd") if meta.get("cost_known", True) else None
+    return mode, stats, reward(session), cost if finite(cost) else None
+
+
+def summarize(runs: list[tuple[Counter, float | None, float | None]]) -> dict:
+    stats = Counter()
     scores, costs = [], []
-    for session in sessions:
-        meta = json.loads((session / ".state/meta.json").read_text(encoding="utf-8"))
-        stats.update({k: meta.get(k, 0) for k in TOTALS})
-        stats["finished"] += meta.get("status") in ("done", "idle")
-        stats["python_runs"] += meta.get("python_calls", 0) > 0
-        stats["repeat_python_runs"] += meta.get("python_calls", 0) > 1
-        if meta.get("cost_known", True) and meta.get("cost_usd") is not None:
-            costs.append(meta["cost_usd"])
-        score = reward(session)
+    for counts, score, cost in runs:
+        peak = max(stats["peak_worker_bytes"], counts["peak_worker_bytes"])
+        stats.update(counts)
+        stats["peak_worker_bytes"] = peak
         if score is not None:
             scores.append(score)
-        for event in journal(session):
-            kind = event.get("kind")
-            if kind == "tool_call":
-                try:
-                    args = json.loads(event.get("args") or "{}")
-                except (TypeError, ValueError):   # older journals may have truncated the arguments
-                    continue
-                if not isinstance(args, dict):
-                    continue
-                if event.get("tool") == "bash" and PYTHON.search(str(args.get("command", ""))):
-                    stats["python_via_bash"] += 1
-                if event.get("tool") == "python" and isinstance(args.get("code"), str):
-                    stats["python_source_chars"] += len(args["code"])
-            elif kind == "tool_error":
-                stats["tool_errors"] += 1
-            elif kind == "tool_result":
-                stats["tool_errors"] += bool(event.get("exit_code") or event.get("killed") or event.get("crashed"))
-                stats["timeouts"] += bool(event.get("killed"))
-                if event.get("tool") == "python":
-                    stats["reused_worker"] += bool(event.get("reused_worker"))
-                    stats["resets"] += bool(event.get("reset"))
-                    stats["crashes"] += bool(event.get("crashed"))
-                    stats["peak_worker_bytes"] = max(stats["peak_worker_bytes"], event.get("peak_bytes", 0))
-    n = len(sessions)
+        if cost is not None:
+            costs.append(cost)
+    n = len(runs)
     passed = scores.count(1)
     cost = round(sum(costs), 6) if len(costs) == n else None
     stats["elapsed_s"] = round(stats["elapsed_s"], 1)
@@ -91,6 +123,7 @@ def main() -> None:
     args = parser.parse_args()
     groups = defaultdict(list)
     seen = set()
+    skipped = 0
     for root in args.roots:
         found = False
         for path in root.rglob(".state/meta.json"):
@@ -101,14 +134,19 @@ def main() -> None:
             if session in seen:
                 continue
             seen.add(session)
-            config = json.loads((session / "config.json").read_text(encoding="utf-8"))
-            mode = config.get("python_repl", "off")
-            if mode not in ("off", "stateful", "stateless"):
-                parser.error("invalid python_repl setting in a recorded session")
-            groups[mode].append(session)
+            try:
+                mode, counts, score, cost = read_run(session)
+            except (ValueError, OSError):
+                skipped += 1
+                continue
+            groups[mode].append((counts, score, cost))
         if not found:
             parser.error(f"no Freehand sessions found under {root}")
-    print(json.dumps({mode: summarize(sessions) for mode, sessions in groups.items()}, indent=2, sort_keys=True))
+    if skipped:
+        print(f"Skipped {skipped} unreadable session(s).", file=sys.stderr)
+    if not groups:
+        parser.error("no readable Freehand sessions")
+    print(json.dumps({mode: summarize(runs) for mode, runs in groups.items()}, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
