@@ -1,7 +1,8 @@
 # Browser and desktop interface
 
-The browser and desktop share the same interface. These controls are for the person using Freehand; they do not
-add model tools, change messages, or introduce automatic agent workflows.
+The browser and desktop share the same interface. Bash is the only model tool by default. To add the
+[experimental Python tool](config.md#experimental-python-tool) to new conversations, choose **Settings → General →
+Commands and network → Python tool**. Undo, Revert, Put back and rewind discard live Python variables.
 
 ## Composer and appearance
 
@@ -86,15 +87,15 @@ add model tools, change messages, or introduce automatic agent workflows.
 - While the model works, its Working line stays at the foot of the turn and what it says comes in above it, the
   words at an even pace; when the turn ends, that folds into the line, which heads the turn as Worked for…, and
   the answer glides into place under it.
-- When **Settings → General → Progress updates** is enabled, bash requires a brief description, shown as the
-  running status instead of Working and in Activity. It does not depend on reasoning summaries; the command and
+- Bash commands and Python cells take a brief description, shown as the running status instead of Working and in
+  Activity. It does not depend on reasoning summaries; the command and
   output are still available by expanding the work. The latest description stays through subsequent model calls,
   until another description or the turn ends; turns without descriptions keep the usual fallback.
 - Web and desktop do not display intermediate reasoning summaries, either live or in historical work. Work uses
-  bash descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
+  tool descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
   the terminal's `/thinking` setting remains independent.
-- Inside expanded work, each bash step uses its description as its title when available. Open the step to inspect
-  the complete original command and its output. Described steps start collapsed, including while running; failed
+- Inside expanded work, each Bash or Python step uses its description as the title. Open the step to inspect
+  the original command or code and its output. Described steps start collapsed, including while running; failed
   steps still open automatically. Older steps without descriptions continue to show the command as their title.
 - Work does not show “Ran X commands” group headers or command totals after Working/Worked. Opening a turn
   goes directly to the readable steps; elapsed time remains visible.

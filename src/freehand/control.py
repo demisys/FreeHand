@@ -57,8 +57,11 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         line = description or next((ln.strip() for ln in source.splitlines() if ln.strip()), "")
         if description:
             label = {"label": description}
-        return ({"kind": "command", "text": line[:160], **label} if event.get("name") in ("bash", "python")
-                else {"kind": "tool", "text": str(event.get("name") or ""), **label})
+        if event.get("name") == "python":
+            return {"kind": "command", "tool": "python", "text": line[:160], **label}
+        if event.get("name") == "bash":
+            return {"kind": "command", "text": line[:160], **label}
+        return {"kind": "tool", "text": str(event.get("name") or ""), **label}
     if kind == "retry":
         return {"kind": "retrying", **label}
     if kind == "compaction_start":
@@ -142,11 +145,8 @@ def history(d: Path) -> list[dict[str, Any]]:
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts")}
             if k in ("bash", "python") and r:
-                took = f"{float(r.get('duration_s') or 0):.1f}s"
-                ok = r.get("exit_code") == 0 and not r.get("killed")
-                entry.update(output=clip(export.command_output(e).rstrip("\n")), ok=ok,
-                             status=(f"killed after {took}" if r.get("killed") else took if ok
-                                     else f"{export.command_status(r)} · {took}"))
+                _, ok, status = ui.bash_parts(export.command_tail(r))
+                entry.update(output=clip(export.command_output(e).rstrip("\n")), ok=ok, status=status)
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
             out.append(entry)
@@ -177,19 +177,17 @@ def item_summary(item: Any) -> dict[str, Any]:
             texts.append(content)
         for b in blocks:
             if isinstance(b, dict):
-                source = export.command_source(b.get("name", ""), b.get("input") or {})
+                args = b.get("input")
+                source = export.command_source(b.get("name", ""), args) if isinstance(args, dict) else ""
                 texts.append(str(b.get("text") or b.get("content") or source))
         texts.append(str(item.get("output") or ""))
         texts += [str(part.get("text") or "") for part in item.get("summary") or [] if isinstance(part, dict)]
-        if typ == "function_call":
-            try:
-                args = json.loads(item.get("arguments") or "{}")
-                source = export.command_source(item.get("name", ""), args) if isinstance(args, dict) else ""
-                texts.append(str(source or item.get("arguments")))
-            except ValueError:
-                texts.append(str(item.get("arguments")))
-        for call in item.get("tool_calls") or []:
-            texts.append(str((call.get("function") or {}).get("arguments") or ""))
+        functions = [item] if typ == "function_call" else []
+        functions.extend(c.get("function") for c in item.get("tool_calls") or [] if isinstance(c, dict))
+        for function in functions:
+            if isinstance(function, dict):
+                raw = str(function.get("arguments") or "")
+                texts.append(export.command_source(function.get("name", ""), export._args(raw)) or raw)
     images = json.dumps(item).count('"input_image"') + json.dumps(item).count('"image"') if size < 5_000_000 else 0
     preview = " ".join(" ".join(t for t in texts if t).split())[:160]
     if kind == "user" and preview.startswith("[harness]"):
@@ -481,7 +479,10 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] in ("bash", "python"):
                 output, ok, status = ui.bash_parts(output)
-            self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+            event = {"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status}
+            if data["name"] == "python" and status not in ("not run", "stopped"):
+                event["reset"] = data["args"].get("reset") is True
+            self.emit(event)
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
@@ -701,15 +702,14 @@ class Controller:
 
     def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = text, len(self.agent.items), time.time()
+        asked, checkpoint = text, session.message_checkpoint(self.agent, text)
         snap: dict[str, Any] = {}
         self._turn_tools = 0
 
         def record(commit: str | None) -> None:
             snap["commit"] = commit
             with self.lock:
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
+                self.save_messages(self.messages() + [{**checkpoint, "commit": commit}])
         # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
         ready = self.snaps.checkpoint_async(asked.splitlines()[0][:80], record)
         self._last_snap = ready
@@ -1016,6 +1016,7 @@ class Controller:
                 raise ControlError(f"The files could not be restored: {exc}") from None
         if talk and cut is not None:
             with self.lock:
+                session.rewind_state(self.agent.meta, record)
                 self.agent.items = self.agent.items[:cut]
                 self.agent.save_transcript()
                 self.agent.journal("rewind", users=n)
@@ -1089,6 +1090,8 @@ class Controller:
         session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
+        if n + 1 < len(shown):
+            session.rewind_state(meta, record)
         session._atomic_write_json(d / ".state" / "meta.json", meta)
         copy = Agent(d)                                    # writes the transcript with its hash and last good copy
         copy.log_to_stderr = False

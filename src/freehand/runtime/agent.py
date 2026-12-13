@@ -299,12 +299,14 @@ def tool_specs(user: str = "root", python_repl: str = "off") -> list[dict[str, A
     params["required"].append("description")
     if python_repl in ("stateful", "stateless"):
         lifetime = ("Variables and imports persist across calls in this live session, including after exceptions. "
-                    "Reset, timeout, interruption, crash, rewind or restart discards the interpreter."
+                    "Reset, timeout, interruption, crash, rewind, undo, file restore, terminal session switch or "
+                    "restart discards the interpreter."
                     if python_repl == "stateful" else "Each call starts a fresh interpreter.")
         specs.append({
             "type": "function", "name": "python",
             "description": (f"Run Python 3 as {user}, initially in the configured workdir. Returns combined stdout and "
-                            f"stderr and displays the last expression unless it is None. {lifetime}"),
+                            f"stderr and displays the last expression unless it is None. {lifetime} "
+                            "Processes left in the interpreter's process group are stopped when it closes."),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -395,6 +397,20 @@ NO_RESULT = "[harness] this tool call has no result: the agent process stopped b
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
                       r"must be followed by tool messages responding to each|number of function response parts|"
                       r"not the same number of function calls and responses", re.I)
+
+
+def command_tail(result: dict[str, Any]) -> str:
+    """The same exit and state-loss details in the live result and replayed history."""
+    rc = result.get("exit_code")
+    persistent = result.get("mode") == "stateful"
+    if result.get("crashed"):
+        lost = "; state discarded" if persistent else ""
+        return f"[Python interpreter crashed (exit {rc}){lost}]"
+    if result.get("killed"):
+        lost = "; Python state discarded" if persistent else ""
+        limit = result.get("timeout_s", result.get("duration_s"))
+        return f"[killed after {limit}s timeout{lost}]"
+    return f"[exit {rc}, {float(result.get('duration_s') or 0):.1f}s]"
 
 
 def invalid_arguments(name: str | None, args: Any) -> str | None:
@@ -1000,8 +1016,9 @@ class Agent:
 
     def flush_notes(self) -> None:
         # The transcript can survive a restart or rewind. Its interpreter cannot.
-        if self.meta.get("python_state") and self._python is None and self.cfg.get("python_repl") == "stateful":
-            self.notes.append("[harness] Python interpreter state was discarded. The next Python call starts fresh.")
+        if self.meta.get("python_state") and self._python is None:
+            next_call = "" if self.cfg.get("python_repl") == "off" else " The next Python call starts fresh."
+            self.notes.append("[harness] Python interpreter state was discarded." + next_call)
             self.meta["python_state"] = False
         if self.notes:
             self.append_note("\n".join(self.notes))
@@ -1703,15 +1720,14 @@ class Agent:
         text = text[len(prefix):] if text.startswith(prefix) else text
         counter = f"{name}_calls"
         self.meta[counter] = self.meta.get(counter, 0) + 1
-        self.journal("tool_result", tool=name, exit_code=rc, killed=killed, duration_s=round(dur, 1),
-                     chars=len(text), output=str(outfile), **details)
+        details.update(exit_code=rc, killed=killed, duration_s=round(dur, 1))
+        if name == "python":
+            details["output_bytes"] = size  # inherited descriptors may still append after this call returns
+        if killed:
+            details["timeout_s"] = timeout
+        self.journal("tool_result", tool=name, chars=len(text), output=str(outfile), **details)
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
-        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
-        if details.get("crashed"):
-            lost = "; state discarded" if details["mode"] == "stateful" else ""
-            tail = f"[Python interpreter crashed (exit {rc}){lost}]"
-        elif details.get("mode") == "stateful" and killed:
-            tail = f"[killed after {timeout}s timeout; Python state discarded]"
+        tail = command_tail(details)
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     @contextlib.contextmanager

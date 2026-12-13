@@ -967,7 +967,8 @@
           // thinks between steps; a command only when its step has none, as the conversation shows it
           const d = s.doing, raw = d?.kind === "command" && !d.label;
           now.className = "act-now" + (raw ? " cmd" : "");
-          now.replaceChildren(...(raw ? [icon("prompt"), el("code", "", d.text)]
+          const prompt = d?.tool === "python" ? el("span", "", "Python:") : icon("prompt");
+          now.replaceChildren(...(raw ? [prompt, el("code", "", d.text)]
             : [el("span", "shimmer", d?.label || doingText(d))]));
           now.title = raw ? d.text : d?.label || "";
           card.dataset.since = String(s.since || s.updated);
@@ -1908,8 +1909,9 @@
       };
       let network = values.unbounded_connection_retries ?? true;
       const title = tr("Python tool (experimental)", "Python 工具（实验性）");
+      const mode = ["stateful", "stateless"].includes(values.python_repl) ? values.python_repl : "off";
       const python = select([["off", tr("Off", "关闭")], ["stateful", tr("Stateful", "保留状态")],
-        ["stateless", tr("Stateless", "无状态")]], values.python_repl || "off");
+        ["stateless", tr("Stateless", "无状态")]], mode);
       python.setAttribute("aria-label", title);
       const policy = field(tr("Shell environment policy", "Shell 环境策略"), values.shell_environment_policy
         ? JSON.stringify(values.shell_environment_policy, null, 2) : "", "textarea");

@@ -120,7 +120,8 @@
     "No projects yet": "还没有项目",
     "Give the model a freehand!": "放手让模型去做！",
     "Connect a model": "连接模型",
-    "One loop, one bash tool, and a transcript the model edits itself.": "一个循环，一个 bash 工具，一份模型自己编辑的记录。",
+    "One loop, Bash and optional Python, and a transcript the model edits itself.":
+      "一个循环，Bash 和可选的 Python，以及一份模型自己编辑的记录。",
     "Work in": "工作于",
     "Keys and commands": "快捷键与命令",
     "Revert this file…": "还原此文件…",

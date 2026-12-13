@@ -153,7 +153,7 @@ the `/` menu. It sends a message as you would type it; Freehand's own commands k
 
 ## MCP servers
 
-Freehand gives the model one tool, bash, and MCP does not change that: a server is reached with a command.
+MCP servers are reached through Bash, not added as model tools. This also applies when Python is enabled.
 
 ```bash
 freehand mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/notes   # a server started as a process
@@ -324,8 +324,8 @@ What still keeps a mistake small:
 - **Environment.** `shell_environment_policy` in `config.json` keeps variables out of commands, for example
   `{"ignore_default_excludes": false}` to leave out every `*KEY*`, `*SECRET*` and `*TOKEN*` variable
   ([config.md](config.md)).
-- **Hooks.** A `pre_bash` hook in `config.json` sees every command first and can refuse it, which is where a policy
-  of your own goes (for example, no `git push`).
+- **Hooks.** A `pre_bash` hook can refuse a command or a whole [Python cell](config.md#experimental-python-tool).
+  It cannot inspect each operation inside the command or cell.
 
 See the [security model](security.md).
 

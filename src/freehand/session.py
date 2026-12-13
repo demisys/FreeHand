@@ -23,7 +23,7 @@ except ImportError:
 
 from freehand import modelmetadata
 from freehand.runtime import auth, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -692,6 +692,19 @@ def find(prefix: str) -> Path | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def message_checkpoint(agent: Agent, text: str) -> dict[str, Any]:
+    # Save before submit() adds the discard notice. A second rewind can cut that notice out again.
+    record = {"items": len(agent.items), "text": text[:4000], "time": time.time()}
+    if agent.meta.get("python_state"):
+        record["python_state"] = True
+    return record
+
+
+def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None) -> None:
+    if "python_state" in meta:
+        meta["python_state"] = bool(record and record.get("python_state"))
+
+
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
          rewind_users: int | None = None) -> Path:
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
@@ -700,7 +713,6 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
     import shutil
 
-    from freehand.runtime.agent import Agent
     if items is None:
         items = _transcript_items(d)
     src = info(d)
@@ -852,15 +864,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     open_console = False
     from freehand import export
     known = export._known_calls(d)
-    try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    for raw in lines:
-        try:
-            ev = json.loads(raw)
-        except ValueError:
-            continue
+    args: dict[str, Any] = {}
+    for ev in export.journal(d):
         kind = ev.get("kind")
         if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
             out += [fence, ""]
@@ -875,11 +880,9 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
         elif kind == "tool_call":
             args = export._args(str(ev.get("args") or ""), known)
             if ev.get("tool") == "bash":
-                out += [f"{fence}console", f"$ {args.get('command', '')}"]
+                out += [f"{fence}console", "$ " + export.command_source("bash", args)]
                 open_console = True
             elif ev.get("tool") == "python":
-                if args.get("reset"):
-                    out += ["**Reset Python**", ""]
                 out += [f"{fence}python", export.command_source("python", args), fence, ""]
             elif ev.get("tool") == "apply_patch":
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
@@ -888,13 +891,11 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
         elif kind == "tool_result" and ev.get("tool") in ("bash", "python"):
+            if ev.get("tool") == "python" and ev.get("reset") is True:
+                out += ["**Reset Python**", ""]
             if not open_console:
                 out += [f"{fence}console"]
-            text = ""
-            try:
-                text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
-            except (OSError, ValueError):
-                pass
+            text = export.command_output({"result": ev, "args": args})
             body = text.rstrip("\n").splitlines()
             if len(body) > max_output_lines:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]

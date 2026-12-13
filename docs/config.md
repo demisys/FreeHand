@@ -362,27 +362,45 @@ Commands and network → Python tool (experimental)** in the browser or desktop 
 | `"stateful"` | Bash and Python; imports and variables persist between calls and messages in a live session |
 | `"stateless"` | The same two tools, but a fresh interpreter for every Python call |
 
-Python starts lazily in the session working directory. It uses `python3` on the filtered `PATH` (Python 3.9 or
-later), falling back to Freehand's own Python if available. The bundled desktop app needs a separate `python3`.
+Python starts on the first call in the session working directory. It uses `python3` (3.9 or later) on the
+filtered `PATH`, not the login shell's `PATH`. Relative entries are resolved from the working directory.
+If no `python3` is found, the CLI can use its own Python. The bundled desktop app needs a separate `python3`.
+A broken launcher or unsupported interpreter reports an error instead of silently switching environments.
 Packages must be installed for that interpreter. Activating a virtual environment in a Bash call does not change it.
 
 A call takes `code` and a user-facing `description`, with optional `timeout_s` and `reset`. The result combines
 stdout and stderr, displays the final expression unless it is `None`, and reports the exit status. Like Bash, it
 uses `bash_timeout_s` (120 seconds by default) and `tool_output_max_chars` (40,000 by default). Full output is saved
-in the session's `log/outputs/` directory. Standard input is closed. Code, output and exceptions can appear in
-history and exports; don't put secrets in them.
+in the session's `log/outputs/` directory. Standard input is unavailable. Code, output and exceptions can appear
+in history and exports; don't put secrets in them.
 
-In stateful mode, a Python exception does **not** roll back earlier statements. The interpreter also remembers
-changes to its working directory, environment and module cache. Editing a file on disk does not reload an imported
-module. `reset: true` starts clean **before** executing the cell; use an empty `code` string to just reset.
-Resetting Python does not undo file changes. A timeout, interruption of an executing cell, or crash discards the
-worker. Rewinding, undoing file changes, branching or reopening after a restart does not restore Python objects.
-Interpreter state is never serialized. A branch starts fresh without clearing the original session's variables.
+#### What persists
 
-The worker runs in a separate process, **not a sandbox**. It has the same user permissions as Bash and inherits
-`shell_environment_policy` at startup. In sessions with command hooks, `pre_bash` and `post_bash` see an equivalent
-shell-quoted `python3 -c …` for each cell. The code runs directly in Python, not through a shell. A rejected call
-does not run or reset the interpreter. See [comparing Python modes](benchmarks.md#python-tool).
+In stateful mode, an exception does **not** roll back earlier statements. The interpreter remembers imports, its
+working directory and its environment. Editing a module, including through the Git panel, does not reload it.
+If a directory was removed and recreated or imports are stale, `reset: true` starts clean **before** executing the
+cell. Use an empty `code` string to just reset. Resetting does not undo file changes.
+
+- A timeout, interrupt during a cell, or crash discards the worker. A restart, rewind, Undo, Revert or Put back
+  also starts the next cell fresh. Python objects are never serialized.
+- A browser branch gets a new interpreter; the original live conversation keeps its own. Switching terminal
+  sessions (`/fork`, `/new`, `/resume`) closes the old interpreter. Using the same session from another Freehand
+  process does not transfer its variables; resyncing the history also discards the old interpreter.
+- Normal closure gives Python one second to flush writes and run exit handlers. A hang, timeout or cancellation
+  can prevent cleanup. Close files explicitly before reading them elsewhere. Processes still in the worker's
+  process group are killed on closure, including ones started by earlier cells.
+- Finish background work within the cell: thread output can appear during a later call. A child can append to
+  the raw log after completion, but replay stops at the recorded byte count. With `spawn` or `forkserver`, use
+  functions from importable modules, not functions defined inside a cell. Avoid repurposing stdout/stderr file
+  descriptors or replacing standard-library internals. A logging handler attached to a closed stream stays broken.
+
+#### Permissions and hooks
+
+The worker is a separate process, **not a sandbox**. It has the same user permissions as Bash and inherits
+`shell_environment_policy` at startup. In sessions with command hooks, `pre_bash` and `post_bash` see a
+shell-quoted `python3 -c …` representation of each cell. Code runs directly in Python. A rejected call does not
+run or reset the interpreter. A hook sees the source, not each action within the cell: shell patterns cannot
+enforce restrictions on Python operations or subprocesses. See [comparing Python modes](benchmarks.md#python-tool).
 
 ### Commands, trust and hooks
 

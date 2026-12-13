@@ -126,3 +126,12 @@ def test_python_source_and_reset_with_output_on_live_and_replayed_steps(page):
         assert page.eval(f"{STEP}.querySelector('[aria-label=\"Python code\"]').textContent") == args["code"]
         assert page.eval(f"{STEP}.querySelector('.raw-command').children.length") == 0
         assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == "42"
+
+
+def test_rejected_python_reset_uses_first_source_line_not_a_reset_title(page):
+    args = {"code": "\n\n  first()\nsecond()", "reset": True}
+    step = {"type": "tool_start", "name": "python", "args": args}
+    page.eval("setState({busy:true,model:'fake',project:null}); show({type:'user',text:'Go',n:0}); "
+              f"show({json.dumps(step)}); show({{type:'tool_end',ok:false,status:'not run',output:'blocked'}})")
+    assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python: first()"
+    assert page.eval(f"{STEP}.querySelector('.raw-command').textContent") == args["code"]

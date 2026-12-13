@@ -320,6 +320,9 @@ def test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo(clien
         assert page.eval("document.querySelector('.act-stop').getAttribute('aria-label')") == "Stop"
         page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 1, "y": 1})
         page.wait_for("getComputedStyle(document.querySelector('.act-stop')).opacity === '0'")
+        c.emit({"type": "tool_start", "name": "python", "args": {"code": "\n x = 21\nx * 2"}})
+        page.wait_for("document.querySelector('.act-now.cmd code')?.textContent === 'x = 21'")
+        assert page.eval("document.querySelector('.act-now.cmd').textContent.startsWith('Python:')")
         # a described step says what the conversation says, and keeps saying it while the model thinks after it
         c.emit({"type": "tool_start", "name": "bash", "args": {"command": "ls", "description": "List the brand icons"}})
         c.emit({"type": "tool_end", "name": "bash", "ok": True})

@@ -872,6 +872,12 @@ function liveLabel() {
   return view.state?.stopping ? "Stopping…" : liveDescription() || "Working";
 }
 
+function pythonTitle(args, reset) {
+  const label = reset ? (document.documentElement.lang === "zh-CN" ? "Python · 重置" : "Python · reset") : "Python";
+  const title = toolDescription(args) || String(args.code ?? "").trim().split("\n", 1)[0].slice(0, 160);
+  return title ? `${label}: ${title}` : label;
+}
+
 function addTool(name, args) {
   const box = step("tool", "running");
   const run = box.parentNode;
@@ -882,8 +888,7 @@ function addTool(name, args) {
   const summary = el("summary");
   const python = name === "python";
   const command = String((python ? args.code : args.command) ?? "");
-  const label = args.reset === true ? "Python · reset" : "Python";
-  const description = python ? label + (toolDescription(args) ? `: ${toolDescription(args)}` : "")
+  const description = python ? pythonTitle(args, false)
     : name === "bash" ? toolDescription(args) : "";
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
@@ -906,12 +911,17 @@ function addTool(name, args) {
   output.setAttribute("aria-label", "Command output");
   box.append(output);
   box.open = !description;
-  return { box, output, status, args, command: command || name, started: Date.now(), live: "" };
+  return { box, output, status, args, name, command: command || name, started: Date.now(), live: "" };
 }
 
 function endTool(tool, data) {
   tool.box.classList.remove("running");
   const stopped = data.status === "stopped";
+  if (tool.name === "python" && tool.args.reset === true && (data.ok || data.done || data.reset)) {
+    const title = pythonTitle(tool.args, true);
+    tool.box.querySelector(".cmd").textContent = title;
+    tool.box.dataset.description = tool.box.querySelector("summary").title = title;
+  }
   tool.box.classList.toggle("stopped", stopped);
   tool.box.classList.toggle("failed", data.ok === false && !stopped);
   tool.status.textContent = data.status || "";
@@ -5764,7 +5774,7 @@ async function openSettings(tab = null, adding = null) {
         mark.alt = "";
         const words = el("div");
         words.append(el("b", "", `Freehand ${data.version}`),
-                     el("span", "", "One loop, one bash tool, and a transcript the model edits itself."));
+                     el("span", "", "One loop, Bash and optional Python, and a transcript the model edits itself."));
         hero.append(mark, words);
         pane.append(hero, el("h3", "", "Where things are"));
         for (const [label, path] of [["Settings", data.paths.config], ["Conversations", data.paths.sessions]]) {

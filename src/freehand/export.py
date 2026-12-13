@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import __version__, session
-from freehand.runtime.agent import image_mime
+from freehand.runtime.agent import command_tail, image_mime
 
 MAX_OUTPUT_LINES = 400
 
@@ -95,6 +95,9 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
     refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
     out: list[dict[str, Any]] = []
     for e in _timeline(d):
+        if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
+            # Requests blocked by a hook, validation or interruption did not confirm a reset.
+            e["args"].pop("reset", None)
         if e["kind"] != "rewind":
             out.append(e)
             continue
@@ -171,8 +174,8 @@ def command_source(name: str, args: dict[str, Any]) -> str:
 
 
 def command_status(result: dict[str, Any]) -> str:
-    if result.get("crashed"):
-        return "interpreter crashed"
+    if result.get("crashed") or (result.get("killed") and result.get("tool") == "python"):
+        return command_tail(result)[1:-1]
     return "killed (timeout)" if result.get("killed") else f"exit {result.get('exit_code')}"
 
 
@@ -180,7 +183,13 @@ def command_output(entry: dict[str, Any]) -> str:
     """The full output, without the command or Python marker the file starts with."""
     result = entry.get("result") or {}
     try:
-        text = Path(str(result.get("output"))).read_text(encoding="utf-8", errors="replace")
+        path = Path(str(result.get("output")))
+        size = result.get("output_bytes")
+        if isinstance(size, int) and size >= 0:
+            with path.open("rb") as log:
+                text = log.read(min(size, path.stat().st_size)).decode("utf-8", errors="replace")
+        else:
+            text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
         return ""
     command = entry["args"].get("command")
@@ -318,7 +327,7 @@ def export_html(d: Path) -> str:
         elif k in ("bash", "python"):
             r = e.get("result") or {}
             command = command_source(k, e["args"])
-            label = "Bash" if k == "bash" else "Python · reset" if e["args"].get("reset") else "Python"
+            label = "Bash" if k == "bash" else "Python · reset" if r.get("reset") is True else "Python"
             ok = r.get("exit_code") == 0 and not r.get("killed")
             side = command_status(r) + (
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
@@ -329,7 +338,7 @@ def export_html(d: Path) -> str:
             source = ("$ " if k == "bash" else "") + command
             body = (f'<pre class="out"><code>{html.escape(source)}</code></pre>'
                     + (f'<pre class="out">{html.escape(chr(10).join(lines))}</pre>' if lines else ""))
-            first = command.splitlines()[0] if command else ""
+            first = next((line.strip() for line in command.splitlines() if line.strip()), "")
             out.append('<div class="entry">' + _tool("" if ok else "bad", label, first, side, body) + "</div>")
         elif k == "apply_patch":
             r = e.get("result") or {}

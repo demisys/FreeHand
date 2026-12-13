@@ -167,6 +167,7 @@ def test_invalid_json_and_failed_save_preserve_draft_and_do_not_change_settings(
 
 def test_general_keeps_limits_and_environment_folded_and_saves_only_them(client, chrome_page):
     session.save_setting("model", "kept-model")
+    session.save_setting("python_repl", "invalid")  # hand-edited settings must still let the person save limits
     sid = wb.create(client)
     start(chrome_page, client, sid)
     chrome_page.eval("void openSettings('defaults')")

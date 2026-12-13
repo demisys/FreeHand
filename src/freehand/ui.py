@@ -998,14 +998,14 @@ class Renderer:
             lines = clean(export.command_source(name, args)).strip().splitlines() or [""]
             prompt = "Python: " if name == "python" else "$ "
             notes = []
-            if name == "python" and args.get("reset"):
+            if name == "python" and args.get("reset") is True:
                 notes.append(("dim", " · reset"))
             if len(lines) > 1:
                 notes.append(("dim", f" +{len(lines) - 1} line{'s' * (len(lines) > 2)}"))
             try:
                 if args.get("timeout_s"):
                     notes.append(("dim", f" · timeout {tui.duration(float(args['timeout_s']))}"))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
             room -= len(prompt) + sum(len(text) for _, text in notes)
             return [("shell", prompt), ("", tui.fit(lines[0], max(room, 12))), *notes]
@@ -1029,6 +1029,8 @@ class Renderer:
 
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self.close_line()
+        if name == "python" and "reset" in args:
+            args = {**args, "reset": False}  # only show a reset after execution confirms it
         self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
         if self.live and name in ("bash", "python"):
             g = self.group
@@ -1053,11 +1055,15 @@ class Renderer:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
         self.tool_file, self.heard = None, True
+        if name == "python" and args.get("reset") is True and bash_parts(result)[2] in ("not run", "stopped"):
+            args = {**args, "reset": False}
         if name in ("bash", "python") and self.live and self.group:
             g = self.group
             running = [c for c in g.calls if c["result"] is None]
             if running:
                 running[0]["result"] = result
+                if name == "python":
+                    running[0]["args"] = args
             body, ok, status = bash_parts(result)
             self.last_output = (Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err"))),
                                 result)
@@ -1247,8 +1253,7 @@ class Renderer:
             if not r:
                 self.tool_end(k, entry["args"], STOPPED)
                 return
-            tail = (f"[killed after {r.get('duration_s')}s timeout]" if r.get("killed")
-                    else f"[{export.command_status(r)}, {float(r.get('duration_s') or 0):.1f}s]")
+            tail = export.command_tail(r)
             self.tool_end(k, entry["args"], export.command_output(entry).rstrip("\n") + "\n" + tail)
         elif k in ("bash", "python", "apply_patch", "view_image"):
             r = entry.get("result") or {}
@@ -1992,12 +1997,11 @@ class Interactive:
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        asked, at, sent = text, len(self.agent.items), time.time()
+        asked, checkpoint = text, session.message_checkpoint(self.agent, text)
 
         def record(commit: str | None) -> None:
             with self.snap_lock:
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
+                self.save_messages(self.messages() + [{**checkpoint, "commit": commit}])
         # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
         ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
                                             lock=self.snap_lock)
@@ -2208,6 +2212,7 @@ class Interactive:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
         if "conversation" in what and cut is not None:
+            session.rewind_state(self.agent.meta, record)
             self.agent.items = self.agent.items[:cut]
             self.agent.save_transcript()
             self.agent.journal("rewind", users=pick)
@@ -2972,12 +2977,14 @@ class Interactive:
             self.say("Nothing to fork yet: send a message first.", "dim")
             return
         before = self.dir.name
+        lost = bool(self.agent.meta.get("python_state"))
         d = session.fork(self.dir, items=list(self.agent.items), messages=self.messages())
         self.open(d)
         self.forget_inputs()
         self.start_over()
-        self.say(f"Forked into {d.name}; the conversation goes on here. {before} is kept as it was: "
-                 f"/resume or freehand --resume {before}.", "dim")
+        note = " Neither session keeps the Python variables." if lost else ""
+        self.say(f"Forked into {d.name}; the conversation goes on here. To return to {before}: "
+                 f"/resume or freehand --resume {before}.{note}", "dim")
 
     def resume(self) -> None:
         """This folder's sessions to switch to; ctrl+a every folder's. ctrl+r renames the one marked, ctrl+d moves

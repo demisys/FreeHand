@@ -287,3 +287,21 @@ def test_broken_python_shim_reports_startup_error_without_retry(live, tmp_path):
     out = live.tool_python({"code": "print('unreachable')"}, 1)
     assert "interpreter unavailable" in out and "crashed" in out and "unreachable" not in out
     assert live._python is None
+
+
+@pytest.mark.parametrize("mode", ["off", "stateless"])
+def test_prior_state_is_reported_once_on_resume_after_a_mode_change(live, mode):
+    live.tool_python({"code": "x = 1"}, 1)
+    live.save_transcript()
+    live.save_meta()
+    live.close_python()
+    config_path = live.h / "config.json"
+    config = json.loads(config_path.read_text())
+    config["python_repl"] = mode
+    config_path.write_text(json.dumps(config))
+    resumed = Agent(live.h)
+    assert resumed.start()
+    resumed.flush_notes()
+    resumed.flush_notes()
+    assert json.dumps(resumed.items).count("Python interpreter state was discarded") == 1
+    assert ("next Python call" in json.dumps(resumed.items)) == (mode != "off")

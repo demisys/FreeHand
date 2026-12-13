@@ -104,8 +104,9 @@ silently turned into a steering message. One ACP process owns each session's cli
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
 There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
-permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
-returned ID to load a session; `freehand sessions --all` also lists the locally saved IDs.
+permission-request mechanism. Bash and the optional [Python tool](config.md#experimental-python-tool) run locally
+and both produce `execute` events. A client must retain the returned ID to load a session; `freehand sessions --all`
+also lists the locally saved IDs.
 
 ## Session MCP
 

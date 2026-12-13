@@ -218,3 +218,129 @@ def test_restore_excludes_send_and_runs_finalizers_before_restoring(client, monk
     monkeypatch.setattr(c.snaps, "restore_paths", restore_with_probe)
     assert c.revert_files(["file"])["files"]
     assert locked == [True] and target.read_text() == "original"
+
+
+def test_only_retained_python_state_needs_a_note_after_repeated_rewind_or_branch(client):
+    srv = FakeResponses([[say("no Python")], [call("python", 1, code="x = 42")], [say("ready")],
+                         [say("third")], [say("retry")]])
+    session.save_setting("api_base", srv.url)
+    session.save_setting("python_repl", "stateful")
+    c = client.hub.controller(wb.create(client))
+    notice = "Python interpreter state was discarded"
+    try:
+        for text in ("before", "calculate", "after"):
+            c.send(text)
+            wait_until(lambda: not c.busy, what="a completed turn")
+        earlier = client.hub.controller(c.branch(0).name)
+        later = client.hub.controller(c.branch(1).name)
+        earlier.agent.flush_notes()
+        later.agent.flush_notes()
+        assert notice not in json.dumps(earlier.agent.items)
+        assert notice in json.dumps(later.agent.items)
+        c.rewind(2, "conversation")
+        c.send("try again")
+        wait_until(lambda: not c.busy, what="the retried turn")
+        assert json.dumps(c.agent.items).count(notice) == 1
+        c.rewind(2, "conversation")
+        assert notice not in json.dumps(c.agent.items)
+        c.agent.flush_notes()
+        assert json.dumps(c.agent.items).count(notice) == 1
+        c.rewind(1, "conversation")
+        c.agent.flush_notes()
+        assert notice not in json.dumps(c.agent.items)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("mode", ["stateful", "stateless"])
+def test_python_failures_keep_the_reason_and_timeout_limit_in_history(tmp_path, mode):
+    session.save_setting("python_repl", mode)
+    d = session.create(tmp_path, interactive=True)
+    a = control.Agent(d)
+    a.start()
+    for k, code in enumerate(("\n\n  calculate()", "print('again')"), 1):
+        a.journal("tool_call", tool="python", args=json.dumps({"code": code, "reset": True}))
+        a.journal("tool_result", tool="python", output=str(a.out_path(k)), duration_s=1.7, timeout_s=1,
+                  exit_code=-9 if k == 1 else 5, killed=k == 1, crashed=k == 2, mode=mode, reset=True)
+    tools = [e for e in control.history(d) if e["type"] == "tool"]
+    renderer = ui.Renderer(Console(file=io.StringIO(), width=150), live=True)
+    for entry in export.timeline(d):
+        renderer.replay(entry)
+    md, html = session.export_markdown(d), export.export_html(d)
+    assert '<span class="arg">calculate()</span>' in html
+    for text in (renderer.group_detail(renderer.group).plain, md, html, str(tools)):
+        assert "killed after 1s timeout" in text
+        assert "Python interpreter crashed (exit 5)" in text
+        assert ("state discarded" in text) == (mode == "stateful")
+
+
+def test_rejected_reset_never_displays_as_executed(client):
+    srv = FakeResponses([[call("python", 1, code="print(21)", reset=True),
+                          call("python", 2, code="print(42)", reset="false")], [say("done")]])
+    session.save_setting("python_repl", "stateful")
+    session.save_setting("api_base", srv.url)
+    c = client.hub.controller(wb.create(client))
+    c.agent.pre_bash_hook = lambda _: "blocked"
+    try:
+        events = []
+        c.listeners.append(events.append)
+        c.send("try resetting")
+        wait_until(lambda: not c.busy, what="the rejected calls")
+        results = [e for e in events if e["type"] == "tool_end"]
+        assert len(results) == 2 and not any(e.get("reset") or e["ok"] for e in results)
+        assert all(not e["args"].get("reset") for e in control.history(c.dir) if e["type"] == "tool")
+        assert "Reset Python" not in session.export_markdown(c.dir)
+        assert "Python · reset" not in export.export_html(c.dir)
+        r = ui.Renderer(Console(file=io.StringIO(), width=110), live=True)
+        for ev in events:
+            if ev["type"] == "tool_start":
+                args = ev["args"]
+                r.tool_start("python", args)
+            elif ev["type"] == "tool_end":
+                r.tool_end("python", args, ev["output"])
+        assert " · reset" not in r.group_detail(r.group).plain
+    finally:
+        srv.close()
+
+
+def test_malformed_preview_and_timeout_do_not_break_rendering():
+    item = {"role": "assistant", "content": [{"type": "text", "text": "edited", "input": [0]}]}
+    assert control.item_summary(item)["preview"] == "edited"
+    fn = {"name": "python", "arguments": '{"code":"print(42)"}'}
+    assert control.item_summary({"role": "assistant", "tool_calls": [{"function": fn}]})["preview"] == "print(42)"
+    r = ui.Renderer(Console(file=io.StringIO(), width=110), live=True)
+    header = r.header("python", {"code": "2 + 2", "timeout_s": float("inf")}).plain
+    assert "2 + 2" in header and "timeout" not in header
+
+
+def test_markdown_export_does_not_repeat_multiline_bash_source(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    a = control.Agent(d)
+    a.start()
+    command = "echo first\necho second"
+    a.journal("tool_call", tool="bash", args=json.dumps({"command": command}))
+    a.out_path(1).write_text(f"$ {command}\nfirst\nsecond\n")
+    a.journal("tool_result", tool="bash", output=str(a.out_path(1)), exit_code=0, duration_s=0)
+    a.journal("tool_call", tool="bash", args='{"command":"unfinished')
+    markdown = session.export_markdown(d)
+    assert markdown.count("echo second") == 1 and "first\nsecond" in markdown and "unfinished" in markdown
+
+
+def test_completed_cell_output_stops_at_recorded_byte_offset(tmp_path):
+    session.save_setting("python_repl", "stateful")
+    d = session.create(tmp_path, interactive=True)
+    a = control.Agent(d)
+    a.start()
+    args = {"code": "print('☃')"}
+    a.journal("tool_call", tool="python", args=json.dumps(args))
+    try:
+        assert a.tool_python(args, 1).startswith("☃\n")
+        # Simulate a child appending via a descriptor inherited while that cell was running.
+        with a.out_path(1).open("ab") as log:
+            log.write(b"late output\n")
+        entry = next(e for e in export.timeline(d) if e["kind"] == "python")
+        assert export.command_output(entry) == "☃\n"
+        for view in (session.export_markdown(d), export.export_html(d), str(control.history(d))):
+            assert "☃" in view and "late output" not in view
+    finally:
+        a.close_python()
