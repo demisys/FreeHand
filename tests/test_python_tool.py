@@ -1,0 +1,205 @@
+"""Opt-in Python through the real agent loop, with scripted providers."""
+from __future__ import annotations
+
+import json
+import shlex
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from fake_providers import FakeAnthropic, FakeChat, text, tool_use
+from fakes import FakeResponses, call, expected_prompt, make_session, meta, run_runner, say, transcript
+from freehand import export, session
+from freehand.runtime.agent import Agent, Cancelled, invalid_arguments, tool_specs
+from test_progress_updates import agent
+
+
+def outputs(h):
+    return [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
+
+
+@pytest.mark.parametrize("mode", ["off", True, "unknown", {}, None])
+def test_disabled_or_invalid_mode_never_registers_or_executes_python(tmp_path, mode):
+    srv = FakeResponses([[call("python", 1, code="open('bad', 'w')")], [say("done")]])
+    try:
+        a = agent(tmp_path, srv, python_repl=mode)
+        assert a.tools == tool_specs(a.user) and a.prompt == expected_prompt(a.h)
+        assert a.submit("check") == ("replied", "done")
+        assert outputs(a.h) == ["unknown tool python"]
+        assert not (tmp_path / "work" / "bad").exists()
+        assert a._python is None
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("mode", ["stateful", "stateless"])
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+def test_both_tools_reach_each_api_and_run_in_order(tmp_path, mode, provider):
+    tools = [("bash", {"command": "echo 40 > count", "description": "Write count"}),
+             ("python", {"code": "from pathlib import Path\nx=int(Path('count').read_text())", "description": "Read"}),
+             ("python", {"code": "x + 2", "description": "Add two"})]
+    srv = {"openai-responses": lambda: FakeResponses([[call(n, i, **a) for i, (n, a) in enumerate(tools)],
+                                                       [say("done")]]),
+           "openai-chat": lambda: FakeChat([{"tool_calls": tools}, {"content": "done"}]),
+           "anthropic": lambda: FakeAnthropic([[tool_use(n, i, **a) for i, (n, a) in enumerate(tools)],
+                                               [text("done")]])}[provider]()
+    a = agent(tmp_path, srv, provider, python_repl=mode)
+    seen = []
+    a.observer = lambda kind, data: seen.append((kind, data))
+    try:
+        assert a.submit("check") == ("replied", "done")
+        assert a.prompt == expected_prompt(a.h, a.provider.image_part).replace("Tool: bash.", "Tools: bash, python.")
+        assert len(srv.requests) == 2
+        specs = [s.get("function", s) for s in srv.requests[0]["tools"]]
+        assert [s["name"] for s in specs] == ["bash", "python"]
+        spec = specs[-1]
+        assert spec.get("parameters", spec.get("input_schema")) == tool_specs("user", mode)[1]["parameters"]
+        assert ("persist" in spec["description"]) == (mode == "stateful")
+        assert all(Path(e["output"]).exists() for k, e in seen if k == "tool_start")
+        expected = "42\\n[exit 0" if mode == "stateful" else "NameError"
+        assert expected in json.dumps(srv.requests[-1])
+        assert a.meta["tool_calls"] == 3 and a.meta["python_calls"] == 2 and a.meta["bash_calls"] == 1
+        results = [e for e in export.journal(a.h) if e["kind"] == "tool_result" and e["tool"] == "python"]
+        assert [r["reused_worker"] for r in results] == [False, mode == "stateful"]
+        assert all(r["mode"] == mode and r["peak_bytes"] > 0 for r in results)
+        assert (a._python is not None) == (mode == "stateful")
+    finally:
+        a.close_python()
+        srv.close()
+
+
+def test_user_setting_is_copied_into_new_sessions(tmp_path):
+    session.save_setting("python_repl", "stateful")
+    assert session.new_config(tmp_path, interactive=True)["python_repl"] == "stateful"
+    assert session.new_config(tmp_path, interactive=False)["python_repl"] == "stateful"
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"python_repl": "off"})
+    assert cfg["python_repl"] == "off"
+
+
+def test_copied_container_runtime_and_reset(tmp_path):
+    srv = FakeResponses([[call("python", 1, code="x = 5")], [call("python", 2, code="x * 10")],
+                         [call("python", 3, reset=True, code="'x' in globals()")], [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url, python_repl="stateful")
+        assert run_runner(h).returncode == 0
+        assert outputs(h)[1].startswith("50\n") and outputs(h)[2].startswith("False\n")
+        assert meta(h)["python_calls"] == 3
+        assert [r["reset"] for r in export.journal(h) if r["kind"] == "tool_result"] == [False, False, True]
+    finally:
+        srv.close()
+
+
+def test_state_survives_submissions_but_not_restart_or_external_session_changes(tmp_path):
+    srv = FakeResponses([[call("python", 1, code="x = 7")], [say("ok")], [call("python", 2, code="x")], [say("ok")],
+                         [call("python", 3, code="x")], [say("ok")], [call("python", 4, code="x")], [say("ok")]])
+    a = agent(tmp_path, srv, python_repl="stateful")
+    b = Agent(a.h)
+    try:
+        a.submit("one")
+        a.submit("two")
+        assert outputs(a.h)[1].startswith("7\n")
+        assert b.start()
+        b.submit("other process")
+        assert "Python interpreter state was discarded" in json.dumps(srv.requests[4])
+        proc = a._python.proc
+        a.submit("sync back")
+        assert proc.poll() is not None
+        assert all("NameError" in out for out in outputs(a.h)[2:])
+    finally:
+        a.close_python()
+        b.close_python()
+        srv.close()
+
+
+@pytest.fixture
+def live(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1", python_repl="stateful", bash_timeout_s=1,
+                     shell_environment_policy={"inherit": "none", "set": {"INCLUDED": "yes"}})
+    a = Agent(h)
+    a.start()
+    try:
+        yield a
+    finally:
+        a.close_python()
+
+
+def test_filtering_hooks_validation_and_truncation(live, monkeypatch):
+    monkeypatch.setenv("NOT_INCLUDED", "value")
+    seen = []
+    live.pre_bash_hook = lambda cmd: "refused" if "blocked" in cmd else seen.append(shlex.split(cmd))
+    live.post_bash_hook = lambda cmd, rc, dur: seen.append((shlex.split(cmd), rc))
+    code = """import os
+assert 'NOT_INCLUDED' not in os.environ and os.environ['INCLUDED'] == 'yes'
+print(os.environ['FREEHAND_SESSION'])"""
+    assert str(live.h) in live.tool_python({"code": code}, 1)
+    assert seen == [["python3", "-c", code], (["python3", "-c", code], 0)]
+    proc = live._python.proc
+    assert "refused" in live.tool_python({"code": "print('blocked')", "reset": True}, 2)
+    assert "between" in live.tool_python({"code": "", "reset": True, "timeout_s": 0}, 3)
+    assert len(seen) == 2 and live._python.proc is proc
+    assert invalid_arguments("python", {}) and invalid_arguments("python", {"code": 0})
+    assert invalid_arguments("python", {"code": "", "reset": "false"})
+    assert invalid_arguments("python", {"code": "", "timeout_s": {}})
+    live.cfg["tool_output_max_chars"] = 100
+    out = live.tool_python({"code": "print('a' * 5000000)"}, 4)
+    assert "chars truncated" in out and len(out) < 1000 and str(live.out_path(4)) in out
+    assert live.out_path(4).stat().st_size > 5000000
+
+
+def test_timeout_crash_and_recovery(live):
+    out = live.tool_python({"code": "x = 1\nprint('ready')\nwhile True: pass"}, 1)
+    assert "ready" in out and "1s timeout" in out and "state discarded" in out
+    assert live._python is None
+    assert "crashed" in live.tool_python({"code": "import os; os._exit(5)"}, 2)
+    assert live._python is None
+    assert live.tool_python({"code": "'x' in globals()"}, 3).startswith("False\n")
+    assert live.tool_python({"code": "1/0"}, 4).endswith("s]")
+    results = [r for r in export.journal(live.h) if r["kind"] == "tool_result"]
+    assert results[0]["killed"] and results[1]["crashed"] and results[3]["exit_code"] == 1
+
+
+def test_snapshot_gate_and_interruption(live):
+    live.tools_gate = threading.Event()
+    with ThreadPoolExecutor() as pool:
+        task = pool.submit(live.tool_python, {"code": "print('running')\nwhile True: pass", "timeout_s": 10}, 1)
+        time.sleep(0.05)
+        assert not live.out_path(1).exists()
+        live.tools_gate.set()
+        end = time.monotonic() + 5
+        while not live.out_path(1).exists() or "running" not in live.out_path(1).read_text():
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        proc = live._python.proc
+        live.cancel()
+        with pytest.raises(Cancelled):
+            task.result(timeout=3)
+        assert proc.poll() is not None and live._proc is live._python is None
+    live.interrupted()
+    live.flush_notes()
+    assert "Python interpreter state was discarded" in json.dumps(live.items)
+    assert live.tool_python({"code": "42"}, 2).startswith("42\n")
+
+
+def test_copilot_bridge_receives_enabled_spec_and_cell_result(tmp_path, monkeypatch):
+    from freehand.runtime import copilot, providers
+
+    class Bridge:
+        def request(self, operation, data, **kwargs):
+            assert operation == "call" and [t["name"] for t in data["tools"]] == ["bash", "python"]
+            if len(data["items"]) == 1:
+                function = {"name": "python", "arguments": json.dumps({"code": "40 + 2", "description": "Add two"})}
+                output = {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "one", "type": "function", "function": function}]}
+            else:
+                assert any(i.get("role") == "tool" and "42\n[exit 0" in i["content"] for i in data["items"])
+                output = {"role": "assistant", "content": "done"}
+            return {"output": output, "usage": {"input_tokens": 30, "output_tokens": 4}, "status": "completed"}
+
+    monkeypatch.setattr(copilot, "Bridge", Bridge)
+    h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", python_repl="stateful", max_turns=3)
+    a = Agent(h)
+    assert a.run() == 0
+    assert a.meta["python_calls"] == 1 and a.meta["model_calls"] == 2 and a._python is None

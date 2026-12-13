@@ -46,7 +46,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "send_reasoning",
+                 "next_question", "send_reasoning", "python_repl",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -808,7 +808,7 @@ def auto_title(d: Path) -> str | None:
         h = Path(td) / "title"
         h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
-                    "progress_updates": False})
+                    "progress_updates": False, "python_repl": "off"})
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8")
         agent = Agent(h)
