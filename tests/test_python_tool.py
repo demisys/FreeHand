@@ -305,3 +305,37 @@ def test_prior_state_is_reported_once_on_resume_after_a_mode_change(live, mode):
     resumed.flush_notes()
     assert json.dumps(resumed.items).count("Python interpreter state was discarded") == 1
     assert ("next Python call" in json.dumps(resumed.items)) == (mode != "off")
+
+
+def test_cancelled_startup_reaps_new_worker_before_exception_is_released(live, monkeypatch):
+    from freehand.runtime import python_repl
+    worker = python_repl.Worker
+    started = []
+
+    def cancel_on_start(*args):
+        started.append(worker(*args))
+        live.cancel()
+        return started[0]
+
+    monkeypatch.setattr(python_repl, "Worker", cancel_on_start)
+    try:
+        with pytest.raises(Cancelled):
+            live.tool_python({"code": "print('never')"}, 1)
+        assert live._python is live._proc is None
+        assert started[0].proc.poll() is not None and started[0].channel.fileno() == -1
+    finally:
+        started[0].close()
+
+
+def test_stateful_forced_shutdown_is_logged(live):
+    code = "import threading, time; threading.Thread(target=time.sleep, args=(30,)).start()"
+    assert "[exit 0" in live.tool_python({"code": code}, 1)
+    live.close_python()
+    assert "Python shutdown" in (live.log_dir / "harness.log").read_text()
+
+
+def test_stateless_exit_handler_output_belongs_to_completed_cell(live):
+    live.cfg["python_repl"] = "stateless"
+    code = "import atexit, sys\n_ = atexit.register(print, 'on exit', file=sys.stderr)\nprint('during')"
+    result = live.tool_python({"code": code}, 1)
+    assert result.startswith("during\non exit\n[exit 0")

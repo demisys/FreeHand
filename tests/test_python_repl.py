@@ -196,8 +196,9 @@ def test_replaced_stream_flushes_and_next_cell_can_print(worker, tmp_path, strea
     assert (tmp_path / "next").read_text() == "next\nerr\n"
 
 
-@pytest.mark.parametrize("child", ["pass", "sys.exit(0)", "raise ValueError('child')"])
-def test_forked_child_never_replies_or_enters_request_loop(worker, tmp_path, child):
+@pytest.mark.parametrize("child,status", [("pass", 0), ("sys.exit(0)", 0), ("sys.exit(3)", 3),
+                                          ("raise ValueError('child')", 1)])
+def test_forked_child_never_replies_or_enters_request_loop(worker, tmp_path, child, status):
     code = f"""import os, sys
 pid = os.fork()
 if not pid:
@@ -208,7 +209,8 @@ else:
     first = tmp_path / "first"
     result = worker.execute(code, first, 4)
     assert result.exit_code == 0
-    assert first.read_text().endswith("parent waited " + ("1\n" if child.startswith("raise") else "0\n"))
+    assert first.read_text().endswith(f"parent waited {status}\n")
+    assert "SystemExit" not in first.read_text()
     second = tmp_path / "second"
     assert worker.execute("1/0", second, 3).exit_code == 1
     assert "ZeroDivisionError" in second.read_text()
@@ -259,5 +261,44 @@ def test_relative_path_uses_workspace_not_harness_directory(tmp_path, monkeypatc
     try:
         assert worker.execute("import sys; print(sys.executable)", tmp_path / "output", 5).exit_code == 0
         assert (tmp_path / "output").read_text().strip() == str(tmp_path / "project-bin/python3")
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("buffer", ["buffer", "detach()"])
+def test_retained_replacement_stream_still_works_in_later_cells(worker, tmp_path, stream, buffer):
+    setup = f"""import io, sys, logging, weakref
+sys.{stream} = io.TextIOWrapper(sys.{stream}.{buffer}, encoding='utf-8')
+OUT = sys.{stream}
+ref = weakref.ref(OUT)
+logging.basicConfig(stream=OUT, level=logging.INFO)
+print('first', file=OUT)"""
+    assert worker.execute(setup, tmp_path / "one", 5).exit_code == 0
+    assert (tmp_path / "one").read_text() == "first\n"
+    assert worker.execute("logging.info('second')", tmp_path / "two", 5).exit_code == 0
+    assert (tmp_path / "two").read_text() == "INFO:root:second\n"
+    assert worker.execute("print('third', file=OUT, end='')", tmp_path / "three", 5).exit_code == 0
+    assert (tmp_path / "three").read_text() == "third"
+    cleanup = f"logging.getLogger().handlers.clear()\ndel OUT\nassert ref() is None\nprint('ok', file=sys.{stream})"
+    assert worker.execute(cleanup, tmp_path / "last", 5).exit_code == 0
+    assert (tmp_path / "last").read_text() == "ok\n"
+
+
+def test_empty_path_does_not_select_workspace_launcher(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    (tmp_path / "python3").symlink_to(sys.executable)
+    with pytest.raises(FileNotFoundError, match="python3"):
+        Worker(str(tmp_path), {"PATH": ""})
+
+
+def test_relative_path_in_workspace_containing_path_separator(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    project = tmp_path / "workspace:demo"
+    (project / "env").mkdir(parents=True)
+    (project / "env/python3").symlink_to(sys.executable)
+    worker = Worker(str(project), {"PATH": "env"})
+    try:
+        assert worker.execute("42", tmp_path / "out", 5).exit_code == 0
     finally:
         worker.close()

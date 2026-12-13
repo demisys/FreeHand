@@ -7,7 +7,6 @@ import io
 import json
 import os
 import signal
-import shutil
 import socket
 import subprocess
 import sys
@@ -39,7 +38,7 @@ def _peak_bytes() -> int:
     return rss if sys.platform == "darwin" else rss * 1024
 
 
-def _execute(code: str, namespace: dict[str, Any], errors: TextIO) -> int:
+def _execute(code: str, namespace: dict[str, Any], errors: TextIO, owner: int) -> int:
     try:
         tree = compile(code, "<python>", "exec", flags=ast.PyCF_ONLY_AST, dont_inherit=True)
         last = None
@@ -50,34 +49,50 @@ def _execute(code: str, namespace: dict[str, Any], errors: TextIO) -> int:
             sys.displayhook(eval(last, namespace))
         return 0
     except BaseException as exc:  # SystemExit ends a cell, not the session
-        if isinstance(exc, SystemExit) and (exc.code is None or (isinstance(exc.code, int) and exc.code == 0)):
-            return 0
+        if isinstance(exc, SystemExit):
+            if exc.code is None or (isinstance(exc.code, int) and exc.code == 0):
+                return 0
+            if os.getpid() != owner and isinstance(exc.code, int):
+                return exc.code & 255
         # Cell code may have closed or redirected stderr before raising.
         traceback.print_exception(type(exc), exc, exc.__traceback__.tb_next, file=errors)
         return 1
 
 
-def _flush_replacement(current: TextIO, original: TextIO) -> None:
-    if current is not original:
-        # File-like replacements may not implement flush. A rewrap must not later close the shared buffer.
-        with contextlib.suppress(Exception):
+def _restore_stream(name: str, stream: TextIO, fd: int, target: int, aliases: weakref.WeakKeyDictionary) -> None:
+    current = getattr(sys, name)
+    setattr(sys, f"__{name}__", stream)
+    rewrapped = False
+    if current is not stream:
+        with contextlib.suppress(Exception):  # A user-supplied stream may not implement flush.
             current.flush()
-        with contextlib.suppress(ValueError, AttributeError):
-            if isinstance(current, io.TextIOWrapper) and current.buffer is original.buffer:
-                current.detach()
-
-
-def _restore_stream(stream: TextIO, fd: int, idle_fd: int) -> TextIO:
+        with contextlib.suppress(ValueError, OSError, TypeError):
+            if isinstance(current, io.TextIOWrapper) and current.fileno() == fd:
+                # A logger may still own the rewrap. Keep its original buffer owner alive only as long as
+                # the alias, and give the next cell an independent wrapper that the alias cannot close.
+                aliases.setdefault(current, stream)
+                rewrapped = True
+        setattr(sys, name, stream)
+        del current
     try:
         stream.flush()
-        return stream
+        if not rewrapped:
+            return
     except (ValueError, OSError):  # close() or detach() also affects sys.__stdout__ / sys.__stderr__.
         pass
     finally:
-        # Detach completed output from background writers and reopen a closed fd before wrapping it.
-        os.dup2(idle_fd, fd)
-    return io.TextIOWrapper(io.FileIO(fd, "w", closefd=False), encoding="utf-8", write_through=True,
-                            errors="backslashreplace" if fd == 2 else "surrogateescape")
+        # A cell can close the descriptor as well as the stream. Reopen it before wrapping it.
+        os.dup2(target, fd)
+    replacement = io.TextIOWrapper(io.FileIO(fd, "w", closefd=False), encoding="utf-8", write_through=True,
+                                   errors="backslashreplace" if fd == 2 else "surrogateescape")
+    setattr(sys, name, replacement)
+    setattr(sys, f"__{name}__", replacement)
+
+
+def _flush_aliases(aliases: weakref.WeakKeyDictionary) -> None:
+    for stream in list(aliases):
+        with contextlib.suppress(ValueError, OSError):
+            stream.flush()
 
 
 def _serve(channel: socket.socket) -> None:
@@ -88,6 +103,7 @@ def _serve(channel: socket.socket) -> None:
     main = types.ModuleType("__main__")
     sys.modules["__main__"] = main
     owner = os.getpid()
+    aliases = weakref.WeakKeyDictionary()
 
     def after_fork() -> None:
         # close-on-exec is not enough: a plain fork must not keep the channel alive if the parent dies.
@@ -98,22 +114,20 @@ def _serve(channel: socket.socket) -> None:
     os.register_at_fork(after_in_child=after_fork)
     with channel.makefile("rb") as requests, open(os.devnull, "wb") as idle:
         for request in requests:
-            code, output = json.loads(request)
+            code, output, final = json.loads(request)
             # Redirect descriptors too: subprocesses and native extensions need not use sys.stdout.
             with open(output, "a", encoding="utf-8", errors="backslashreplace") as log:
                 os.dup2(log.fileno(), 1)
                 os.dup2(log.fileno(), 2)
                 stdout, stderr = sys.stdout, sys.stderr
                 try:
-                    rc = _execute(code, main.__dict__, log)
+                    rc = _execute(code, main.__dict__, log, owner)
                 finally:
-                    _flush_replacement(sys.stdout, stdout)
-                    _flush_replacement(sys.stderr, stderr)
-                    # Drop replacement wrappers that own fd 1/2 before restoring the descriptors.
-                    sys.stdout = sys.__stdout__ = stdout
-                    sys.stderr = sys.__stderr__ = stderr
-                    sys.stdout = sys.__stdout__ = _restore_stream(stdout, 1, idle.fileno())
-                    sys.stderr = sys.__stderr__ = _restore_stream(stderr, 2, idle.fileno())
+                    _flush_aliases(aliases)
+                    # Stateless finalizers belong to this call. Idle stateful output belongs to no call.
+                    target = log.fileno() if final else idle.fileno()
+                    _restore_stream("stdout", stdout, 1, target, aliases)
+                    _restore_stream("stderr", stderr, 2, target, aliases)
             if os.getpid() != owner:  # only the interpreter that received the request may reply or read another
                 os._exit(rc)
             channel.sendall(f"{rc} {_peak_bytes()}\n".encode())
@@ -142,9 +156,13 @@ class Worker:
     def __init__(self, cwd: str, env: dict[str, str], startup_output: Path | None = None):
         # A bundled desktop executable isn't a Python launcher. Prefer the workspace's python3 in both cases.
         # Relative PATH entries belong to the workspace, not to the process hosting the agent.
-        paths = env.get("PATH", os.defpath).split(os.pathsep)
-        search = os.pathsep.join(os.path.join(os.path.abspath(cwd), path) for path in paths)
-        python = shutil.which("python3", path=search)
+        path = env.get("PATH", os.defpath)
+        python = None
+        for directory in path.split(os.pathsep) if path else ():
+            candidate = os.path.join(os.path.abspath(cwd), directory, "python3")
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                python = candidate
+                break
         if not python and getattr(sys, "frozen", False):
             raise FileNotFoundError("python3 not found on PATH")
         # --collect-all ships source; a different Python version cannot run the bundle's bytecode.
@@ -174,11 +192,11 @@ class Worker:
         finally:
             self._finalize()
 
-    def execute(self, code: str, output: Path, timeout: float) -> Result:
+    def execute(self, code: str, output: Path, timeout: float, *, final: bool = False) -> Result:
         try:
             deadline = time.monotonic() + timeout
             self.channel.settimeout(timeout)
-            self.channel.sendall(json.dumps([code, str(output.absolute())]).encode() + b"\n")
+            self.channel.sendall(json.dumps([code, str(output.absolute()), final]).encode() + b"\n")
             self.channel.settimeout(max(0.001, deadline - time.monotonic()))
             with self.channel.makefile("rb") as replies:
                 rc, peak = replies.readline(128).split()

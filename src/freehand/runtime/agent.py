@@ -1578,6 +1578,9 @@ class Agent:
             worker, self._python = self._python, None
         if worker is not None:
             worker.close()
+            if worker.proc.returncode != 0 and self.cfg.get("python_repl") == "stateful":
+                with contextlib.suppress(OSError):
+                    self.log(f"Python shutdown ended with status {worker.proc.returncode}; writes may be incomplete")
 
     def _run_python(self, args: dict[str, Any], outfile: Path, cwd: str, env: dict[str, str],
                     timeout: int) -> _python_repl.Result:
@@ -1585,15 +1588,21 @@ class Agent:
         persistent = self.cfg["python_repl"] == "stateful"
         if args.get("reset") or not persistent:
             self.close_python()
-        worker = self._python or _python_repl.Worker(cwd, env, outfile)
-        with self._cancel_lock:
-            self._check_cancel()
-            self._python = worker
-            self._proc = worker.proc
+        existing = self._python
+        worker = existing or _python_repl.Worker(cwd, env, outfile)
+        try:
+            with self._cancel_lock:
+                self._check_cancel()
+                self._python = worker
+                self._proc = worker.proc
+        except BaseException:
+            if existing is None:  # cancellation during spawn, before the agent took ownership
+                worker.close()
+            raise
         self.meta["python_state"] = persistent
         try:
             try:
-                result = worker.execute(args["code"], outfile, timeout)
+                result = worker.execute(args["code"], outfile, timeout, final=not persistent)
             finally:
                 with self._cancel_lock:
                     self._proc = None
