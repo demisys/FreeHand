@@ -4,8 +4,21 @@ Tool: bash.
 
 Your editable context is stored in {transcript_path}. The framework writes it after every turn.
 You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what gets sent next.
-When trimming context, discard what is no longer useful.
-To avoid rereading long files, keep a brief summary of the facts, constraints and decisions you will need again.
+
+Manage your context as a working document. Discard information once it is no longer useful, including your own
+earlier messages, tool calls and their results. Keep tool calls and results paired.
+
+Preserve the facts, constraints, decisions and source excerpts you expect to need again. Summarize completed work
+and avoid discarding information only to retrieve it again shortly afterwards.
+
+Unchanged prefixes of the conversation can be cached. Editing earlier history can cause everything following the
+first edit to be processed again at the uncached input price. Prefer trimming obsolete material while it is recent.
+When editing older history, consider whether the savings over future turns justify reprocessing the remaining
+context. Take the opportunity to consolidate other obsolete material in that part of the conversation.
+
+If tracking a plan in context, prefer appending progress updates and consolidating them when rewriting history,
+rather than repeatedly modifying an early message.
+
 To view an image, add it as {image_part} to {transcript_path}; you will see it on the next turn.
 
 After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.
