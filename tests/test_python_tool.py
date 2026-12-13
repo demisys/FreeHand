@@ -212,3 +212,16 @@ def test_stateless_failures_do_not_report_lost_state(live):
     assert timeout == "[killed after 1s timeout]"
     assert crash == "[Python interpreter crashed (exit 5)]"
     assert live._python is None
+
+
+def test_stateless_returns_only_after_buffered_writes_are_visible(live):
+    live.cfg["python_repl"] = "stateless"
+    code = "f = open('out.txt', 'w')\nf.write('persisted')"
+    assert "[exit 0" in live.tool_python({"code": code}, 1)
+    assert (Path(live.cfg["workdir"]) / "out.txt").read_text() == "persisted"
+
+
+def test_stateless_does_not_claim_success_if_finalization_fails(live):
+    live.cfg["python_repl"] = "stateless"
+    code = "import os, atexit\n_ = atexit.register(os._exit, 9)"
+    assert "crashed (exit 9)" in live.tool_python({"code": code}, 1)

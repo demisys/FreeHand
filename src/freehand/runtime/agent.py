@@ -1584,8 +1584,13 @@ class Agent:
             self.close_python()
             raise
         if not persistent or result.timed_out or result.crashed:
+            worker = self._python
             self.close_python()
             self.meta["python_state"] = False
+            if not persistent and not result.timed_out and not result.crashed and worker.proc.returncode != 0:
+                # The cell completed, but interpreter finalization (and buffered writes) did not.
+                result.crashed = True
+                result.exit_code = worker.proc.returncode or 1
         return result
 
     def _run_bash(self, cmd: str, outfile: Path, cwd: str, env: dict[str, str], timeout: int) -> tuple[int, bool]:

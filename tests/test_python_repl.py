@@ -1,6 +1,7 @@
 """Real interpreter processes, no model needed."""
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -160,3 +161,91 @@ def test_safe_path_preserves_first_pythonpath_entry_and_excludes_cwd(tmp_path):
         assert out.read_text() == "42\n"
     finally:
         worker.close()
+
+
+def test_normal_close_flushes_buffered_files_and_runs_exit_handlers(worker, tmp_path):
+    code = """import atexit, csv
+from pathlib import Path
+writer = csv.writer(open('out.csv', 'w'))
+atexit.register(Path('closed').touch)
+writer.writerow(['a', 'b'])"""
+    assert worker.execute(code, tmp_path / "out", 5).exit_code == 0
+    worker.close()
+    assert worker.proc.returncode == 0
+    assert (tmp_path / "out.csv").read_bytes() == b"a,b\r\n"
+    assert (tmp_path / "closed").exists()
+
+
+def test_normal_close_does_not_wait_forever_for_user_threads(worker, tmp_path):
+    code = "import threading, time\nthreading.Thread(target=time.sleep, args=(20,)).start()"
+    assert worker.execute(code, tmp_path / "out", 5).exit_code == 0
+    start = time.monotonic()
+    worker.close()
+    assert time.monotonic() - start < 5
+    assert worker.proc.returncode == -signal.SIGKILL
+
+
+@pytest.mark.parametrize("stream,fd", [("stdout", 1), ("stderr", 2)])
+@pytest.mark.parametrize("replacement", ["io.TextIOWrapper(sys.{stream}.buffer, encoding='utf-8')", "open({fd}, 'w')"])
+def test_replaced_stream_flushes_and_next_cell_can_print(worker, tmp_path, stream, fd, replacement):
+    wrap = replacement.format(stream=stream, fd=fd)
+    code = f"import sys, io\nsys.{stream} = {wrap}\nprint('first', file=sys.{stream}, end='')"
+    assert worker.execute(code, tmp_path / "first", 5).exit_code == 0
+    assert (tmp_path / "first").read_text() == "first"
+    assert worker.execute("print('next'); print('err', file=sys.stderr)", tmp_path / "next", 5).exit_code == 0
+    assert (tmp_path / "next").read_text() == "next\nerr\n"
+
+
+@pytest.mark.parametrize("child", ["pass", "sys.exit(0)", "raise ValueError('child')"])
+def test_forked_child_never_replies_or_enters_request_loop(worker, tmp_path, child):
+    code = f"""import os, sys
+pid = os.fork()
+if not pid:
+    {child}
+else:
+    _, status = os.waitpid(pid, 0)
+    print('parent waited', os.waitstatus_to_exitcode(status))"""
+    first = tmp_path / "first"
+    result = worker.execute(code, first, 4)
+    assert result.exit_code == 0
+    assert first.read_text().endswith("parent waited " + ("1\n" if child.startswith("raise") else "0\n"))
+    second = tmp_path / "second"
+    assert worker.execute("1/0", second, 3).exit_code == 1
+    assert "ZeroDivisionError" in second.read_text()
+
+
+def test_surviving_fork_child_cannot_mask_worker_crash(worker, tmp_path):
+    code = "import os, time\nif os.fork(): os._exit(5)\ntime.sleep(10)"
+    result = worker.execute(code, tmp_path / "out", 2)
+    assert result.crashed and not result.timed_out
+
+
+def test_linux_peak_memory_uses_workers_own_high_water_mark(monkeypatch, tmp_path):
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux procfs")
+    peak = tmp_path / "status"
+    peak.write_bytes(b"Name:\tpython\nVmHWM:\t  54321 kB\nVmRSS:\t  1234 kB\n")
+    monkeypatch.setattr(python_repl, "_STATUS", peak)
+    assert python_repl._peak_bytes() == 54321 * 1024
+    peak.unlink()
+    assert python_repl._peak_bytes() == 0
+
+
+def test_cli_import_without_posix_resource_module():
+    cmd = "import sys; sys.modules['resource'] = None; import freehand.cli"
+    subprocess.run([sys.executable, "-c", cmd], check=True)
+
+
+def test_system_exit_zero_ends_cell_not_interpreter(worker, tmp_path):
+    out = tmp_path / "out"
+    assert worker.execute("import sys; x=3; sys.exit(0); x=1", out, 5).exit_code == 0
+    assert worker.execute("x", out, 5).exit_code == 0
+    assert out.read_text() == "3\n"
+
+
+def test_recreated_stdout_preserves_surrogates(worker, tmp_path):
+    out = tmp_path / "out"
+    code = "import sys; sys.stdout.close()"
+    assert worker.execute(code, out, 5).exit_code == 0
+    assert worker.execute(r"print('\udcff')", out, 5).exit_code == 0
+    assert out.read_bytes() == b"\xff\n"
