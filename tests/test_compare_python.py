@@ -70,3 +70,18 @@ def test_harbor_verifier_not_runtime_status_determines_success(tmp_path):
 def test_empty_input_is_not_a_zero_trial_result(tmp_path):
     report = compare(tmp_path)
     assert report.returncode != 0 and "no Freehand sessions" in report.stderr
+
+
+def test_unreadable_rewards_leave_only_those_trials_unscored(tmp_path):
+    for i, value in enumerate(["1", "", "invalid", "nan", "inf"]):
+        trial = tmp_path / str(i)
+        record(trial, "stateful")
+        (trial / "result.json").write_text('{"verifier_result":')
+        verifier = trial / "verifier"
+        verifier.mkdir()
+        (verifier / "reward.txt").write_text(value)
+    report = compare(tmp_path)
+    assert report.returncode == 0, report.stderr
+    results = json.loads(report.stdout)["stateful"]
+    assert results["runs"] == 5 and results["scored"] == results["passed"] == 1
+    assert results["mean_reward"] == 1 and results["cost_per_pass_usd"] is None

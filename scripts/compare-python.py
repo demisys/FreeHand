@@ -22,18 +22,20 @@ def reward(session: Path) -> float | None:
     if session.parts[-2:] != ("agent", "harness"):
         return None
     trial = session.parent.parent
-    result = trial / "result.json"
-    if result.is_file():
-        verifier = json.loads(result.read_text(encoding="utf-8")).get("verifier_result") or {}
-        value = (verifier.get("rewards") or {}).get("reward")
+    # An interrupted trial can leave either verifier artifact incomplete.
+    try:
+        result = json.loads((trial / "result.json").read_text(encoding="utf-8"))
+        value = result["verifier_result"]["rewards"]["reward"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    else:
         if isinstance(value, (int, float)) and math.isfinite(value):
             return float(value)
-    score = trial / "verifier" / "reward.txt"
-    if score.is_file():
-        value = float(score.read_text(encoding="utf-8"))
-        if math.isfinite(value):
-            return value
-    return None
+    try:
+        value = float((trial / "verifier" / "reward.txt").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def summarize(sessions: list[Path]) -> dict:
