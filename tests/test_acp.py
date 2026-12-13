@@ -126,6 +126,33 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
     assert not json.loads((session.sessions_dir() / sid / "config.json").read_text())["project_instructions"]
 
 
+def test_effort_applies_to_next_prompt_and_only_this_session(peers, tmp_path):
+    srv = FakeResponses([[say("First")], [say("Second")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        params = {"cwd": str(tmp_path), "mcpServers": []}
+        opened = peer.request("session/new", params)
+        sid = opened["sessionId"]
+        option, = opened["configOptions"]
+        assert option["category"] == "thought_level"
+        assert option["currentValue"] == "high"
+        assert {item["value"] for item in option["options"]} >= {"high", "low"}
+        assert peer.response(peer.prompt(sid, "first"))["result"]["stopReason"] == "end_turn"
+        change = {"sessionId": sid, "configId": "effort", "value": "low"}
+        changed = peer.request("session/set_config_option", change)
+        assert changed["configOptions"][0]["currentValue"] == "low"
+        bad = peer.send("session/set_config_option", {**change, "value": "invalid"})
+        assert peer.response(bad)["error"]["code"] == -32602
+        assert peer.response(peer.prompt(sid, "second"))["result"]["stopReason"] == "end_turn"
+        assert [req["reasoning"]["effort"] for req in srv.requests] == ["high", "low"]
+        assert peer.request("session/load", {**params, "sessionId": sid}) == changed
+        assert peer.request("session/new", params)["configOptions"] == opened["configOptions"]
+    finally:
+        srv.close()
+
+
 def test_prompt_bash_stream_and_reload(peers, tmp_path):
     srv = FakeResponses([[call("bash", 1, command="printf acp-demo > result.txt; printf running")],
                          [say("Done ✓")], [say("Resumed")]])
@@ -168,6 +195,8 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
                                  if isinstance(c, dict)))
         pid = int((tmp_path / "command.pid").read_text())
         os.kill(pid, 0)
+        change = peer.send("session/set_config_option", {"sessionId": sid, "configId": "effort", "value": "low"})
+        assert peer.response(change)["result"]["configOptions"][0]["currentValue"] == "low"
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
@@ -176,6 +205,9 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
             os.kill(pid, 0)
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+        assert [req["reasoning"]["effort"] for req in srv.requests] == ["high", "low"]
+        fresh = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        assert fresh["configOptions"][0]["currentValue"] == "high"
     finally:
         srv.close()
 
@@ -274,7 +306,7 @@ def test_load_replays_a_history_longer_than_the_output_queue(peers, tmp_path):
             f.write(json.dumps({"kind": "assistant", "text": f"answer {n}"}) + "\n")
     resumed = peers()
     resumed.initialize()
-    assert resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}) == {}
+    resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
     asked = [u["content"]["text"] for u in updates(resumed, "user_message_chunk")]
     answered = [u["content"]["text"] for u in updates(resumed, "agent_message_chunk")]
     assert asked == [f"question {n}" for n in range(turns)]

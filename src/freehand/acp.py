@@ -17,9 +17,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session
+from freehand import __version__, acp_mcp, control, mcp, session, ui
 from freehand.runtime.agent import image_part
 
+SESSION_IN_USE = -32002
+EFFORT_SETTING = "reasoning_effort"
 MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -97,6 +99,29 @@ class Conversation:
         self.output = ""
         self.finished: threading.Thread | None = None
         ctl.listeners.append(self.event)
+
+    def config_options(self) -> dict:
+        with self.ctl.lock:
+            cfg = self.ctl.agent.cfg
+            current = self.ctl.pending.get(EFFORT_SETTING, cfg[EFFORT_SETTING])
+            levels = session.model_efforts(cfg)
+        if not levels:
+            return {"configOptions": []}
+        choices = [{"value": v, "name": ui.effort_label(v, levels).title()} for v in levels]
+        return {"configOptions": [{"id": "effort", "category": "thought_level", "type": "select",
+                                   "name": "Reasoning effort", "currentValue": current,
+                                   "options": choices}]}
+
+    def set_config_option(self, key: str, value: str) -> dict:
+        if self.ctl.locked_elsewhere():
+            raise RpcError(SESSION_IN_USE, "Session is running in another Freehand process.")
+        if key != "effort":
+            raise RpcError(-32602, "Unsupported session option.")
+        try:
+            self.ctl.configure(EFFORT_SETTING, value)
+        except control.ControlError:
+            raise RpcError(-32602, "Unsupported reasoning effort.") from None
+        return self.config_options()
 
     def update(self, **update: Any) -> None:
         self.write({"jsonrpc": "2.0", "method": "session/update",
@@ -299,12 +324,14 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel"):
+        if method not in ("session/set_config_option", "session/prompt", "session/cancel"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
         if conv is None:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
+        if method == "session/set_config_option":
+            return conv.set_config_option(string(params, "configId"), string(params, "value"))
         if method == "session/cancel":
             conv.cancel()
         else:
@@ -339,10 +366,10 @@ class Server:
             directory = session.create(cwd, interactive=True, overrides=self.overrides)
         broker = acp_mcp.Broker(directory, specs)
         try:
-            ctl = control.Controller(directory, cwd)
+            ctl = control.Controller(directory, cwd, persist_user_defaults=False)
             if ctl.locked_elsewhere():
                 ctl.closed = True
-                raise RpcError(-32000, "Session is running in another Freehand process.")
+                raise RpcError(SESSION_IN_USE, "Session is running in another Freehand process.")
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names
@@ -354,6 +381,7 @@ class Server:
             conv = Conversation(ctl, broker, self.write)
             if load:
                 conv.replay()
+            result = conv.config_options()
             self.sessions[directory.name] = conv
         except Exception:
             if "ctl" in locals():
@@ -361,7 +389,9 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        if not load:
+            result["sessionId"] = directory.name
+        return result
 
     def close(self) -> None:
         for conv in self.sessions.values():

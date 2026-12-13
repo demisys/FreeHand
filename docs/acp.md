@@ -82,6 +82,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 
 - `initialize`: negotiates protocol version 1 and declares only implemented capabilities.
 - `session/new`: creates a normal Freehand session in an existing absolute `cwd`.
+- `session/set_config_option`: when the model supports reasoning effort, `session/new` and `session/load` return
+  an `effort` select in `configOptions`. Send `sessionId`, `configId: "effort"` and an advertised `value`. The response
+  contains the updated `configOptions`. Changes persist in this session only. During a prompt the selected
+  level applies after the turn ends, even if the client cancels it.
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.

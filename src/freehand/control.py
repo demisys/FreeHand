@@ -194,8 +194,9 @@ said_item = ui.said_item
 
 
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, *, persist_user_defaults: bool = True) -> None:
         self.dir, self.cwd = session_dir, cwd
+        self.persist_user_defaults = persist_user_defaults
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
@@ -1140,7 +1141,8 @@ class Controller:
         if key == "progress_updates":
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled
-        if key in ("model", "reasoning_effort"):
-            session.save_session_setting(self.agent.cfg, key, value)
-        else:
-            session.save_setting(key, value)
+        if self.persist_user_defaults:
+            if key in ("model", "reasoning_effort"):
+                session.save_session_setting(self.agent.cfg, key, value)
+            else:
+                session.save_setting(key, value)
