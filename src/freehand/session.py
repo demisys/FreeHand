@@ -42,8 +42,9 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "or system temporary directory. Adding an image to your transcript lets you inspect it; it does not "
                 "display it in your\nreply.\n")
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
-INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
-                    "shown to them; their next message continues the session.\n")
+INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. They may want to discuss, explore, or understand "
+                    "something without requesting changes. A reply without a tool call ends your turn and is shown to "
+                    "them; their next message continues the session.\n")
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
