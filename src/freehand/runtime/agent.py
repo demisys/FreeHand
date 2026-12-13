@@ -404,7 +404,7 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
     if missing:
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
-    if name == "python" and not isinstance(args.get("reset", False), bool):
+    if name == "python" and args.get("reset") is not None and not isinstance(args["reset"], bool):
         return "python: reset must be true or false; nothing was run"
     t = args.get("timeout_s") if name in ("bash", "python") else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
@@ -1564,27 +1564,29 @@ class Agent:
 
     def _run_python(self, args: dict[str, Any], outfile: Path, cwd: str, env: dict[str, str],
                     timeout: int) -> _python_repl.Result:
+        self._check_cancel()  # A slow policy hook can be cancelled without disturbing the live namespace.
         persistent = self.cfg["python_repl"] == "stateful"
         if args.get("reset") or not persistent:
             self.close_python()
-        if self._python is None:
-            self._python = _python_repl.Worker(cwd, env)
+        worker = self._python or _python_repl.Worker(cwd, env, outfile)
+        with self._cancel_lock:
+            self._check_cancel()
+            self._python = worker
+            self._proc = worker.proc
+        self.meta["python_state"] = persistent
         try:
-            with self._cancel_lock:
-                self._check_cancel()
-                self._proc = self._python.proc
-            self.meta["python_state"] = persistent
             try:
-                result = self._python.execute(args["code"], outfile, timeout)
+                result = worker.execute(args["code"], outfile, timeout)
             finally:
                 with self._cancel_lock:
                     self._proc = None
-            self._check_cancel()
+                    interrupted = self._cancel.is_set()
+            if interrupted:
+                raise Cancelled()
         except BaseException:
             self.close_python()
             raise
         if not persistent or result.timed_out or result.crashed:
-            worker = self._python
             self.close_python()
             self.meta["python_state"] = False
             if not persistent and not result.timed_out and not result.crashed and worker.proc.returncode != 0:
@@ -1668,8 +1670,12 @@ class Agent:
         details: dict[str, Any] = {}
         if name == "python":
             prefix = "# python\n"
-            outfile.write_text(prefix, encoding="utf-8")
             reset = bool(args.get("reset"))
+            notice = ""
+            if not reset and self._python is not None and self._python.proc.poll() is not None:
+                self.close_python()
+                notice = "[Python interpreter exited between calls; state discarded, starting fresh]\n"
+            outfile.write_text(prefix + notice, encoding="utf-8")
             reused = self._python is not None and not reset
             result = self._run_python(args, outfile, cwd, env, timeout)
             rc, killed = result.exit_code, result.timed_out
@@ -1974,16 +1980,22 @@ class Agent:
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
+                disabled = name == "python" and self.cfg.get("python_repl") not in ("stateful", "stateless")
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
                     args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
                 else:
-                    result = call.get("invalid") or invalid_arguments(name, args)
+                    if disabled and isinstance(args, dict):
+                        result = call.get("invalid") or "unknown tool python"
+                    else:
+                        result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
-                # A display can follow the output file while the command runs.
-                self.observe("tool_start", name=name, args=args,
+                # Keep unsupported requests distinct from commands in both the live display and replay.
+                label = "python (disabled)" if disabled else name
+                self.journal("tool_call", tool=label, args=json.dumps(args, ensure_ascii=False))
+                shown_args = args if isinstance(args, dict) else {}
+                self.observe("tool_start", name=label, args=shown_args,
                              output=str(self.out_path(k)) if name in ("bash", "python") and not result else None)
                 if result is None:
                     try:
@@ -1999,7 +2011,7 @@ class Agent:
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+                self.observe("tool_end", name=label, args=shown_args, result=result)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):

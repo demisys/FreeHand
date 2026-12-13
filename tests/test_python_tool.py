@@ -225,3 +225,65 @@ def test_stateless_does_not_claim_success_if_finalization_fails(live):
     live.cfg["python_repl"] = "stateless"
     code = "import os, atexit\n_ = atexit.register(os._exit, 9)"
     assert "crashed (exit 9)" in live.tool_python({"code": code}, 1)
+
+
+def test_nullable_reset_is_omitted_and_does_not_clear_state(tmp_path):
+    srv = FakeResponses([[call("python", 1, code="x = 17"), call("python", 2, code="x", reset=None)], [say("done")]])
+    a = agent(tmp_path, srv, python_repl="stateful")
+    try:
+        assert a.submit("check") == ("replied", "done")
+        assert outputs(a.h)[1].startswith("17\n")
+        assert a._python is not None
+    finally:
+        a.close_python()
+        srv.close()
+
+
+def test_python_off_does_not_validate_or_display_a_python_command(tmp_path):
+    srv = FakeResponses([[call("python", 1, reset="yes"), call("python", 2, code="42")], [say("done")]])
+    a = agent(tmp_path, srv)
+    seen = []
+    a.observer = lambda kind, data: seen.append((kind, data))
+    try:
+        assert a.submit("check") == ("replied", "done")
+        assert outputs(a.h) == ["unknown tool python"] * 2
+        started = [event for kind, event in seen if kind == "tool_start"]
+        assert len(started) == 2 and all(not event["output"] and event["name"] != "python" for event in started)
+        assert not any(e["kind"] == "python" for e in export.timeline(a.h))
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_cancel_during_policy_hook_keeps_existing_worker(live, reset):
+    live.tool_python({"code": "x = 22"}, 1)
+    proc = live._python.proc
+    live.pre_bash_hook = lambda _: live.cancel()
+    with pytest.raises(Cancelled):
+        live.tool_python({"code": "x = 99", "reset": reset}, 2)
+    live.reset_cancel()
+    live.pre_bash_hook = None
+    assert live._python.proc is proc
+    assert live.tool_python({"code": "x"}, 3).startswith("22\n")
+
+
+def test_idle_worker_death_restarts_before_executing_exactly_once(live):
+    live.tool_python({"code": "x = 22"}, 1)
+    proc = live._python.proc
+    proc.kill()
+    proc.wait(timeout=3)
+    out = live.tool_python({"code": "print('executed', 'x' in globals())"}, 2)
+    assert "state discarded" in out and out.count("executed False") == 1
+    assert live._python.proc is not proc
+    results = [e for e in export.journal(live.h) if e["kind"] == "tool_result"]
+    assert not results[-1]["reused_worker"] and not results[-1]["crashed"]
+
+
+def test_broken_python_shim_reports_startup_error_without_retry(live, tmp_path):
+    shim = tmp_path / "python3"
+    shim.write_text("#!/bin/sh\necho 'interpreter unavailable' >&2\nexit 127\n")
+    shim.chmod(0o755)
+    live.cfg["shell_environment_policy"] = {"inherit": "none", "set": {"PATH": str(tmp_path)}}
+    out = live.tool_python({"code": "print('unreachable')"}, 1)
+    assert "interpreter unavailable" in out and "crashed" in out and "unreachable" not in out
+    assert live._python is None

@@ -1273,8 +1273,14 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     close = httpd.server_close
 
     def close_workbench() -> None:
-        for controller in list(hub.controllers.values()):
+        with hub.lock:
+            controllers = list(hub.controllers.values())
+        for controller in controllers:
             controller.close()
+        # Stop every turn before waiting for any one to finish saving its transcript.
+        for controller in controllers:
+            if controller.worker and controller.worker.is_alive():
+                controller.worker.join(15)
         hub.workbench.close()
         hub.html_previews.close()
         close()

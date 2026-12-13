@@ -171,3 +171,50 @@ def test_truncated_source_in_browser_history(tmp_path):
     python, bash = [e for e in control.history(d) if e["type"] == "tool"]
     assert python["args"] == {"code": '{"code":"partial'}
     assert bash["args"] == {"command": '{"command":"partial'}
+
+
+def test_server_close_stops_and_waits_for_turn_cleanup(tmp_path):
+    from freehand import server
+
+    httpd, hub = server.make_server(tmp_path)
+    c = hub.controller(session.create(tmp_path, interactive=True).name)
+    saved = threading.Event()
+    c.busy = True
+
+    def turn():
+        if c.agent._cancel.wait(3):
+            saved.set()
+
+    c.worker = threading.Thread(target=turn)
+    c.worker.start()
+    httpd.server_close()
+    assert c.closed and saved.is_set() and not c.worker.is_alive()
+
+
+def test_restore_excludes_send_and_runs_finalizers_before_restoring(client, monkeypatch):
+    session.save_setting("python_repl", "stateful")
+    c = client.hub.controller(wb.create(client))
+    target = c.cwd / "file"
+    target.write_text("original")
+    assert c.snaps.checkpoint("before edit")
+    code = "from pathlib import Path\nimport atexit\n_ = atexit.register(Path('file').write_text, 'late')"
+    assert "[exit 0" in c.agent.tool_python({"code": code}, 1)
+    target.write_text("changed")
+    restore = c.snaps.restore_paths
+    locked = []
+
+    def check_lock():
+        if c.lock.acquire(blocking=False):
+            c.lock.release()
+            return False
+        return True
+
+    def restore_with_probe(*args):
+        with ThreadPoolExecutor() as pool:
+            locked.append(pool.submit(check_lock).result(timeout=2))
+        assert target.read_text() == "late"
+        return restore(*args)
+
+    monkeypatch.setattr(c.snaps, "restore_paths", restore_with_probe)
+    assert c.revert_files(["file"])["files"]
+    assert locked == [True] and target.read_text() == "original"

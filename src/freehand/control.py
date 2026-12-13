@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import functools
 import json
 import os
 import shutil
@@ -197,6 +198,21 @@ def item_summary(item: Any) -> dict[str, Any]:
 
 
 said_item = ui.said_item
+
+
+def _restore_when_idle(method: Callable) -> Callable:
+    @functools.wraps(method)
+    def restore(self: Controller, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.idle()
+        # The checkpoint callback itself acquires the lock. Wait outside, then exclude send() and watch().
+        self._wait_snapshot()
+        with self.lock:
+            self.idle()
+            if self.closed:
+                raise ControlError("This session is closed.")
+            self.invalidate_suggestion()
+            return method(self, *args, **kwargs)
+    return restore
 
 
 class Controller:
@@ -893,45 +909,41 @@ class Controller:
                                "here. The Git panel still shows the folder's uncommitted changes.",
                                detail=str(exc)) from None
 
+    @_restore_when_idle
     def undo(self) -> dict[str, Any]:
         """Put the files back as they were before the person's last message; the model is told with the next one."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
         if self.snaps.disabled:
             raise ControlError(self.snaps.disabled)
         entries = self.snaps.entries()
         if not entries:
             raise ControlError("Nothing to undo in this session.")
+        self.agent.close_python()
         try:
             last, done = self.snaps.undo(require_end=True) or (entries[-1], [])
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
         if done:
-            self.agent.close_python()
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
         return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
 
+    @_restore_when_idle
     def revert_files(self, paths: list[str]) -> dict[str, Any]:
         """Put some of the files back as they were before the person's last message (a part of undo()); the model
         is told with the next message, in the words undo uses."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
         if self.snaps.disabled:
             raise ControlError(self.snaps.disabled)
         entries = self.snaps.entries()
         if not entries:
             raise ControlError("There is no checkpoint to put these files back to.")
         last = entries[-1]
+        self.agent.close_python()
         try:
             done = self.snaps.restore_paths(last["commit"], paths)
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
         if done:
-            self.agent.close_python()
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
@@ -964,13 +976,11 @@ class Controller:
         except SnapshotError as exc:
             return {"files": [], "off": str(exc)}
 
+    @_restore_when_idle
     def rewind(self, n: int, what: str, force: bool = False) -> dict[str, Any]:
         """Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
         message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
         restores them). The notes to the model are the terminal interface's."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
         shown = self.asked()
         if not 0 <= n < len(shown) or what not in ("conversation", "code", "both"):
             raise ControlError("There is no such message to go back to.")
@@ -994,6 +1004,8 @@ class Controller:
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
         listing = ", ".join(p for _, p in changes[:20]) + more
         overwritten: list[str] = []
+        # Finalizers can write files. Run them before computing and applying the restore, never after it.
+        self.agent.close_python()
         if code and record and changes:
             try:
                 changes = self.snaps.restore_to(record["commit"], require_end=True, force=force)
@@ -1002,7 +1014,6 @@ class Controller:
                 listing = ", ".join(p for _, p in changes[:20]) + more
             except SnapshotError as exc:
                 raise ControlError(f"The files could not be restored: {exc}") from None
-        self.agent.close_python()
         if talk and cut is not None:
             with self.lock:
                 self.agent.items = self.agent.items[:cut]
@@ -1021,21 +1032,19 @@ class Controller:
         return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk,
                 "overwritten": overwritten}
 
+    @_restore_when_idle
     def put_back(self) -> dict[str, Any]:
         """Put back the person's own changes that a forced rewind overwrote; the model is told with the next message."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
         if not self.snaps.overwritten:
             raise ControlError("There are no overwritten changes to put back.")
         before, paths = self.snaps.overwritten
+        self.agent.close_python()
         try:
             done = self.snaps.restore_paths(before, paths)
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
         self.snaps.overwritten = None
         if done:
-            self.agent.close_python()
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user put back their own changes to these files: {files}.")
         return {"files": [{"status": s, "path": p} for s, p in done]}

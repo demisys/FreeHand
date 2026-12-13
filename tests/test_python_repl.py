@@ -249,3 +249,15 @@ def test_recreated_stdout_preserves_surrogates(worker, tmp_path):
     assert worker.execute(code, out, 5).exit_code == 0
     assert worker.execute(r"print('\udcff')", out, 5).exit_code == 0
     assert out.read_bytes() == b"\xff\n"
+
+
+def test_relative_path_uses_workspace_not_harness_directory(tmp_path, monkeypatch):
+    (tmp_path / "project-bin").mkdir()
+    (tmp_path / "project-bin/python3").symlink_to(sys.executable)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    worker = Worker(str(tmp_path), {"PATH": "project-bin"})
+    try:
+        assert worker.execute("import sys; print(sys.executable)", tmp_path / "output", 5).exit_code == 0
+        assert (tmp_path / "output").read_text().strip() == str(tmp_path / "project-bin/python3")
+    finally:
+        worker.close()

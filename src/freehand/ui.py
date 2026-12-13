@@ -2195,6 +2195,7 @@ class Interactive:
             return
         what = options[choice][0]
         listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
+        self.agent.close_python()
         if "code" in what and record:
             try:
                 try:
@@ -2206,7 +2207,6 @@ class Interactive:
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
-        self.agent.close_python()
         if "conversation" in what and cut is not None:
             self.agent.items = self.agent.items[:cut]
             self.agent.save_transcript()
@@ -2266,13 +2266,13 @@ class Interactive:
                                     [("No, undo the last turn instead", ""), ("Yes, put them back", "")],
                                     filterable=False) != 1:
             return False
+        self.agent.close_python()
         try:
             done = self.snaps.restore_paths(before, paths)
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return True
         if done:
-            self.agent.close_python()
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user put back their own changes to these files: {files}.")
         self.say(f"Put back {len(done)} file{'s' * (len(done) != 1)}.", "dim")
@@ -2308,6 +2308,7 @@ class Interactive:
                        filterable=False) != 1:
             self.say("Kept.", "dim")
             return
+        self.agent.close_python()
         try:
             try:
                 _, done = self.snaps.undo() or (None, [])
@@ -2318,7 +2319,6 @@ class Interactive:
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return
-        self.agent.close_python()
         files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
         self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
                                 f"“{last['label']}”; these files are back to their earlier state: {files}.")

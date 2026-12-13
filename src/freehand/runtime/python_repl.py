@@ -139,24 +139,28 @@ def _stop(proc: subprocess.Popen, channel: socket.socket) -> None:
 
 
 class Worker:
-    def __init__(self, cwd: str, env: dict[str, str]):
+    def __init__(self, cwd: str, env: dict[str, str], startup_output: Path | None = None):
         # A bundled desktop executable isn't a Python launcher. Prefer the workspace's python3 in both cases.
-        python = shutil.which("python3", path=env.get("PATH", os.defpath))
+        # Relative PATH entries belong to the workspace, not to the process hosting the agent.
+        paths = env.get("PATH", os.defpath).split(os.pathsep)
+        search = os.pathsep.join(os.path.join(os.path.abspath(cwd), path) for path in paths)
+        python = shutil.which("python3", path=search)
         if not python and getattr(sys, "frozen", False):
             raise FileNotFoundError("python3 not found on PATH")
         # --collect-all ships source; a different Python version cannot run the bundle's bytecode.
         script = Path(__file__).with_suffix(".py").resolve(strict=True)
         self.channel, child = socket.socketpair()
-        with child:
-            try:
+        try:
+            # A broken PATH shim or interpreter fails before the first cell can redirect stderr.
+            with child, open(startup_output or os.devnull, "ab") as errors:
                 self.proc = subprocess.Popen(
                     [python or sys.executable, "-u", "-X", "utf8", str(script), str(child.fileno())],
                     cwd=cwd, env=env, start_new_session=True, pass_fds=(child.fileno(),),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
                 )
-            except BaseException:
-                self.channel.close()
-                raise
+        except BaseException:
+            self.channel.close()
+            raise
         self._finalize = weakref.finalize(self, _stop, self.proc, self.channel)
 
     def close(self) -> None:
@@ -191,4 +195,6 @@ class Worker:
 
 
 if __name__ == "__main__":
+    if sys.version_info < (3, 9):
+        sys.exit("Freehand needs Python 3.9 or later. Check python3 on PATH.")
     _serve(socket.socket(fileno=int(sys.argv[1])))
