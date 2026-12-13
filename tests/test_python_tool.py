@@ -203,3 +203,12 @@ def test_copilot_bridge_receives_enabled_spec_and_cell_result(tmp_path, monkeypa
     a = Agent(h)
     assert a.run() == 0
     assert a.meta["python_calls"] == 1 and a.meta["model_calls"] == 2 and a._python is None
+
+
+def test_stateless_failures_do_not_report_lost_state(live):
+    live.cfg["python_repl"] = "stateless"
+    timeout = live.tool_python({"code": "import time; time.sleep(10)"}, 1)
+    crash = live.tool_python({"code": "import os; os._exit(5)"}, 2)
+    assert timeout == "[killed after 1s timeout]"
+    assert crash == "[Python interpreter crashed (exit 5)]"
+    assert live._python is None

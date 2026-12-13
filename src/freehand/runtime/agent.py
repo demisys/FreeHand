@@ -1696,8 +1696,9 @@ class Agent:
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         if details.get("crashed"):
-            tail = f"[Python interpreter crashed (exit {rc}); state discarded]"
-        elif name == "python" and killed:
+            lost = "; state discarded" if details["mode"] == "stateful" else ""
+            tail = f"[Python interpreter crashed (exit {rc}){lost}]"
+        elif details.get("mode") == "stateful" and killed:
             tail = f"[killed after {timeout}s timeout; Python state discarded]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 

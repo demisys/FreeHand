@@ -1,9 +1,13 @@
 """Real interpreter processes, no model needed."""
 import os
 import signal
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
+from freehand.runtime import python_repl
 from freehand.runtime.python_repl import Worker
 
 
@@ -72,8 +76,12 @@ def test_timeout_reaps_worker(worker, tmp_path):
     assert worker.proc.returncode == -signal.SIGKILL
 
 
-def test_bundled_cli_uses_python_on_filtered_path(tmp_path, monkeypatch):
-    import sys
+@pytest.mark.parametrize("suffix", [".py", ".pyc"])
+def test_bundled_cli_uses_python_on_filtered_path(tmp_path, monkeypatch, suffix):
+    # --collect-all bundles the source even if a loader reports a bytecode path.
+    source = tmp_path / "python_repl.py"
+    source.write_bytes(Path(python_repl.__file__).read_bytes())
+    monkeypatch.setattr(python_repl, "__file__", str(source.with_suffix(suffix)))
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     (tmp_path / "python3").symlink_to(sys.executable)
     monkeypatch.setattr(sys, "executable", "not-python")
@@ -84,3 +92,63 @@ def test_bundled_cli_uses_python_on_filtered_path(tmp_path, monkeypatch):
         worker.close()
     with pytest.raises(FileNotFoundError, match="python3"):
         Worker(str(tmp_path), {"PATH": str(tmp_path / "empty")})
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_closing_stream_does_not_kill_worker_or_lose_state(worker, tmp_path, stream):
+    first = tmp_path / "first"
+    result = worker.execute(f"import sys\nx = 21\nsys.{stream}.close()", first, 5)
+    assert result.exit_code == 0 and first.read_text() == ""
+    second = tmp_path / "second"
+    assert worker.execute("print(x, file=sys.stderr)\nx * 2", second, 5).exit_code == 0
+    assert second.read_text() == "21\n42\n"
+
+
+@pytest.mark.parametrize("redirect", ["sys.stderr = io.StringIO()", "sys.stderr.close()"])
+def test_error_is_visible_even_if_stderr_is_unavailable(worker, tmp_path, redirect):
+    out = tmp_path / "out"
+    result = worker.execute(f"import sys, io\n{redirect}\nx = 2\n1 / 0", out, 5)
+    assert result.exit_code == 1 and not result.crashed
+    assert "ZeroDivisionError" in out.read_text() and "python_repl.py" not in out.read_text()
+    assert worker.execute("print(x, file=sys.stderr)", out, 5).exit_code == 0
+    assert out.read_text().endswith("\n2\n")
+
+
+def test_idle_thread_output_does_not_change_completed_cell(worker, tmp_path):
+    out = tmp_path / "first"
+    code = """import os, threading, time
+from pathlib import Path
+def later():
+    while not Path('go').exists():
+        time.sleep(0.01)
+    print('late')
+    os.write(2, b'late stderr')
+    Path('done').touch()
+threading.Thread(target=later).start()
+print('now')"""
+    assert worker.execute(code, out, 5).exit_code == 0
+    (tmp_path / "go").touch()
+    deadline = time.monotonic() + 5
+    while not (tmp_path / "done").exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert out.read_text() == "now\n"
+    assert worker.execute("print('next')", tmp_path / "second", 5).exit_code == 0
+    assert (tmp_path / "second").read_text() == "next\n"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="PYTHONSAFEPATH was added in 3.11")
+def test_safe_path_preserves_first_pythonpath_entry_and_excludes_cwd(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "worker_example.py").write_text("value = 42\n")
+    (tmp_path / "worker_example.py").write_text("value = -1\n")
+    env = dict(os.environ, PYTHONSAFEPATH="1", PYTHONPATH=str(lib), PATH=str(Path(sys.executable).parent))
+    worker = Worker(str(tmp_path), env)
+    out = tmp_path / "out"
+    try:
+        assert worker.execute("import sys, worker_example\nassert '' not in sys.path\nworker_example.value",
+                              out, 5).exit_code == 0
+        assert out.read_text() == "42\n"
+    finally:
+        worker.close()

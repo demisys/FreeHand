@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import resource
@@ -16,10 +17,10 @@ import types
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 
-def _execute(code: str, namespace: dict[str, Any]) -> int:
+def _execute(code: str, namespace: dict[str, Any], errors: TextIO) -> int:
     try:
         tree = compile(code, "<python>", "exec", flags=ast.PyCF_ONLY_AST, dont_inherit=True)
         last = None
@@ -30,28 +31,44 @@ def _execute(code: str, namespace: dict[str, Any]) -> int:
             sys.displayhook(eval(last, namespace))
         return 0
     except BaseException as exc:  # even SystemExit is a cell error, not a request to end the session
-        traceback.print_exception(type(exc), exc, exc.__traceback__.tb_next)
+        # Cell code may have closed or redirected stderr before raising.
+        traceback.print_exception(type(exc), exc, exc.__traceback__.tb_next, file=errors)
         return 1
+
+
+def _restore_stream(stream: TextIO, fd: int) -> TextIO:
+    try:
+        stream.flush()
+        return stream
+    except (ValueError, OSError):  # close() or detach() also affects sys.__stdout__ / sys.__stderr__.
+        return io.TextIOWrapper(io.FileIO(fd, "w", closefd=False), encoding="utf-8", write_through=True,
+                                errors="backslashreplace" if fd == 2 else "strict")
 
 
 def _serve(channel: socket.socket) -> None:
     # Match an interactive interpreter's imports, including `import __main__`, not the runner's globals.
-    sys.path[0] = ""
+    if not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == str(Path(__file__).parent):
+        sys.path[0] = ""
     sys.argv = [""]
     main = types.ModuleType("__main__")
     sys.modules["__main__"] = main
     channel.set_inheritable(False)
-    with channel.makefile("rb") as requests:
+    with channel.makefile("rb") as requests, open(os.devnull, "wb") as idle:
         for request in requests:
             code, output = json.loads(request)
             # Redirect descriptors too: subprocesses and native extensions need not use sys.stdout.
-            with open(output, "ab") as log:
+            with open(output, "a", encoding="utf-8", errors="backslashreplace") as log:
                 os.dup2(log.fileno(), 1)
                 os.dup2(log.fileno(), 2)
-            rc = _execute(code, main.__dict__)
-            sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
-            sys.stdout.flush()
-            sys.stderr.flush()
+                stdout, stderr = sys.stdout, sys.stderr
+                try:
+                    rc = _execute(code, main.__dict__, log)
+                    sys.stdout = sys.__stdout__ = _restore_stream(stdout, 1)
+                    sys.stderr = sys.__stderr__ = _restore_stream(stderr, 2)
+                finally:
+                    # A background thread writing between calls must not change completed history.
+                    os.dup2(idle.fileno(), 1)
+                    os.dup2(idle.fileno(), 2)
             rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
             peak = rss if sys.platform == "darwin" else rss * 1024
             channel.sendall(f"{rc} {peak}\n".encode())
@@ -81,11 +98,13 @@ class Worker:
         python = shutil.which("python3", path=env.get("PATH", os.defpath))
         if not python and getattr(sys, "frozen", False):
             raise FileNotFoundError("python3 not found on PATH")
+        # --collect-all ships source; a different Python version cannot run the bundle's bytecode.
+        script = Path(__file__).with_suffix(".py").resolve(strict=True)
         self.channel, child = socket.socketpair()
         with child:
             try:
                 self.proc = subprocess.Popen(
-                    [python or sys.executable, "-u", "-X", "utf8", str(Path(__file__).resolve()), str(child.fileno())],
+                    [python or sys.executable, "-u", "-X", "utf8", str(script), str(child.fileno())],
                     cwd=cwd, env=env, start_new_session=True, pass_fds=(child.fileno(),),
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
