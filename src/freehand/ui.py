@@ -1074,6 +1074,8 @@ class Renderer:
             if self.live:
                 self.gap("tool")
                 self.c.print(head)
+            elif name == "python" and args.get("reset") is True:
+                self.c.print(Text("Reset Python", style="dim"))
             self.output_lines(body, "" if self.live or ok else status)
             self.last_output = (head, result)
         else:
@@ -2198,19 +2200,27 @@ class Interactive:
         if choice is None or options[choice][0] == "Never mind":
             return
         what = options[choice][0]
-        listing = ", ".join(p for _, p in changes[:20]) + (f" and {len(changes) - 20} more" if len(changes) > 20 else "")
-        self.agent.close_python()
         if "code" in what and record:
             try:
+                session.close_before_restore(self.agent, self.snaps)
                 try:
-                    self.snaps.restore_to(record["commit"])
+                    changes = self.snaps.restore_to(record["commit"])
                 except SnapshotConflict as exc:
                     if not self.overwrite_ok(exc):
                         return
-                    self.snaps.restore_to(record["commit"], force=True)
+                    changes = self.snaps.restore_to(record["commit"], force=True)
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
+            files = f"{len(changes)} file{'s' * (len(changes) != 1)}"
+        else:
+            active = self.agent._python is not None
+            self.agent.close_python()
+            if active and record and record.get("commit") and not self.snaps.disabled:
+                with contextlib.suppress(SnapshotError):
+                    changes = self.snaps.changes_since(record["commit"])
+        more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
+        listing = ", ".join(p for _, p in changes[:20]) + more
         if "conversation" in what and cut is not None:
             session.rewind_state(self.agent.meta, record)
             self.agent.items = self.agent.items[:cut]
@@ -2225,7 +2235,7 @@ class Interactive:
                                         f"the files kept the changes made after it: {listing}.")
             self.prefill = text
             self.redraw_conversation()
-        elif "code" in what:
+        elif "code" in what and changes:
             self.agent.notes.append(f"[harness] the user put the files back as they were before their message "
                                     f"“{firsts[pick][:80]}”: {listing}.")
         self.say(f"Rewound to before “{tui.fit(firsts[pick], 60)}”: " + {
@@ -2297,6 +2307,11 @@ class Interactive:
         last = entries[-1]
         changes = self.snaps.changes_since(last["commit"])
         if not changes:
+            try:
+                session.close_before_restore(self.agent, self.snaps)
+            except SnapshotError as exc:
+                self.say(str(exc), "err")
+                return
             self.snaps._save(entries[:-1])
             self.say(f"No file changes since before “{label_text(last)}”. /undo again to go further back.", "dim")
             return
@@ -2313,8 +2328,8 @@ class Interactive:
                        filterable=False) != 1:
             self.say("Kept.", "dim")
             return
-        self.agent.close_python()
         try:
+            session.close_before_restore(self.agent, self.snaps)
             try:
                 _, done = self.snaps.undo() or (None, [])
             except SnapshotConflict as exc:

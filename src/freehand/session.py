@@ -24,6 +24,7 @@ except ImportError:
 from freehand import modelmetadata
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model
+from freehand.snapshots import SnapshotError, Snapshots
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -700,6 +701,20 @@ def message_checkpoint(agent: Agent, text: str) -> dict[str, Any]:
     return record
 
 
+def close_before_restore(agent: Agent, snaps: Snapshots) -> None:
+    if agent._python is None:
+        return
+    # Exit handlers can write after the turn's recorded end. Such writes and concurrent user edits cannot be
+    # distinguished, and neither appeared in the preview. Never extend the turn's ownership to include them.
+    before = snaps._commit("before Python shutdown")
+    agent.close_python()
+    changed = snaps.changes_since(before)
+    if changed:
+        paths = ", ".join(path for _, path in changed[:10])
+        raise SnapshotError(f"Files changed while Python was closing: {paths}. Nothing was restored. "
+                            "Review these changes before trying again.")
+
+
 def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None) -> None:
     if "python_state" in meta:
         meta["python_state"] = bool(record and record.get("python_state"))
@@ -864,6 +879,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     open_console = False
     from freehand import export
     known = export._known_calls(d)
+    python_start: int | None = None
     args: dict[str, Any] = {}
     for ev in export.journal(d):
         kind = ev.get("kind")
@@ -878,6 +894,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
         elif kind == "assistant" and ev.get("text"):
             out += ["## Model", "", str(ev["text"]), ""]
         elif kind == "tool_call":
+            python_start = len(out) if ev.get("tool") == "python" else None
             args = export._args(str(ev.get("args") or ""), known)
             if ev.get("tool") == "bash":
                 out += [f"{fence}console", "$ " + export.command_source("bash", args)]
@@ -891,8 +908,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
         elif kind == "tool_result" and ev.get("tool") in ("bash", "python"):
-            if ev.get("tool") == "python" and ev.get("reset") is True:
-                out += ["**Reset Python**", ""]
+            if ev.get("tool") == "python" and ev.get("reset") is True and python_start is not None:
+                out[python_start:python_start] = ["**Reset Python**", ""]
             if not open_console:
                 out += [f"{fence}console"]
             text = export.command_output({"result": ev, "args": args})

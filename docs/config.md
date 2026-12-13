@@ -382,17 +382,22 @@ If a directory was removed and recreated or imports are stale, `reset: true` sta
 cell. Use an empty `code` string to just reset. Resetting does not undo file changes.
 
 - A timeout, interrupt during a cell, or crash discards the worker. A restart, rewind, Undo, Revert or Put back
-  also starts the next cell fresh. Python objects are never serialized.
+  also starts the next cell fresh. Python objects are never serialized. If tracked files change while Python
+  closes during Undo or a file rewind, Freehand stops before restoring anything. Review those changes and retry.
+  Files written after the turn are not automatically treated as part of that turn's edits.
 - A browser branch gets a new interpreter; the original live conversation keeps its own. Switching terminal
   sessions (`/fork`, `/new`, `/resume`) closes the old interpreter. Using the same session from another Freehand
   process does not transfer its variables; resyncing the history also discards the old interpreter.
 - Normal closure gives Python one second to flush writes and run exit handlers. A hang, timeout or cancellation
   can prevent cleanup. Close files explicitly before reading them elsewhere. Processes still in the worker's
-  process group are killed on closure, including ones started by earlier cells.
+  process group are killed on closure, including ones started by earlier cells. A failed stateful shutdown is
+  recorded in `log/harness.log`. Stateless cells include output from their exit handlers.
 - Finish background work within the cell: thread output can appear during a later call. A child can append to
   the raw log after completion, but replay stops at the recorded byte count. With `spawn` or `forkserver`, use
-  functions from importable modules, not functions defined inside a cell. Avoid repurposing stdout/stderr file
-  descriptors or replacing standard-library internals. A logging handler attached to a closed stream stays broken.
+  functions from importable modules, not functions defined inside a cell. A raw `os.fork()` child that reaches
+  the end of a cell exits without running the parent's cleanup. Flush or close files in the child explicitly.
+  Avoid repurposing stdout/stderr file descriptors or replacing standard-library internals. A logging handler
+  attached to a stream you explicitly closed stays broken.
 
 #### Permissions and hooks
 

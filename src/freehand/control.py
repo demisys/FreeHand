@@ -479,6 +479,8 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] in ("bash", "python"):
                 output, ok, status = ui.bash_parts(output)
+            elif data["name"] == "python (disabled)":
+                ok, status = False, "not run"
             event = {"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status}
             if data["name"] == "python" and status not in ("not run", "stopped"):
                 event["reset"] = data["args"].get("reset") is True
@@ -917,8 +919,8 @@ class Controller:
         entries = self.snaps.entries()
         if not entries:
             raise ControlError("Nothing to undo in this session.")
-        self.agent.close_python()
         try:
+            session.close_before_restore(self.agent, self.snaps)
             last, done = self.snaps.undo(require_end=True) or (entries[-1], [])
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
@@ -990,22 +992,28 @@ class Controller:
         firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
         text = shown[n]["text"]
         cut = self.cut_point(record, text, sum(1 for f in firsts[:n] if f == firsts[n]))
-        changes: list[tuple[str, str]] = []
-        if record and record.get("commit") and not self.snaps.disabled:
-            try:
-                changes = self.snaps.changes_since(record["commit"])
-            except SnapshotError:
-                changes = []
         code, talk = what in ("code", "both"), what in ("conversation", "both")
         if talk and cut is None:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
+        saved = record and record.get("commit") and not self.snaps.disabled
+        if code and not talk and not saved:
+            raise ControlError("No saved file checkpoint for this message.")
+        changes: list[tuple[str, str]] = []
+        try:
+            if code and saved:
+                session.close_before_restore(self.agent, self.snaps)
+            else:
+                self.agent.close_python()
+            if saved:
+                changes = self.snaps.changes_since(record["commit"])
+        except SnapshotError as exc:
+            if code:
+                raise ControlError(f"The files could not be restored: {exc}") from None
         if code and not talk and not changes:
             raise ControlError("The files have not changed since this message.")
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
         listing = ", ".join(p for _, p in changes[:20]) + more
         overwritten: list[str] = []
-        # Finalizers can write files. Run them before computing and applying the restore, never after it.
-        self.agent.close_python()
         if code and record and changes:
             try:
                 changes = self.snaps.restore_to(record["commit"], require_end=True, force=force)

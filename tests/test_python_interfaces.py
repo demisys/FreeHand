@@ -44,6 +44,7 @@ def test_live_history_replay_and_exports(client):
             assert control.item_summary(item)["preview"].startswith("import time")
         md, html = session.export_markdown(c.dir), export.export_html(c.dir)
         assert f"````python\n{code}\n````" in md and "<live>\n42" in md and "Reset Python" in md
+        assert md.index("**Reset Python**") < md.index("````python")
         assert "Python · reset" in html and "&lt;live&gt;\n42" in html and "<live>" not in html
         assert all("ZeroDivisionError" in text and "# python" not in text for text in (md, html))
         r = ui.Renderer(Console(file=io.StringIO(), width=110), live=True)
@@ -344,3 +345,88 @@ def test_completed_cell_output_stops_at_recorded_byte_offset(tmp_path):
             assert "☃" in view and "late output" not in view
     finally:
         a.close_python()
+
+
+def setup_late_write(owner):
+    text = "register a finalizer"
+    agent, snaps = owner.agent, owner.snaps
+    commit = snaps.checkpoint(text)
+    owner.save_messages([{**session.message_checkpoint(agent, text), "commit": commit}])
+    agent.items.append(agent.provider.user([{"type": "input_text", "text": text}]))
+    agent.journal("user", text=text)
+    agent.save_transcript()
+    code = "import atexit, pathlib\n_ = atexit.register(pathlib.Path('late.txt').write_text, 'late')"
+    assert "[exit 0" in agent.tool_python({"code": code}, 1)
+    snaps.finish(commit, snaps.diff(commit, max_chars=0)["to"])
+    assert not (snaps.workdir / "late.txt").exists()
+
+
+@pytest.mark.parametrize("what", ["both", "code", "undo", "conversation"])
+def test_rewind_accounts_for_shutdown_writes_without_claiming_user_edits(client, what):
+    session.save_setting("python_repl", "stateful")
+    c = client.hub.controller(wb.create(client))
+    setup_late_write(c)
+    c.mine()
+    if what == "conversation":
+        assert c.rewind(0, what)["conversation"]
+        assert "late.txt" in c.agent.notes[-1]
+    else:
+        with pytest.raises(control.ControlError, match=r"Python.*late\.txt"):
+            c.undo() if what == "undo" else c.rewind(0, what)
+        assert c.messages() and c.agent.items and c.snaps.entries()
+        (c.cwd / "personal.txt").write_text("my edit")
+        assert c.rewind(0, "both")["files"] == 0
+        assert (c.cwd / "personal.txt").read_text() == "my edit"
+    assert (c.cwd / "late.txt").read_text() == "late"
+
+
+def test_terminal_rewind_stops_before_restoring_if_files_change_on_exit(tmp_path, monkeypatch):
+    session.save_setting("python_repl", "stateful")
+    tmp_path = tmp_path / "project"
+    tmp_path.mkdir()
+    d = session.create(tmp_path, interactive=True)
+    app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=110))
+    setup_late_write(app)
+    (tmp_path / "mine").write_text("unchanged by rewind")
+    seen = []
+    monkeypatch.setattr(app, "say", lambda text, *rest: seen.append(text))
+    monkeypatch.setattr(app, "select", lambda *args, **kwargs: 0)
+    app.rewind()
+    assert app.messages() and app.agent.items and app.snaps.entries()
+    assert "late.txt" in seen[-1] and (tmp_path / "mine").read_text() == "unchanged by rewind"
+    app.rewind()
+    assert not app.agent.items and not app.agent.meta.get("python_state")
+    assert (tmp_path / "mine").read_text() == "unchanged by rewind"
+
+
+def test_terminal_fork_closes_python_and_reports_discarded_state(tmp_path, monkeypatch):
+    session.save_setting("python_repl", "stateful")
+    tmp_path = tmp_path / "project"
+    tmp_path.mkdir()
+    d = session.create(tmp_path, interactive=True)
+    app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=110))
+    setup_late_write(app)
+    seen = []
+    monkeypatch.setattr(app, "say", lambda text, *rest: seen.append(text))
+    monkeypatch.setattr(app, "start_over", lambda: None)
+    app.fork()
+    assert app.dir != d and app.agent._python is None and "Python variables" in seen[-1]
+    assert (tmp_path / "late.txt").read_text() == "late"
+
+
+def test_disabled_call_reports_failure_to_browser_and_acp(client):
+    c = client.hub.controller(wb.create(client))
+    seen = []
+    c.listeners.append(seen.append)
+    c.observe("tool_end", {"name": "python (disabled)", "result": "unknown tool python", "args": {}})
+    assert not seen[-1]["ok"] and seen[-1]["status"] == "not run"
+
+
+def test_non_live_renderer_confirms_only_executed_resets():
+    output = io.StringIO()
+    r = ui.Renderer(Console(file=output, width=110), live=False)
+    args = {"code": "print('ready')", "reset": True}
+    for result in ("python: blocked by hook", "ready\n[exit 0, 0.1s]"):
+        r.tool_start("python", args)
+        r.tool_end("python", args, result)
+    assert output.getvalue().count("Reset Python") == 1
