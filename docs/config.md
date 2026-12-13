@@ -344,6 +344,46 @@ of your own (a gateway, a proxy, a local server, any `openai-chat` service) no k
 names one, so a key is never handed to a service it was not issued for. To send the OpenAI key through a proxy of
 yours, say so: `"api_key_env": "OPENAI_API_KEY"`.
 
+### Experimental Python tool
+
+Bash is always available. To add a native `python` tool for **new sessions**, choose **Settings → General →
+Commands and network → Python tool (experimental)** in the browser or desktop app, or add this to
+`~/.freehand/config.json`:
+
+```json
+{
+  "python_repl": "stateful"
+}
+```
+
+| `python_repl` | What the model gets |
+|---|---|
+| `"off"` (default) | Bash alone, with the original prompt and tool definition |
+| `"stateful"` | Bash and Python; imports and variables persist between calls and messages in a live session |
+| `"stateless"` | The same two tools, but a fresh interpreter for every Python call |
+
+Python starts lazily in the session working directory. It uses `python3` on the filtered `PATH` (Python 3.9 or
+later), falling back to Freehand's own Python if available. The bundled desktop app needs a separate `python3`.
+Packages must be installed for that interpreter. Activating a virtual environment in a Bash call does not change it.
+
+A call takes `code` and a user-facing `description`, with optional `timeout_s` and `reset`. The result combines
+stdout and stderr, displays the final expression unless it is `None`, and reports the exit status. Like Bash, it
+uses `bash_timeout_s` (120 seconds by default) and `tool_output_max_chars` (40,000 by default). Full output is saved
+in the session's `log/outputs/` directory. Standard input is closed. Code, output and exceptions can appear in
+history and exports; don't put secrets in them.
+
+In stateful mode, a Python exception does **not** roll back earlier statements. The interpreter also remembers
+changes to its working directory, environment and module cache. Editing a file on disk does not reload an imported
+module. `reset: true` starts clean **before** executing the cell; use an empty `code` string to just reset.
+Resetting Python does not undo file changes. A timeout, interruption of an executing cell, or crash discards the
+worker. Rewinding, undoing file changes, branching or reopening after a restart does not restore Python objects.
+Interpreter state is never serialized. A branch starts fresh without clearing the original session's variables.
+
+The worker runs in a separate process, **not a sandbox**. It has the same user permissions as Bash and inherits
+`shell_environment_policy` at startup. In sessions with command hooks, `pre_bash` and `post_bash` see an equivalent
+shell-quoted `python3 -c …` for each cell. The code runs directly in Python, not through a shell. A rejected call
+does not run or reset the interpreter. See [comparing Python modes](benchmarks.md#python-tool).
+
 ### Commands, trust and hooks
 
 Freehand has no sandbox: commands run with your account's permissions. See the

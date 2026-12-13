@@ -143,6 +143,9 @@ For weaker models these presets are a crutch; for frontier models they become a 
 | How long a command runs (execution) | fixed timeouts and poll intervals | the model sets each command's timeout and can run jobs detached |
 | What stays in context (memory) | automatic compaction at a fixed threshold | the model manages its own context at runtime |
 
+Bash is the only tool by default. An [experimental Python tool](docs/config.md#experimental-python-tool) can run
+alongside it with a persistent or fresh interpreter. See [the three-mode comparison](docs/benchmarks.md#python-tool).
+
 Automatic compaction is still available as an option and is off by default. If you prefer it, turn it on in
 **Settings → Context** or in `config.json`; see [docs/config.md](docs/config.md#optional-context-compaction).
 While it is off, a last-resort fallback summarizes only when the context would no longer fit the model's window, so
