@@ -877,13 +877,17 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             if ev.get("tool") == "bash":
                 out += [f"{fence}console", f"$ {args.get('command', '')}"]
                 open_console = True
+            elif ev.get("tool") == "python":
+                if args.get("reset"):
+                    out += ["**Reset Python**", ""]
+                out += [f"{fence}python", export.command_source("python", args), fence, ""]
             elif ev.get("tool") == "apply_patch":
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
             elif ev.get("tool") == "finish":
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
-        elif kind == "tool_result" and ev.get("tool") == "bash":
+        elif kind == "tool_result" and ev.get("tool") in ("bash", "python"):
             if not open_console:
                 out += [f"{fence}console"]
             text = ""
@@ -894,7 +898,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             body = text.rstrip("\n").splitlines()
             if len(body) > max_output_lines:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
-            status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
+            status = export.command_status(ev)
             out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
             open_console = False
         elif kind == "transcript_edit" and ev.get("viewed"):

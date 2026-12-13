@@ -880,10 +880,14 @@ function addTool(name, args) {
     run.open = true;
   }
   const summary = el("summary");
-  const description = name === "bash" ? toolDescription(args) : "";
+  const python = name === "python";
+  const command = String((python ? args.code : args.command) ?? "");
+  const label = args.reset === true ? "Python · reset" : "Python";
+  const description = python ? label + (toolDescription(args) ? `: ${toolDescription(args)}` : "")
+    : name === "bash" ? toolDescription(args) : "";
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
-  else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
+  else if (name === "bash") cmd.append(icon("prompt"), command);
   else cmd.textContent = `${name} ${JSON.stringify(args)}`;
   const status = el("span", "status", "running");
   summary.append(cmd, status);
@@ -892,9 +896,9 @@ function addTool(name, args) {
     box.dataset.description = description;
     summary.title = description;
     // Keep the executed source separate from its human-facing title, never replace or abbreviate it.
-    const source = el("pre", "raw-command", String(args.command ?? ""));
+    const source = el("pre", "raw-command", command);
     source.tabIndex = 0;
-    source.setAttribute("aria-label", "Bash command");
+    source.setAttribute("aria-label", python ? "Python code" : "Bash command");
     box.append(source);
   }
   const output = el("pre", "tool-output");
@@ -902,7 +906,7 @@ function addTool(name, args) {
   output.setAttribute("aria-label", "Command output");
   box.append(output);
   box.open = !description;
-  return { box, output, status, args, command: String(args.command ?? name), started: Date.now(), live: "" };
+  return { box, output, status, args, command: command || name, started: Date.now(), live: "" };
 }
 
 function endTool(tool, data) {

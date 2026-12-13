@@ -167,19 +167,26 @@ def test_invalid_json_and_failed_save_preserve_draft_and_do_not_change_settings(
 
 def test_general_keeps_limits_and_environment_folded_and_saves_only_them(client, chrome_page):
     session.save_setting("model", "kept-model")
-    start(chrome_page, client, wb.create(client))
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
     chrome_page.eval("void openSettings('defaults')")
     chrome_page.wait_for("Boolean(document.querySelector('[data-section=limits] details.more-settings'))")
     assert not chrome_page.eval("document.querySelector('[data-section=limits] details').open")
     assert chrome_page.eval("Boolean(document.querySelector('[data-section=limits] "
                             "textarea[aria-label=\"Shell environment policy\"]'))")
+    mode = "document.querySelector('[data-section=limits] [aria-label=\"Python tool (experimental)\"]')"
+    assert chrome_page.eval(mode + ".value") == "off"
     chrome_page.eval("document.querySelector('[data-section=limits] details').open = true; "
+                     f"{mode}.value = 'stateless'; "
                      "document.querySelector('[data-section=limits] [aria-label=\"Command timeout\"]').value = '77'; "
                      "[...document.querySelectorAll('[data-section=limits] button')].find(b => b.textContent === 'Save')"
                      ".click()")
     chrome_page.wait_for("[...document.querySelectorAll('.toast')].some(t => t.textContent.includes('Saved'))")
     settings = session.read_settings()
     assert settings["bash_timeout_s"] == 77 and settings["model"] == "kept-model"
+    assert settings["python_repl"] == "stateless"
+    assert client.hub.controller(sid).agent.cfg["python_repl"] == "off"
+    assert client.hub.controller(wb.create(client)).agent.cfg["python_repl"] == "stateless"
     # there is no Advanced page any more: the model and connection parts are each connection's Advanced settings
     assert not chrome_page.eval("Boolean(document.querySelector('#dialog nav button[data-tab=connections]'))")
 

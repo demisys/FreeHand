@@ -557,3 +557,22 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def test_python_cells_use_execute_events_and_keep_state_across_prompts(peers, tmp_path):
+    srv = FakeResponses([[call("python", 1, code="x = 21")], [say("first")],
+                         [call("python", 2, code="2 * x")], [say("second")]])
+    configure(srv)
+    session.save_setting("python_repl", "stateful")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        for text in ("first", "second"):
+            assert peer.response(peer.prompt(sid, text))["result"]["stopReason"] == "end_turn"
+        calls = updates(peer, "tool_call")
+        assert [c["kind"] for c in calls] == ["execute", "execute"]
+        assert calls[1]["rawInput"]["code"] == "2 * x"
+        assert updates(peer, "tool_call_update")[-1]["content"][0]["content"]["text"] == "42"
+    finally:
+        srv.close()

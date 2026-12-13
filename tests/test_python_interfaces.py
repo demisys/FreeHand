@@ -1,0 +1,105 @@
+"""Offline checks for live Python, history, and cleanup in the interactive interfaces."""
+from __future__ import annotations
+
+import io
+import json
+
+from rich.console import Console
+
+from fakes import FakeResponses, call, say
+from freehand import control, export, session, ui
+from repl_driver import wait_until
+import test_workbench as wb
+
+client = wb.client
+
+
+def test_live_history_replay_and_exports(client):
+    code = "import time\nprint('<live>')\ntime.sleep(0.7)\n6 * 7"
+    args = {"code": code, "reset": True, "description": "Calculate a product"}
+    srv = FakeResponses([[call("python", 1, **args), call("python", 2, code="1/0")], [say("Done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("python_repl", "stateful")
+        c = client.hub.controller(wb.create(client))
+        events = []
+        c.listeners.append(events.append)
+        c.send("Run calculations")
+        wait_until(lambda: not c.busy, what="the turn to end")
+        start = next(e for e in events if e["type"] == "tool_start")
+        assert control.doing(start, None)["text"] == args["description"]
+        assert "".join(e["delta"] for e in events if e["type"] == "tool_output") == "<live>\n"
+        assert c.state()["commands"] == 2
+        for tools in ([e for e in events if e["type"] == "tool_end"],
+                      [e for e in control.history(c.dir) if e["type"] == "tool"]):
+            first, second = tools
+            assert first["name"] == "python" and first["ok"] and first["output"] == "<live>\n42"
+            assert not second["ok"] and second["status"].startswith("exit 1") and "ZeroDivision" in second["output"]
+        assert tools[0]["args"] == args
+        for item in ({"type": "function_call", "name": "python", "arguments": json.dumps(args)},
+                     {"role": "assistant", "content": [{"type": "tool_use", "name": "python", "input": args}]}):
+            assert control.item_summary(item)["preview"].startswith("import time")
+        md, html = session.export_markdown(c.dir), export.export_html(c.dir)
+        assert f"````python\n{code}\n````" in md and "<live>\n42" in md and "Reset Python" in md
+        assert "Python · reset" in html and "&lt;live&gt;\n42" in html and "<live>" not in html
+        assert all("ZeroDivisionError" in text and "# python" not in text for text in (md, html))
+        r = ui.Renderer(Console(file=io.StringIO(), width=110), live=True)
+        for entry in export.timeline(c.dir):
+            if entry["kind"] == "python":
+                r.replay(entry)
+        assert "Ran 2 Python cells · 1 failed" in r.group_text(r.group).plain
+        details = r.group_detail(r.group).plain
+        assert "Python: import time" in details and "reset" in details and "6 * 7" in details
+        assert "42" in details and "ZeroDivisionError" in details
+    finally:
+        srv.close()
+
+
+def test_web_defaults_branch_rewind_undo_and_trash(client):
+    srv = FakeResponses([[call("python", 1, code="x = 5\nfrom pathlib import Path\nPath('a').touch()")],
+                         [say("made")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        assert wb.post(client, "advanced", values={"python_repl": True})[0] == 400
+        assert wb.post(client, "advanced", values={"python_repl": "stateful"})[0] == 200
+        assert wb.get(client, "advanced")[1]["values"]["python_repl"] == "stateful"
+        c = client.hub.controller(wb.create(client))
+        c.send("make a file")
+        wait_until(lambda: not c.busy, what="the turn to end")
+        worker = c.agent._python.proc
+        branch = client.hub.controller(c.branch(0).name)
+        assert branch.agent.tool_python({"code": "'x' in globals()"}, 3).startswith("False\n")
+        assert c.agent.tool_python({"code": "x"}, 3).startswith("5\n")
+        assert c.undo()["files"] and worker.poll() is not None
+        assert not (c.cwd / "a").exists()
+        proc = branch.agent._python.proc
+        branch.rewind(0, "conversation")
+        assert proc.poll() is not None
+        assert branch.agent.tool_python({"code": "1"}, 4).startswith("1\n")
+        proc = branch.agent._python.proc
+        client.hub.remove(branch.dir.name)
+        assert proc.poll() is not None
+    finally:
+        srv.close()
+
+
+def test_terminal_mixed_commands_and_switch(tmp_path):
+    session.save_setting("python_repl", "stateful")
+    first = session.create(tmp_path, interactive=True)
+    app = ui.Interactive(first, tmp_path, console=Console(file=io.StringIO(), width=110))
+    r = app.renderer
+    r.live = True
+    r.tool_start("bash", {"command": "cat a"})
+    r.tool_end("bash", {}, "hi\n[exit 0, 0.1s]")
+    args = {"code": "print('test')"}
+    r.tool_start("python", args)
+    assert r.doing() == "Running"
+    assert "Reading 1 file, running 1 Python cell" in r.group_text(r.group).plain
+    result = app.agent.tool_python(args, 1)
+    proc = app.agent._python.proc
+    r.tool_file = str(app.agent.out_path(1))
+    assert r.live_tail(3) == ["test"] and r.output_so_far() == "test\n"
+    r.tool_end("python", args, result)
+    assert "Python: print('test')" in r.group_detail(r.group).plain
+    app.open(session.create(tmp_path, interactive=True))
+    assert proc.poll() is not None and app.agent._python is None

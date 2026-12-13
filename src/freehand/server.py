@@ -670,8 +670,7 @@ class Hub:
         for terminal in owned:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
-        c.closed = True
-        c.suggestions.cancel()
+        c.close()
         with self.lock:
             self.controllers.pop(sid, None)
         trash = auth.home() / "trash"
@@ -1275,8 +1274,7 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
 
     def close_workbench() -> None:
         for controller in list(hub.controllers.values()):
-            controller.closed = True
-            controller.suggestions.cancel()
+            controller.close()
         hub.workbench.close()
         hub.html_previews.close()
         close()

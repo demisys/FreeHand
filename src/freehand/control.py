@@ -52,10 +52,11 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         args = event.get("args") if isinstance(event.get("args"), dict) else {}
         description = args.get("description")
         description = " ".join(description.split())[:120] if isinstance(description, str) else ""
-        line = description or next((ln.strip() for ln in str(args.get("command") or "").splitlines() if ln.strip()), "")
+        source = export.command_source(event.get("name", ""), args)
+        line = description or next((ln.strip() for ln in source.splitlines() if ln.strip()), "")
         if description:
             label = {"label": description}
-        return ({"kind": "command", "text": line[:160], **label} if event.get("name") == "bash"
+        return ({"kind": "command", "text": line[:160], **label} if event.get("name") in ("bash", "python")
                 else {"kind": "tool", "text": str(event.get("name") or ""), **label})
     if kind == "retry":
         return {"kind": "retrying", **label}
@@ -132,17 +133,17 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
-        elif k in ("bash", "apply_patch", "view_image"):
+        elif k in ("bash", "python", "apply_patch", "view_image"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts")}
-            if k == "bash" and r:
+            if k in ("bash", "python") and r:
                 took = f"{float(r.get('duration_s') or 0):.1f}s"
                 ok = r.get("exit_code") == 0 and not r.get("killed")
-                entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
+                entry.update(output=clip(export.command_output(e).rstrip("\n")), ok=ok,
                              status=(f"killed after {took}" if r.get("killed") else took if ok
-                                     else f"exit {r.get('exit_code')} · {took}"))
+                                     else f"{export.command_status(r)} · {took}"))
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
             out.append(entry)
@@ -173,12 +174,15 @@ def item_summary(item: Any) -> dict[str, Any]:
             texts.append(content)
         for b in blocks:
             if isinstance(b, dict):
-                texts.append(str(b.get("text") or b.get("content") or (b.get("input") or {}).get("command") or ""))
+                source = export.command_source(b.get("name", ""), b.get("input") or {})
+                texts.append(str(b.get("text") or b.get("content") or source))
         texts.append(str(item.get("output") or ""))
         texts += [str(part.get("text") or "") for part in item.get("summary") or [] if isinstance(part, dict)]
         if typ == "function_call":
             try:
-                texts.append(str(json.loads(item.get("arguments") or "{}").get("command") or item.get("arguments")))
+                args = json.loads(item.get("arguments") or "{}")
+                source = export.command_source(item.get("name", ""), args) if isinstance(args, dict) else ""
+                texts.append(str(source or item.get("arguments")))
             except ValueError:
                 texts.append(str(item.get("arguments")))
         for call in item.get("tool_calls") or []:
@@ -313,7 +317,7 @@ class Controller:
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
-                "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
+                "commands": m.get("bash_calls", 0) + m.get("python_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "queued_messages": waiting, "pending": dict(self.pending)}
 
@@ -390,6 +394,14 @@ class Controller:
         """What this process wrote to the journal is not another's work."""
         self.journal_size = self._journal_size()
 
+    def close(self) -> None:
+        self.closed = True
+        self.suggestions.cancel()
+        if self.busy:
+            self.interrupt()
+        else:
+            self.agent.close_python()
+
     def watch(self) -> None:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
         again as it now is ("external"), with whether that turn still runs; once it ends, this agent takes up its
@@ -440,13 +452,13 @@ class Controller:
         elif kind == "tool_start":
             self._turn_tools += 1
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
-            if data["name"] == "bash":
+            if data["name"] in ("bash", "python"):
                 self.follow_output()
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
             output, ok, status = str(data["result"]), True, ""
-            if data["name"] == "bash":
+            if data["name"] in ("bash", "python"):
                 output, ok, status = ui.bash_parts(output)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
         elif kind == "compaction_start":
@@ -632,6 +644,8 @@ class Controller:
             with self.lock:
                 self.mine()
                 self.busy = False
+                if self.closed:
+                    self.agent.close_python()
                 self.stopping = False
                 if self.deferred:
                     # A failed turn must not silently discard the follow-ups it never started.
@@ -884,6 +898,7 @@ class Controller:
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
         if done:
+            self.agent.close_python()
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
@@ -906,6 +921,7 @@ class Controller:
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
         if done:
+            self.agent.close_python()
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
@@ -976,6 +992,7 @@ class Controller:
                 listing = ", ".join(p for _, p in changes[:20]) + more
             except SnapshotError as exc:
                 raise ControlError(f"The files could not be restored: {exc}") from None
+        self.agent.close_python()
         if talk and cut is not None:
             with self.lock:
                 self.agent.items = self.agent.items[:cut]
@@ -1008,6 +1025,7 @@ class Controller:
             raise ControlError(f"The files could not be restored: {exc}") from None
         self.snaps.overwritten = None
         if done:
+            self.agent.close_python()
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user put back their own changes to these files: {files}.")
         return {"files": [{"status": s, "path": p} for s, p in done]}

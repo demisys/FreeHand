@@ -391,7 +391,8 @@ class Deferred:
 KINDS = {"search": ("Searching for", "Searched for", "pattern", "patterns"),
          "read": ("Reading", "Read", "file", "files"),
          "list": ("Listing", "Listed", "directory", "directories"),
-         "run": ("Running", "Ran", "shell command", "shell commands")}
+         "run": ("Running", "Ran", "shell command", "shell commands"),
+         "python": ("Running", "Ran", "Python cell", "Python cells")}
 SEARCH = {"grep", "rg", "ag", "ack", "find", "fd", "git grep"}
 READ = {"cat", "head", "tail", "less", "more", "nl", "wc", "bat"}
 LIST = {"ls", "tree", "du", "exa", "eza"}
@@ -414,9 +415,9 @@ def command_kind(command: str) -> str:
     return "run"
 
 
-def summary_text(commands: list[str], active: bool) -> Text:
+def summary_text(commands: list[str], active: bool, python_cells: int = 0) -> Text:
     """ "Read 2 files, ran 1 shell command", or while one runs "Reading 2 files, running 1 shell command…"."""
-    counts: dict[str, int] = {}
+    counts: dict[str, int] = {"python": python_cells} if python_cells else {}
     for c in commands:
         k = command_kind(c)
         counts[k] = counts.get(k, 0) + 1
@@ -457,7 +458,7 @@ STOPPED = "[stopped]"     # the result of a command the person stopped with Esc,
 
 
 def bash_parts(result: str) -> tuple[str, bool, str]:
-    """A bash result as (output, succeeded, status such as "2.0s" or "exit 1 · 2.0s")."""
+    """A command result as (output, succeeded, status such as "2.0s" or "exit 1 · 2.0s")."""
     body, _, tail = result.rpartition("\n")
     if not tail.startswith("["):
         body, tail = result, ""
@@ -467,7 +468,7 @@ def bash_parts(result: str) -> tuple[str, bool, str]:
 
 
 class Commands:
-    """The shell commands between two other things on the thread, shown as one summary line once they are done."""
+    """The commands between two other things on the thread, shown as one summary line once they are done."""
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []      # command, result (None while it runs)
@@ -653,7 +654,7 @@ class Renderer:
         """What the model is doing right now, for the activity line: the reasoning step under way by its title,
         else writing, running a command, or thinking. A call tried again counts down to its next attempt and says
         why; a call nothing has come back for yet says it waits for the server (no model thinks without a byte)."""
-        if self.tool and self.tool[0] == "bash":
+        if self.tool and self.tool[0] in ("bash", "python"):
             return "Running"
         if self.retrying:
             left = math.ceil(self.retry_until - time.time())
@@ -677,7 +678,7 @@ class Renderer:
                 f.seek(max(st.st_size - 16384, 0))
                 text = f.read().decode("utf-8", "replace")
             if st.st_size <= 16384 and self.tool:                  # the file starts with the "$ command" line
-                prefix = f"$ {self.tool[1].get('command', '')}\n"
+                prefix = "# python\n" if self.tool[0] == "python" else f"$ {self.tool[1].get('command', '')}\n"
                 text = text[len(prefix):] if text.startswith(prefix) else text
             lines = [line.rsplit("\r", 1)[-1] for line in text.replace("\r\n", "\n").rstrip("\n").split("\n")]
             self._tail = (key, [line for line in lines if line.strip()] if text.strip() else [])
@@ -690,7 +691,7 @@ class Renderer:
             text = Path(path).read_text(encoding="utf-8", errors="replace") if path else ""
         except OSError:
             return ""
-        return text.split("\n", 1)[1] if text.startswith("$ ") and "\n" in text else text
+        return text.split("\n", 1)[1] if text.startswith(("$ ", "# python\n")) and "\n" in text else text
 
     def set_theme(self, name: str) -> None:
         if getattr(self, "theme", None) == name:
@@ -993,9 +994,12 @@ class Renderer:
     def header_parts(self, name: str, args: dict[str, Any], room: int) -> list[tuple[str, str]]:
         """A tool call as (style, text) pieces that fit in *room* cells: $ and the command (its first line, cut
         where the room ends), or the tool's name and arguments."""
-        if name == "bash":
-            lines = clean(args.get("command", "")).strip().splitlines() or [""]
+        if name in ("bash", "python"):
+            lines = clean(export.command_source(name, args)).strip().splitlines() or [""]
+            prompt = "Python: " if name == "python" else "$ "
             notes = []
+            if name == "python" and args.get("reset"):
+                notes.append(("dim", " · reset"))
             if len(lines) > 1:
                 notes.append(("dim", f" +{len(lines) - 1} line{'s' * (len(lines) > 2)}"))
             try:
@@ -1003,8 +1007,8 @@ class Renderer:
                     notes.append(("dim", f" · timeout {tui.duration(float(args['timeout_s']))}"))
             except (TypeError, ValueError):
                 pass
-            room -= 2 + sum(len(text) for _, text in notes)
-            return [("shell", "$ "), ("", tui.fit(lines[0], max(room, 12))), *notes]
+            room -= len(prompt) + sum(len(text) for _, text in notes)
+            return [("shell", prompt), ("", tui.fit(lines[0], max(room, 12))), *notes]
         shown = tui.fit(clean(json.dumps(args, ensure_ascii=False)), max(room - len(str(name)) - 2, 12))
         return [("bold", str(name)), ("", f"({shown})")]
 
@@ -1026,7 +1030,7 @@ class Renderer:
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self.close_line()
         self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
-        if self.live and name == "bash":
+        if self.live and name in ("bash", "python"):
             g = self.group
             if g is None:
                 self.gap("tool")
@@ -1035,21 +1039,21 @@ class Renderer:
                 if self.live_blocks:
                     self.c.print(g.block, no_wrap=True, crop=False)
                     g.printed = True
-            g.calls.append({"command": str(args.get("command", "")), "args": args, "result": None})
+            g.calls.append({"name": name, "command": export.command_source(name, args), "args": args, "result": None})
             g.block.changed()
             return
         if self.live:
             return
         self.gap("tool")
         self.c.print(Deferred(lambda: self.header(name, args)))
-        if name == "bash":
+        if name in ("bash", "python"):
             self.spinner.start("running")
 
     def tool_end(self, name: str, args: dict[str, Any], result: str) -> None:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
         self.tool_file, self.heard = None, True
-        if name == "bash" and self.live and self.group:
+        if name in ("bash", "python") and self.live and self.group:
             g = self.group
             running = [c for c in g.calls if c["result"] is None]
             if running:
@@ -1058,7 +1062,7 @@ class Renderer:
             self.last_output = (Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err"))),
                                 result)
             g.block.changed()
-        elif name == "bash":
+        elif name in ("bash", "python"):
             body, ok, status = bash_parts(result)
             head = Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err")))
             if self.live:
@@ -1086,9 +1090,9 @@ class Renderer:
         ctrl+o every command is there, with its status and its whole output."""
         if self.expanded:
             return self.group_detail(g)
-        commands = [c["command"] for c in g.calls]
+        commands = [c["command"] for c in g.calls if c["name"] == "bash"]
         running = bool(g.calls) and g.calls[-1]["result"] is None
-        line = summary_text(commands, active=running)
+        line = summary_text(commands, active=running, python_cells=len(g.calls) - len(commands))
         failed = [c for c in g.calls if c["result"] not in (None, STOPPED) and not bash_parts(c["result"])[1]]
         if not running:
             line.stylize("dim")
@@ -1112,7 +1116,7 @@ class Renderer:
         """A failed command under its run's summary: the command, how it ended, and the end of its output, which is
         where the reason usually is."""
         body, _, status = bash_parts(c["result"])
-        t = self.header("bash", c["args"], Text(status, style="err"), lead=PIPE + "    ")
+        t = self.header(c["name"], c["args"], Text(status, style="err"), lead=PIPE + "    ")
         hint = "" if not self.live else " (ctrl+o for all of it)" if self.c.width >= 56 else " (ctrl+o)"
         for line in tail_lines(body, FAILED_LINES, hint):
             t.append("\n")
@@ -1130,12 +1134,12 @@ class Renderer:
                 t.append(PIPE, style="rule")
                 t.append("\n")
             if c["result"] is None:
-                t.append_text(self.header("bash", c["args"], Text("running", style="accent")))
+                t.append_text(self.header(c["name"], c["args"], Text("running", style="accent")))
                 body, ok = (self.output_so_far() if c is g.calls[-1] else ""), True
             else:
                 body, ok, status = bash_parts(c["result"])
-                t.append_text(self.header("bash", c["args"], Text(status, style="dim" if ok else "err")))
-            for line in str(c["args"].get("command", "")).strip().splitlines()[1:]:
+                t.append_text(self.header(c["name"], c["args"], Text(status, style="dim" if ok else "err")))
+            for line in c["command"].strip().splitlines()[1:]:
                 t.append("\n")
                 t.append(PIPE + "  ", style="rule")
                 t.append(self.fit(clean("  " + line.expandtabs(4)), 5))
@@ -1236,21 +1240,23 @@ class Renderer:
             self.interrupted()
         elif k == "turn_end" and entry.get("status") not in (None, "replied", "done"):
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
-        elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
-            self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
-            self.tool_end("bash", entry["args"], STOPPED)
-        elif k == "bash" and entry.get("result") and "_truncated" not in entry["args"]:
-            # as it looked live: the call, its status, and the head and tail of the output
-            r = entry["result"]
+        elif k in ("bash", "python") and "_truncated" not in entry["args"] and (entry.get("stopped")
+                                                                                or entry.get("result")):
+            self.tool_start(k, entry["args"])
+            r = entry.get("result")
+            if not r:
+                self.tool_end(k, entry["args"], STOPPED)
+                return
             tail = (f"[killed after {r.get('duration_s')}s timeout]" if r.get("killed")
-                    else f"[exit {r.get('exit_code')}, {float(r.get('duration_s') or 0):.1f}s]")
-            self.tool_start("bash", entry["args"])
-            self.tool_end("bash", entry["args"], export.bash_output(entry).rstrip("\n") + "\n" + tail)
-        elif k in ("bash", "apply_patch", "view_image"):
+                    else f"[{export.command_status(r)}, {float(r.get('duration_s') or 0):.1f}s]")
+            self.tool_end(k, entry["args"], export.command_output(entry).rstrip("\n") + "\n" + tail)
+        elif k in ("bash", "python", "apply_patch", "view_image"):
             r = entry.get("result") or {}
-            ok = (r.get("exit_code") == 0 and not r.get("killed")) if k == "bash" else r.get("ok", True) is not False
+            ok = r.get("ok", True) is not False
+            if k in ("bash", "python"):
+                ok = r.get("exit_code") == 0 and not r.get("killed")
             self.gap("tool")
-            args = entry["args"] if "_truncated" not in entry["args"] else {"command": entry["args"]["_truncated"]}
+            args = entry["args"]
             self.c.print(Deferred(lambda: self.header(k, args, None if ok and r else Text("failed", style="err"))))
 
 
@@ -1332,6 +1338,8 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
+        if hasattr(self, "agent"):
+            self.agent.close_python()
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -1449,11 +1457,12 @@ class Interactive:
         out += shimmer(doing if doing.endswith("…") else doing + "…", now, p, r.theme)
         out.append(("class:dim", tail))
         tool, started = r.tool, r.phase_t0
-        if tool and tool[0] == "bash":
+        if tool and tool[0] in ("bash", "python"):
             clock = " · " + tui.duration(now - started)
-            first = (str(tool[1].get("command", "")).strip().splitlines() or [""])[0]
-            out += [("class:rule", "\n" + PIPE + "  "), ("class:shell", "$ "),
-                    ("", tui.fit(first, max(width - 8 - len(clock), 12))), ("class:dim", clock)]
+            first = (clean(export.command_source(*tool)).strip().splitlines() or [""])[0]
+            prompt = "Python: " if tool[0] == "python" else "$ "
+            out += [("class:rule", "\n" + PIPE + "  "), ("class:shell", prompt),
+                    ("", tui.fit(first, max(width - 6 - len(prompt) - len(clock), 12))), ("class:dim", clock)]
             # the tail of what it has written so far (ctrl+o shows all of it, above)
             for line in [] if r.expanded and self.logc is not None else r.live_tail(TAIL_LINES):
                 out += [("class:rule", "\n" + PIPE + "    "),
@@ -1674,6 +1683,7 @@ class Interactive:
                 finally:
                     self.terminal_theme.close()
         finally:
+            self.agent.close_python()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -2196,6 +2206,7 @@ class Interactive:
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
+        self.agent.close_python()
         if "conversation" in what and cut is not None:
             self.agent.items = self.agent.items[:cut]
             self.agent.save_transcript()
@@ -2261,6 +2272,7 @@ class Interactive:
             self.say(f"The files could not be restored: {exc}", "err")
             return True
         if done:
+            self.agent.close_python()
             files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
             self.agent.notes.append(f"[harness] the user put back their own changes to these files: {files}.")
         self.say(f"Put back {len(done)} file{'s' * (len(done) != 1)}.", "dim")
@@ -2306,6 +2318,7 @@ class Interactive:
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return
+        self.agent.close_python()
         files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
         self.agent.notes.append(f"[harness] the user undid the file changes made since their message "
                                 f"“{last['label']}”; these files are back to their earlier state: {files}.")
@@ -3360,6 +3373,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         if not tidied:
             stopped()
         return 130, ""
+    finally:
+        agent.close_python()
     renderer.settle()
     renderer.close_line()
     meta = agent.meta

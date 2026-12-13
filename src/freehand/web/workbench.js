@@ -1907,13 +1907,17 @@
         return card(title, detail, word ? unit(node, word) : node);
       };
       let network = values.unbounded_connection_retries ?? true;
+      const title = tr("Python tool (experimental)", "Python 工具（实验性）");
+      const python = select([["off", tr("Off", "关闭")], ["stateful", tr("Stateful", "保留状态")],
+        ["stateless", tr("Stateless", "无状态")]], values.python_repl || "off");
+      python.setAttribute("aria-label", title);
       const policy = field(tr("Shell environment policy", "Shell 环境策略"), values.shell_environment_policy
         ? JSON.stringify(values.shell_environment_policy, null, 2) : "", "textarea");
       policy.input.setAttribute("aria-label", tr("Shell environment policy", "Shell 环境策略"));
       policy.wrap.querySelector("span").append(el("small", "", tr("Which variables commands see (JSON)",
         "命令可以读取哪些环境变量（JSON）")));
       const save = button(tr("Save", "保存"), async () => {
-        const next = { unbounded_connection_retries: network };
+        const next = { unbounded_connection_retries: network, python_repl: python.value };
         for (const [key, node] of Object.entries(nodes)) next[key] = node.value.trim() ? Number(node.value) : null;
         const typed = policy.input.value.trim();
         try { next.shell_environment_policy = typed ? JSON.parse(typed) : null; }
@@ -1922,8 +1926,10 @@
         toast(tr("Saved for new conversations", "已保存，新会话生效"));
       }, "ink");
       body.replaceChildren(disclosure(tr("Commands and network", "命令与网络"),
-        number("bash_timeout_s", tr("Command timeout", "命令超时"), tr("How long one shell command may run",
-          "单条 shell 命令的最长运行时间"), "s"),
+        card(title, tr("Stateful keeps variables in a live session. Stateless starts fresh each time.",
+          "保留状态会在当前会话的调用之间保留变量。无状态每次都会重新启动。"), python),
+        number("bash_timeout_s", tr("Command timeout", "命令超时"), tr("How long one command may run",
+          "单条命令的最长运行时间"), "s"),
         number("request_max_retries", tr("Request retries", "请求重试"), tr("When a request fails", "请求失败时")),
         number("stream_max_retries", tr("Reconnects", "重连次数"), tr("When a reply's stream breaks", "回复流中断时")),
         number("stream_idle_timeout_ms", tr("Silence before reconnecting", "重连前的静默时长"), "", "ms"),

@@ -110,3 +110,19 @@ def test_multiple_command_groups_have_no_count_headers_live_or_in_history(page):
     ui.click(page, "[data-kind=tool] > summary")
     assert page.eval(f"{STEP}.querySelector('.raw-command').checkVisibility()")
     assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == "passed"
+
+
+def test_python_source_and_reset_with_output_on_live_and_replayed_steps(page):
+    args = {"description": "Count rows", "code": "print('<b>rows</b>')\n42", "reset": True}
+    step = {"type": "tool_start", "name": "python", "args": args}
+    user = {"type": "user", "text": "Read the data", "n": 0}
+    page.eval(f"setState({{busy:true,model:'fake',project:null}}); show({json.dumps(user)}); "
+              f"show({json.dumps(step)}); show({{type:'tool_end',ok:true,output:'42'}})")
+    for replay in (False, True):
+        if replay:
+            events = [user, dict(step, type="tool", ok=True, done=True, output="42"), {"type": "turn_end"}]
+            page.eval(f"drawHistory({json.dumps(events)})")
+        assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python · reset: Count rows"
+        assert page.eval(f"{STEP}.querySelector('[aria-label=\"Python code\"]').textContent") == args["code"]
+        assert page.eval(f"{STEP}.querySelector('.raw-command').children.length") == 0
+        assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == "42"

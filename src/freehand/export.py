@@ -88,8 +88,8 @@ def _known_calls(d: Path) -> dict[str, Any]:
 
 
 def timeline(d: Path) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit, interrupt, refusal,
-    changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
+    """Entries: user, shared, assistant, reasoning, bash, python, apply_patch, view_image, finish, edit, interrupt,
+    refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
     out: list[dict[str, Any]] = []
     for e in _timeline(d):
         if e["kind"] != "rewind":
@@ -163,8 +163,18 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
         yield pending
 
 
-def bash_output(entry: dict[str, Any]) -> str:
-    """The command's full output from its output file, without the "$ command" line the file starts with."""
+def command_source(name: str, args: dict[str, Any]) -> str:
+    return str(args.get("code" if name == "python" else "command") or args.get("_truncated") or "")
+
+
+def command_status(result: dict[str, Any]) -> str:
+    if result.get("crashed"):
+        return "interpreter crashed"
+    return "killed (timeout)" if result.get("killed") else f"exit {result.get('exit_code')}"
+
+
+def command_output(entry: dict[str, Any]) -> str:
+    """The full output, without the command or Python marker the file starts with."""
     result = entry.get("result") or {}
     try:
         text = Path(str(result.get("output"))).read_text(encoding="utf-8", errors="replace")
@@ -302,20 +312,22 @@ def export_html(d: Path) -> str:
                        f'{html.escape(e["text"])}</pre></div>')
         elif k == "assistant":
             out.append(f'<div class="entry reply">{_md(e["text"])}</div>')
-        elif k == "bash":
+        elif k in ("bash", "python"):
             r = e.get("result") or {}
-            command = str(e["args"].get("command") or e["args"].get("_truncated") or "")    # _truncated: unreadable
+            command = command_source(k, e["args"])
+            label = "Bash" if k == "bash" else "Python · reset" if e["args"].get("reset") else "Python"
             ok = r.get("exit_code") == 0 and not r.get("killed")
-            side = ("killed (timeout)" if r.get("killed") else f"exit {r.get('exit_code')}") + (
+            side = command_status(r) + (
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
-            lines = bash_output(e).rstrip("\n").splitlines()
+            lines = command_output(e).rstrip("\n").splitlines()
             if len(lines) > MAX_OUTPUT_LINES:
                 half = MAX_OUTPUT_LINES // 2
                 lines = lines[:half] + [f"… {len(lines) - MAX_OUTPUT_LINES} lines …"] + lines[-half:]
-            body = (f'<pre class="out"><code>$ {html.escape(command)}</code></pre>'
+            source = ("$ " if k == "bash" else "") + command
+            body = (f'<pre class="out"><code>{html.escape(source)}</code></pre>'
                     + (f'<pre class="out">{html.escape(chr(10).join(lines))}</pre>' if lines else ""))
-            out.append('<div class="entry">' + _tool("" if ok else "bad", "Bash", command.splitlines()[0] if command else "",
-                                                     side, body) + "</div>")
+            first = command.splitlines()[0] if command else ""
+            out.append('<div class="entry">' + _tool("" if ok else "bad", label, first, side, body) + "</div>")
         elif k == "apply_patch":
             r = e.get("result") or {}
             patch = str(e["args"].get("patch") or e["args"].get("_truncated") or "")

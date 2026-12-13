@@ -137,7 +137,8 @@ class Conversation:
         args = event.get("args") or {}
         name = event.get("name", "tool")
         self.update(sessionUpdate="tool_call", toolCallId=self.tool, title=str(args.get("description") or name),
-                    kind="execute" if name == "bash" else "other", status="in_progress", rawInput=args)
+                    kind="execute" if name in ("bash", "python") else "other",
+                    status="in_progress", rawInput=args)
 
     def tool_update(self, text: str, status: str) -> None:
         if self.tool:
@@ -242,8 +243,7 @@ class Conversation:
 
     def close(self) -> None:
         self.cancel()
-        self.ctl.closed = True
-        self.ctl.suggestions.cancel()
+        self.ctl.close()
         if self.ctl.tail:
             self.ctl.tail.set()
         if self.finished:
