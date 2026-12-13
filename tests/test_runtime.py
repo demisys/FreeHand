@@ -415,6 +415,75 @@ def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
     assert meta(h)["transcript_edits"] == 1 and meta(h)["status"] == "done"
     edits = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines() if '"transcript_edit"' in ln]
     assert [e["viewed"] for e in edits] == [[{"kb": 0, "w": 0, "h": 0}]]     # an image viewed, not a context edit
+    assert not any("after trim:" in t for t in developer_texts(transcript(h)))
+
+
+def test_the_first_request_after_a_trim_reports_even_net_growth_once(tmp_path):
+    trim = "\n".join([
+        "python3 - <<'PY'",
+        "import json, os",
+        "from pathlib import Path",
+        "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'",
+        "t = json.loads(p.read_text())",
+        "for i in t['items']:",
+        "    if i.get('type') == 'function_call_output': i['output'] = '[trimmed]'",
+        "p.write_text(json.dumps(t))",
+        "PY",
+    ])
+    srv = FakeResponses([[call("bash", 1, command="python3 -c \"print('x' * 4000)\"")], [call("bash", 2, command=trim)],
+                         [call("bash", 3, command="true")], [say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert meta(h)["transcript_edits"] == 1
+    # The fake's input grows by one token per call even though the edit cut a long tool result.
+    reports = [t for t in developer_texts(transcript(h)) if "after trim:" in t]
+    assert len(reports) == 1 and reports[0].startswith("[harness] turn 3 ")
+    assert reports[0].endswith("min elapsed | after trim: context +1 net; 102 uncached this call")
+    assert reports[0] in developer_texts(srv.requests[3]["input"])
+
+
+def test_trim_report_measures_two_requests_even_with_multiple_edits(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    agent.items = [{"role": "user", "content": "x" * 4000}]
+    agent.save_transcript()
+    agent.account({"usage": {"input_tokens": 99_225}})
+
+    def edit(size):
+        items = [{"role": "user", "content": "x" * size}]
+        (h / "transcript.json").write_text(json.dumps({"items": items}))
+        agent.load_transcript_if_edited()
+        agent.save_transcript()
+
+    edit(500)
+    edit(1000)       # put some of the cut back; the size estimate is still far from the measured context
+    agent.account({"usage": {"input_tokens": 54_497, "input_tokens_details": {"cached_tokens": 0}}})
+    assert agent.status_line().endswith(" | after trim: context −44,728 net; 54,497 uncached this call")
+    edit(100)
+    edit(2000)       # more than the original: not a trim even if the next input count drops
+    agent.account({"usage": {"input_tokens": 50_000}})
+    assert "after trim:" not in agent.status_line()
+
+
+def test_trim_report_needs_comparable_usage_for_the_edited_transcript(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    cold = {"usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 0}}}
+    agent.trim_model, agent._compacting = "fake", True
+    agent.account(cold)                                  # a compaction's summary request: not the edited transcript
+    assert (agent.trim_report, agent.trim_model) == ("", "fake")
+    agent._compacting = False
+    agent.cfg["model"] = "another"                       # the person switched models: its cache is empty anyway
+    agent.account(cold)
+    assert (agent.trim_report, agent.trim_model) == ("", None)
+    agent.trim_model = "another"
+    agent.account({})                                    # missing usage is not a drop to zero tokens
+    assert (agent.trim_report, agent.trim_model) == ("", None)
 
 
 def test_a_tool_that_raises_answers_the_model_instead_of_crashing(tmp_path):

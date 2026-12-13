@@ -720,6 +720,8 @@ class Agent:
         self.saved_bytes: int = 0           # its size
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
+        self.trim_model: str | None = None  # a pending trim; a model switch makes cache usage incomparable
+        self.trim_report: str = ""
         self.notes: list[str] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
         self.meta: dict[str, Any] = {
@@ -946,6 +948,7 @@ class Agent:
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
         self.edited_pending = False
+        self.trim_model = None
         if before:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
@@ -1046,6 +1049,10 @@ class Agent:
         self.context_est = t1
         # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
         viewed = viewed_images(old, items) if when != "between turns" else None
+        if not viewed:
+            # Compare with the last request, not the previous edit: a second edit can undo a trim.
+            trimmed = t1 is not None and t1 < self.meta["last_context_tokens"]
+            self.trim_model = self.cfg.get("model") if trimmed else None
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
                      images_before=i0, images_after=i1, viewed=viewed)
@@ -1081,6 +1088,7 @@ class Agent:
             return False
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
+        self.trim_model = None
         p = self.h / "transcript.json"
         if p.exists():
             raw = p.read_bytes()
@@ -1387,6 +1395,15 @@ class Agent:
         m["output_tokens"] += out
         m["reasoning_tokens"] += reasoning
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
+        if not self._compacting:
+            self.trim_report = ""
+            if self.trim_model == priced and inp:
+                # Both requests include more than the edited text. Report their net change, not a cost of editing.
+                delta = inp - m["last_context_tokens"]
+                sign = "−" if delta < 0 else "+"
+                self.trim_report = (f" | after trim: context {sign}{abs(delta):,} net; "
+                                    f"{max(inp - cached, 0):,} uncached this call")
+            self.trim_model = None
         m["last_context_tokens"] = inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
@@ -1488,6 +1505,7 @@ class Agent:
         self.meta.pop("compaction_usage", None)
         self.context_est = _compaction.context_tokens(self)
         self.edited_pending = True
+        self.trim_model = None               # the summary replaced the edit
         self.save_transcript()
         self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
@@ -1605,7 +1623,7 @@ class Agent:
         window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
         return (f"[harness] turn {m['turn']} | context {m['last_context_tokens']:,}{window} tokens | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
-                f"{(now() - m['t0']) / 60:.1f} min elapsed")
+                f"{(now() - m['t0']) / 60:.1f} min elapsed{self.trim_report}")
 
     def finish(self, status: str, summary: str) -> None:
         self.meta["status"] = status
@@ -1758,6 +1776,7 @@ class Agent:
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
                     self.journal("transcript_revert", error=exc.body[:1500])
                     self.edited_pending = False
+                    self.trim_model = None
                     self.save_transcript()
                     self.save_meta()
                     continue
