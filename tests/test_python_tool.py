@@ -221,6 +221,52 @@ def test_stateless_returns_only_after_buffered_writes_are_visible(live):
     assert (Path(live.cfg["workdir"]) / "out.txt").read_text() == "persisted"
 
 
+def test_stateless_allows_slow_finalization_within_the_call_timeout(live):
+    live.cfg["python_repl"] = "stateless"
+    code = """import atexit, time
+@atexit.register
+def finish():
+    time.sleep(1.25)
+    print('complete')"""
+    result = live.tool_python({"code": code, "timeout_s": 5}, 1)
+    assert result.startswith("complete\n[exit 0")
+    assert live._python is live._proc is None
+
+
+def test_stateless_finalization_shares_the_cell_deadline(live):
+    live.cfg["python_repl"] = "stateless"
+    code = """import atexit, time
+@atexit.register
+def finish():
+    print('finishing')
+    time.sleep(.75)
+time.sleep(.5)"""
+    assert live.tool_python({"code": code}, 1) == "finishing\n[killed after 1s timeout]"
+    result, = (e for e in export.journal(live.h) if e["kind"] == "tool_result")
+    assert result["killed"] and not result["crashed"] and live._python is None
+
+
+def test_stateless_finalization_can_be_interrupted(live):
+    live.cfg["python_repl"] = "stateless"
+    code = """import atexit, time
+@atexit.register
+def finish():
+    print('finishing')
+    time.sleep(30)"""
+    with ThreadPoolExecutor() as pool:
+        task = pool.submit(live.tool_python, {"code": code, "timeout_s": 10}, 1)
+        end = time.monotonic() + 5
+        while not live.out_path(1).exists() or "finishing" not in live.out_path(1).read_text():
+            assert time.monotonic() < end
+            time.sleep(.01)
+        proc = live._proc
+        live.cancel()
+        with pytest.raises(Cancelled):
+            task.result(timeout=3)
+        assert proc is not None and proc.poll() is not None and live._python is live._proc is None
+    assert not any(e["kind"] == "tool_result" for e in export.journal(live.h))
+
+
 def test_stateless_does_not_claim_success_if_finalization_fails(live):
     live.cfg["python_repl"] = "stateless"
     code = "import os, atexit\n_ = atexit.register(os._exit, 9)"

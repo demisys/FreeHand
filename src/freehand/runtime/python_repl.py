@@ -131,6 +131,8 @@ def _serve(channel: socket.socket) -> None:
             if os.getpid() != owner:  # only the interpreter that received the request may reply or read another
                 os._exit(rc)
             channel.sendall(f"{rc} {_peak_bytes()}\n".encode())
+            if final:
+                return
 
 
 @dataclass
@@ -200,8 +202,15 @@ class Worker:
             self.channel.settimeout(max(0.001, deadline - time.monotonic()))
             with self.channel.makefile("rb") as replies:
                 rc, peak = replies.readline(128).split()
-            return Result(int(rc), int(peak))
-        except socket.timeout:
+            result = Result(int(rc), int(peak))
+            if final:
+                # Buffered writes and exit handlers are part of this cell. Keep it cancellable until exit.
+                status = self.proc.wait(timeout=max(0, deadline - time.monotonic()))
+                self._finalize()
+                if status:
+                    return Result(status, result.peak_bytes, crashed=True)
+            return result
+        except (socket.timeout, subprocess.TimeoutExpired):
             self._finalize()
             return Result(self.proc.returncode or -signal.SIGKILL, timed_out=True)
         except (OSError, ValueError):  # EOF, reset or malformed reply: never retry possibly side-effecting code

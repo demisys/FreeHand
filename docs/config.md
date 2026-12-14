@@ -388,10 +388,11 @@ cell. Use an empty `code` string to just reset. Resetting does not undo file cha
 - A browser branch gets a new interpreter; the original live conversation keeps its own. Switching terminal
   sessions (`/fork`, `/new`, `/resume`) closes the old interpreter. Using the same session from another Freehand
   process does not transfer its variables; resyncing the history also discards the old interpreter.
-- Normal closure gives Python one second to flush writes and run exit handlers. A hang, timeout or cancellation
-  can prevent cleanup. Close files explicitly before reading them elsewhere. Processes still in the worker's
-  process group are killed on closure, including ones started by earlier cells. A failed stateful shutdown is
-  recorded in `log/harness.log`. Stateless cells include output from their exit handlers.
+- Stateless cells use the remaining call timeout to flush writes and run exit handlers. Their output includes
+  exit handler output, and you can still interrupt the call during shutdown. A stateful interpreter gets one
+  second to close; a failed shutdown is recorded in `log/harness.log`. A timeout or cancellation can prevent
+  cleanup. Close files explicitly before reading them elsewhere. Processes still in the worker's process group
+  are killed on closure, including ones started by earlier cells.
 - Finish background work within the cell: thread output can appear during a later call. A child can append to
   the raw log after completion, but replay stops at the recorded byte count. With `spawn` or `forkserver`, use
   functions from importable modules, not functions defined inside a cell. A raw `os.fork()` child that reaches
