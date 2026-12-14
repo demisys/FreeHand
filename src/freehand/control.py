@@ -79,6 +79,31 @@ class ControlError(Exception):
         self.detail = detail
 
 
+class SessionInUse(ControlError):
+    """A turn in another process prevented this message from being sent."""
+
+
+def session_locked(directory: Path) -> bool:
+    """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
+    with a shared lock let go at once, and only when there is reason to (see watch), since the other process
+    could not take the lock in the moment this one holds it."""
+    if fcntl is None:
+        return False
+    try:
+        fd = os.open(directory / ".state" / "session.lock", os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 def clip(text: str, limit: int = OUTPUT_MAX) -> str:
     if len(text) <= limit:
         return text
@@ -387,24 +412,7 @@ class Controller:
             return 0
 
     def locked_elsewhere(self) -> bool:
-        """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
-        with a shared lock let go at once, and only when there is reason to (see watch), since the other process
-        could not take the lock in the moment this one holds it."""
-        if fcntl is None or self.busy:
-            return False
-        try:
-            fd = os.open(self.agent.state_dir / "session.lock", os.O_RDONLY)
-        except OSError:
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-        finally:
-            os.close(fd)
+        return not self.busy and session_locked(self.dir)
 
     def mine(self) -> None:
         """What this process wrote to the journal is not another's work."""
@@ -576,7 +584,7 @@ class Controller:
                 return "queued"
             if self.locked_elsewhere():
                 self.elsewhere = True
-                raise ControlError("The model is working on this session in another Freehand window or terminal. "
+                raise SessionInUse("The model is working on this session in another Freehand window or terminal. "
                                    "Your message stays in the input: send it once that turn is done.")
             problem = session.credentials_problem(self.agent.cfg)
             if problem:

@@ -252,7 +252,9 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         change = peer.send("session/set_config_option", {"sessionId": sid, "configId": "effort", "value": "low"})
         assert peer.response(change)["result"]["configOptions"][0]["currentValue"] == "low"
         busy = peer.response(peer.prompt(sid, "must not steer"))
-        assert "error" in busy
+        assert busy["error"]["code"] == 1001
+        load = peer.send("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert peer.response(load)["error"]["code"] == 1001
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
         with pytest.raises(ProcessLookupError):
@@ -376,9 +378,13 @@ def test_prompt_rejects_bad_content_and_load_rejects_traversal(peers, tmp_path):
                    [{"type": "text", "text": 1}], [{"type": "resource", "resource": {}}]):
         reply = peer.response(peer.send("session/prompt", {"sessionId": sid, "prompt": blocks}))
         assert reply["error"]["code"] == -32602
-    for bad in ("../elsewhere", "..", "/tmp", "not-found"):
+    for bad in ("../elsewhere", "..", "/tmp"):
         reply = peer.response(peer.send("session/load", {"sessionId": bad, "cwd": str(tmp_path), "mcpServers": []}))
         assert reply["error"]["code"] == -32602
+    missing = peer.send("session/load", {"sessionId": "not-found", "cwd": str(tmp_path), "mcpServers": []})
+    for rid in (missing, peer.prompt("not-found", "hello")):
+        error = peer.response(rid)["error"]
+        assert error["code"] == -32002 and error["data"] == {"sessionId": "not-found"}
     reply = peer.response(peer.send("session/load", {"sessionId": sid, "cwd": "/tmp", "mcpServers": []}))
     assert reply["error"]["code"] == -32602
     assert peer.response(peer.prompt(sid, "no credentials"))["error"]["code"] == -32000
@@ -534,6 +540,39 @@ def test_a_client_that_does_not_read_stdout_cannot_hold_the_agent_open():
         proc.wait()
 
 
+def test_busy_session_is_retryable_not_missing_or_signed_out(peers, tmp_path):
+    import fcntl
+    srv = FakeResponses([[say("done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        directory = session.sessions_dir() / sid
+        load = {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}
+        option = {"sessionId": sid, "configId": "effort", "value": "low"}
+        with (directory / ".state" / "session.lock").open("a+") as elsewhere:
+            fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert peer.response(peer.send("session/load", load))["error"]["code"] == 1001
+            assert peer.response(peer.send("session/set_config_option", option))["error"]["code"] == 1001
+            assert peer.response(peer.prompt(sid, "not sent"))["error"]["code"] == 1001
+            assert not srv.requests
+        orca = peers()
+        orca.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "orca", "version": "1"}})
+        # Orca retries this exact combination rather than replacing the saved session.
+        error = orca.response(orca.send("session/load", load))["error"]
+        assert error["code"] == -32603 and "when the session is idle" in error["message"]
+        peer.close()
+        with (directory / ".state" / "session.lock").open("a+") as elsewhere:
+            fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            error = orca.response(orca.send("session/load", load))["error"]
+            assert error["code"] == -32603 and "when the session is idle" in error["message"]
+        assert orca.request("session/load", load)["configOptions"][0]["currentValue"] == "high"
+        assert orca.response(orca.prompt(sid, "retry"))["result"]["stopReason"] == "end_turn"
+    finally:
+        srv.close()
+
+
 def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
     import fcntl
     from freehand import acp, control
@@ -566,7 +605,7 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         ctl.work = taken_first
         prompt = {"sessionId": sid, "prompt": [{"type": "text", "text": "never recorded"}]}
         error = ask(3, "session/prompt", prompt)["error"]
-        assert error["code"] == -32000 and "not sent" in error["message"]
+        assert error["code"] == 1001 and "not sent" in error["message"]
         assert not srv.requests
         assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
         ctl.worker.join(5)

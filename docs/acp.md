@@ -103,6 +103,11 @@ Different sessions can run concurrently in one process. A second prompt in an al
 silently turned into a steering message. One ACP process owns each session's client MCP binding at a time. Closing
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
+A busy session returns Freehand error `1001`. Retry after the running turn finishes or the other ACP connection
+closes. For Orca, Freehand uses its temporary-error convention (`-32603` with “when the session is idle”) so a
+busy session can be reopened rather than replaced. Missing or unopened sessions return `-32002` with `data.sessionId`;
+`-32000` means authentication is required.
+
 There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
 permission-request mechanism. Bash and the optional [Python tool](config.md#experimental-python-tool) run locally
 and both produce `execute` events. A client must retain the returned ID to load a session; `freehand sessions --all`

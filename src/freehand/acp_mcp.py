@@ -219,6 +219,10 @@ class Slot:
             self.lock.release()
 
 
+class BindingInUse(ValueError):
+    """Another ACP connection still owns the session's MCP binding."""
+
+
 class Broker:
     def __init__(self, directory: Path, specs: dict[str, dict[str, Any]]):
         self.directory = directory
@@ -227,9 +231,11 @@ class Broker:
         self.lease = (state / "acp.lock").open("a")
         try:
             fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except OSError as exc:
             self.lease.close()
-            raise ValueError("This session is already connected to another ACP client.") from None
+            if isinstance(exc, BlockingIOError):
+                raise BindingInUse("This session is already connected to another ACP client.") from None
+            raise
         self.closed = threading.Event()
         self.epoch = 0
         self.capacity = threading.BoundedSemaphore(32)
