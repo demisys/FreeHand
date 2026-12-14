@@ -196,8 +196,7 @@ class Conversation:
         with self.lock:
             if self.active:
                 raise RpcError(SESSION_IN_USE, "A prompt is already running in this session.")
-            if session.credentials_problem(self.ctl.agent.cfg):
-                raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
+            self.ctl.require_credentials()
             self.thought_state = None
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
         try:
@@ -322,6 +321,9 @@ class Server:
             reply = {"result": result}
         except RpcError as exc:
             reply = {"error": exc.error}
+        except control.AuthenticationRequired:
+            message = "Authentication required. Run `freehand login` in a terminal first."
+            reply = {"error": {"code": -32000, "message": message}}
         except control.SessionInUse:
             reply = {"error": {"code": SESSION_IN_USE, "message": PROMPT_NOT_SENT}}
         except acp_mcp.BindingInUse as exc:

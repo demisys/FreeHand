@@ -79,6 +79,10 @@ class ControlError(Exception):
         self.detail = detail
 
 
+class AuthenticationRequired(ControlError):
+    """The session has no credentials to start a turn."""
+
+
 class SessionInUse(ControlError):
     """A turn in another process prevented this message from being sent."""
 
@@ -561,9 +565,14 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
+    def require_credentials(self) -> None:
+        problem = session.credentials_problem(self.agent.cfg)
+        if problem:
+            raise AuthenticationRequired(problem)
+
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
-        Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
+        Returns "started" or "queued". Raises AuthenticationRequired when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
             raise ControlError("Message mode must be steer or queue.")
         text = text.strip()
@@ -589,9 +598,7 @@ class Controller:
                 self.elsewhere = True
                 raise SessionInUse("The model is working on this session in another Freehand window or terminal. "
                                    "Your message stays in the input: send it once that turn is done.")
-            problem = session.credentials_problem(self.agent.cfg)
-            if problem:
-                raise ControlError(problem)
+            self.require_credentials()
             self.invalidate_suggestion()
             self.agent.reset_cancel()
             self.stopping = False

@@ -573,10 +573,10 @@ def test_busy_session_is_retryable_not_missing_or_signed_out(peers, tmp_path):
         srv.close()
 
 
-def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
-    import fcntl
-    from freehand import acp, control
-    srv = FakeResponses([[say("sent the second time")]])
+@pytest.fixture
+def local_prompt(tmp_path):
+    from freehand import acp
+    srv = FakeResponses([[say("sent on retry")]])
     configure(srv)
     out = []
     server = acp.Server(out.append)
@@ -592,28 +592,51 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
     try:
         ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         sid = ask(2, "session/new", {"cwd": str(tmp_path), "mcpServers": []})["result"]["sessionId"]
-        ctl = server.sessions[sid].ctl
-        work = ctl.work
 
-        def taken_first(*args):
-            # another Freehand process takes the session after send() found it free and before the turn locks it
-            ctl.work = work
-            with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
-                fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                work(*args)
+        def prompt(rid):
+            return ask(rid, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "send once"}]})
 
-        ctl.work = taken_first
-        prompt = {"sessionId": sid, "prompt": [{"type": "text", "text": "never recorded"}]}
-        error = ask(3, "session/prompt", prompt)["error"]
-        assert error["code"] == 1001 and "not sent" in error["message"]
-        assert not srv.requests
-        assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
-        ctl.worker.join(5)
-        assert ask(4, "session/prompt", prompt)["result"] == {"stopReason": "end_turn"}
-        assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["never recorded"]
+        yield prompt, server.sessions[sid].ctl, srv
     finally:
         server.close()
         srv.close()
+
+
+def test_a_prompt_another_process_took_first_is_reported_as_not_sent(local_prompt):
+    import fcntl
+    from freehand import control
+    prompt, ctl, srv = local_prompt
+    work = ctl.work
+
+    def taken_first(*args):
+        # another Freehand process takes the session after send() found it free and before the turn locks it
+        ctl.work = work
+        with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
+            fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            work(*args)
+
+    ctl.work = taken_first
+    error = prompt(3)["error"]
+    assert error["code"] == 1001 and "not sent" in error["message"]
+    assert not srv.requests
+    assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
+    ctl.worker.join(5)
+    assert prompt(4)["result"] == {"stopReason": "end_turn"}
+    assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["send once"]
+
+
+def test_credentials_lost_after_prompt_preflight(local_prompt, monkeypatch):
+    prompt, _, srv = local_prompt
+    with monkeypatch.context() as patch:
+        # ACP sees a usable account, but by the time the controller checks, the user has signed out.
+        checks = iter([None])
+        patch.setattr(session, "credentials_problem", lambda cfg: next(checks, "private provider detail"))
+        error = prompt(3)["error"]
+        assert error["code"] == -32000 and "freehand login" in error["message"]
+        assert "private provider detail" not in error["message"]
+        assert prompt(4)["error"] == error
+        assert not srv.requests
+    assert prompt(5)["result"] == {"stopReason": "end_turn"}
 
 
 def test_a_sender_waiting_for_room_is_released_when_the_client_stops_reading(monkeypatch):
