@@ -195,24 +195,24 @@ class Worker:
             self._finalize()
 
     def execute(self, code: str, output: Path, timeout: float, *, final: bool = False) -> Result:
+        peak_bytes = 0
         try:
             deadline = time.monotonic() + timeout
             self.channel.settimeout(timeout)
             self.channel.sendall(json.dumps([code, str(output.absolute()), final]).encode() + b"\n")
             self.channel.settimeout(max(0.001, deadline - time.monotonic()))
             with self.channel.makefile("rb") as replies:
-                rc, peak = replies.readline(128).split()
-            result = Result(int(rc), int(peak))
+                rc, peak_bytes = map(int, replies.readline(128).split())
             if final:
                 # Buffered writes and exit handlers are part of this cell. Keep it cancellable until exit.
                 status = self.proc.wait(timeout=max(0, deadline - time.monotonic()))
                 self._finalize()
                 if status:
-                    return Result(status, result.peak_bytes, crashed=True)
-            return result
+                    return Result(status, peak_bytes, crashed=True)
+            return Result(rc, peak_bytes)
         except (socket.timeout, subprocess.TimeoutExpired):
             self._finalize()
-            return Result(self.proc.returncode or -signal.SIGKILL, timed_out=True)
+            return Result(self.proc.returncode or -signal.SIGKILL, peak_bytes, timed_out=True)
         except (OSError, ValueError):  # EOF, reset or malformed reply: never retry possibly side-effecting code
             self._finalize()
             return Result(self.proc.returncode or 1, crashed=True)

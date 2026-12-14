@@ -74,6 +74,7 @@ def test_death_without_a_reply_is_a_crash_even_with_exit_zero(worker, tmp_path):
 def test_timeout_reaps_worker(worker, tmp_path):
     result = worker.execute("while True: pass", tmp_path / "out", 0.3)
     assert result.timed_out and not result.crashed
+    assert result.peak_bytes == 0  # No reply arrived before the timeout.
     assert worker.proc.returncode == -signal.SIGKILL
 
 

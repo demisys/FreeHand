@@ -244,6 +244,7 @@ time.sleep(.5)"""
     assert live.tool_python({"code": code}, 1) == "finishing\n[killed after 1s timeout]"
     result, = (e for e in export.journal(live.h) if e["kind"] == "tool_result")
     assert result["killed"] and not result["crashed"] and live._python is None
+    assert result["peak_bytes"] > 0  # The worker reported its peak before the exit handler ran.
 
 
 def test_stateless_finalization_can_be_interrupted(live):
