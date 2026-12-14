@@ -123,11 +123,12 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
         assert peer.response(peer.send("session/new", params))["error"]["code"] == -32602
     sid = peer.new(tmp_path)
     assert (session.sessions_dir() / sid / "config.json").is_file()
-    assert "<details>" not in (session.sessions_dir() / sid / "prompt.md").read_text()
+    prompt = (session.sessions_dir() / sid / "prompt.md").read_text()
+    assert "<details>" not in prompt and "orca orchestration" not in prompt
     assert not json.loads((session.sessions_dir() / sid / "config.json").read_text())["project_instructions"]
 
 
-def test_only_new_orca_sessions_get_collapsible_sections(peers, tmp_path):
+def test_only_new_orca_sessions_get_details_and_orchestration_notes(peers, tmp_path):
     editor = peers()
     editor.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "editor", "version": "1"}})
     old = editor.new(tmp_path)
@@ -142,8 +143,10 @@ def test_only_new_orca_sessions_get_collapsible_sections(peers, tmp_path):
     assert saved.read_text() == base + session.INTERACTIVE_NOTE
     new = orca.new(tmp_path)
     prompt = (session.sessions_dir() / new / "prompt.md").read_text()
-    assert prompt == base + session.DETAILS_NOTE + session.INTERACTIVE_NOTE
     assert "<details>" in prompt and "<summary>" in prompt and "collapsed by default" in prompt
+    assert "orca orchestration worker-start" in prompt and "--keep-open" in prompt
+    assert "orca skills get orchestration" in prompt
+    assert prompt == base + session.DETAILS_NOTE + session.ORCA_NOTE + session.INTERACTIVE_NOTE
 
 
 def test_effort_applies_to_next_prompt_and_only_this_session(peers, tmp_path):

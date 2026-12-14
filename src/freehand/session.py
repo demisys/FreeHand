@@ -52,6 +52,14 @@ blank line between the summary and Markdown content.
 Keep the main outcome, important caveats, useful visual comparisons and anything requiring the user's
 attention outside collapsible sections.
 """
+ORCA_NOTE = """
+## Other agents in Orca
+
+When starting or managing other agents, prefer `orca orchestration` through bash over running agent CLIs
+directly (e.g. `claude -p`). Run `orca skills get orchestration` for the current workflow. For independent
+reviews, use `orca orchestration worker-start` with `--keep-open` so the user can follow the review in
+Orca and inspect the session afterwards.
+"""
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. They may want to discuss, explore, or understand "
                     "something without requesting changes. A reply without a tool call ends your turn and is shown to "
@@ -585,7 +593,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
-           collapsible_sections: bool = False) -> Path:
+           orca: bool = False) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -596,7 +604,9 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
-    prompt += DETAILS_NOTE if collapsible_sections else ""
+    if orca:
+        # ACP does not advertise which Markdown extensions a client renders.
+        prompt += DETAILS_NOTE + ORCA_NOTE
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and

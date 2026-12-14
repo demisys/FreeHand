@@ -256,7 +256,7 @@ class Server:
     def __init__(self, write: Callable[[dict], None], overrides: dict[str, Any] | None = None):
         self.write, self.overrides = write, overrides or {}
         self.initialized = False
-        self.collapsible_sections = False
+        self.is_orca = False
         self.sessions: dict[str, Conversation] = {}
         self.pending: set[Any] = set()
         self.lock = threading.Lock()
@@ -316,9 +316,8 @@ class Server:
                 raise RpcError(-32602, "protocolVersion must be a positive integer.")
             if not isinstance(params.get("clientCapabilities", {}), dict):
                 raise RpcError(-32602, "clientCapabilities must be an object.")
-            # ACP does not advertise which Markdown extensions a client renders.
             client = params.get("clientInfo")
-            self.collapsible_sections = isinstance(client, dict) and client.get("name") == "orca"
+            self.is_orca = isinstance(client, dict) and client.get("name") == "orca"
             self.initialized = True
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
@@ -367,8 +366,7 @@ class Server:
                 old.close()
                 del self.sessions[sid]
         else:
-            directory = session.create(cwd, interactive=True, overrides=self.overrides,
-                                       collapsible_sections=self.collapsible_sections)
+            directory = session.create(cwd, interactive=True, overrides=self.overrides, orca=self.is_orca)
         broker = acp_mcp.Broker(directory, specs)
         try:
             ctl = control.Controller(directory, cwd, persist_user_defaults=False)
