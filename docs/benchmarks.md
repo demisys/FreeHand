@@ -1,4 +1,8 @@
-# Benchmark runs (Harbor)
+# Benchmark runs
+
+For a small local comparison using a ChatGPT sign-in, see [the Python tool pilot](#local-python-tool-pilot).
+
+## Harbor
 
 The runtime in `src/freehand/runtime/` is standard-library Python that runs on 3.9, so it can be copied into a task
 container as it is. `freehand.integrations.harbor:FreehandAgent` is the Harbor adapter.
@@ -48,6 +52,41 @@ These are **billable API runs**, not ChatGPT subscription requests. Keep the mod
 container image and task inputs fixed. Randomize the order within each task and repetition. Don't tell the model
 which tool to use. If the pilot looks useful, try five tasks each for logs, CSV/statistics, AST investigation,
 ordinary changes, debugging and stale-state cases. Three repetitions across all three modes give 270 runs.
+
+### Local Python tool pilot
+
+From a checkout with `uv` and a Freehand ChatGPT sign-in, preview the schedule, then explicitly choose **one**
+trial. The preview and comparison are offline. `--run` uses **ChatGPT plan quota**, never an API key. These are
+local Freehand sessions, not Harbor containers: commands and the coding verifier run as you, **not in a sandbox**.
+Use a trusted checkout. Keep the results directory private; it includes the session transcripts and tool output.
+
+```bash
+out="$HOME/.freehand/benchmarks/python-pilot"
+uv run python scripts/benchmark-python.py                         # offline schedule
+uv run python scripts/benchmark-python.py --out "$out" --run 1   # one live trial: logs, stateful
+uv run python scripts/compare-python.py "$out/logs"               # offline, including any controls run later
+```
+
+Trials 2 and 3 are the matching `off` and `stateless` controls. Change the number in `--run` to select one.
+There is no automatic next trial, and the runner refuses to overwrite an existing trial. The schedule has three
+repetitions of each task and mode (27 trials). The initial order is seeded per task and rotated so each mode
+occupies each position once. Keep the checkout and environment fixed within a comparison.
+
+| Task | What gets scored |
+|---|---|
+| `logs` | Five follow-ups on 100,000 seeded request records, from latency regressions to estimated savings |
+| `ast` | Four questions on call counts, file coupling, mutual dependencies and test references in a Git snapshot |
+| `change` | A grouping option for a small JSONL reporting CLI, checked on grouped, ungrouped and empty inputs |
+
+Each trial uses a fresh temporary workspace and a single live agent. Questions arrive separately, with the same
+wording in each mode and no tool hints. All requested JSON answers must match or all CLI checks must pass.
+`trial.json` records the revision, per-question checks and usage. A budget stop is a failed trial, not a cheap success.
+The raw session and binary reward use the same directory layout as Harbor downloads.
+
+The pilot pins `gpt-6.1-sol` at low effort with a 12-iteration limit **across all questions** and a $0.15 estimated
+cost threshold. The threshold is checked **between** calls, so the last response can go over. The dollar amount is
+an API-price estimate, not a charge or a conversion to subscription quota. Check how often trials hit the limit
+before interpreting token differences. Compare one task directory at a time, not just the pooled totals.
 
 ### Compare recorded sessions offline
 
