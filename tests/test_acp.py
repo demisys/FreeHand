@@ -203,6 +203,37 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         srv.close()
 
 
+def test_reasoning_summary_paragraphs_live_and_replayed(peers, tmp_path, monkeypatch):
+    import fakes
+    original = fakes.stream_events
+
+    def streaming(resp):
+        for event in original(resp):
+            yield event
+            if event["type"] == "response.output_item.added" and event["item"]["type"] == "reasoning":
+                for title in ("First", "Second"):
+                    yield {"type": "response.reasoning_summary_part.added"}
+                    yield {"type": "response.reasoning_summary_text.delta", "delta": "**" + title}
+                    yield {"type": "response.reasoning_summary_text.delta", "delta": " step**"}
+                    yield {"type": "response.reasoning_summary_part.done"}
+
+    monkeypatch.setattr(fakes, "stream_events", streaming)
+    srv = FakeResponses([[say("Done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "go"))["result"]["stopReason"] == "end_turn"
+        expected = "**First step**\n\n**Second step**"
+        assert "".join(u["content"]["text"] for u in updates(peer, "agent_thought_chunk")) == expected
+        peer.seen.clear()
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert "".join(u["content"]["text"] for u in updates(peer, "agent_thought_chunk")) == expected
+    finally:
+        srv.close()
+
+
 def test_cancel_running_command_and_continue(peers, tmp_path):
     command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])

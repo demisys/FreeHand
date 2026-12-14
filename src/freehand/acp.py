@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from freehand import __version__, acp_mcp, control, mcp, session, ui
 from freehand.runtime.agent import image_part
@@ -95,6 +95,7 @@ class Conversation:
         self.cancel_done.set()
         self.status = "error"
         self.not_sent = False               # the turn ended before the prompt was recorded
+        self.thought_state: Literal["streaming", "ended"] | None = None
         self.tool: str | None = None
         self.output = ""
         self.finished: threading.Thread | None = None
@@ -124,12 +125,20 @@ class Conversation:
         return self.config_options()
 
     def update(self, **update: Any) -> None:
+        if update["sessionUpdate"] != "agent_thought_chunk":
+            self.thought_state = None
         self.write({"jsonrpc": "2.0", "method": "session/update",
                     "params": {"sessionId": self.ctl.dir.name, "update": update}})
 
-    def text(self, kind: str, text: str) -> None:
-        if text:
-            self.update(sessionUpdate=kind, content={"type": "text", "text": text})
+    def text(self, kind: str, text: str, *, complete: bool = False) -> None:
+        if not text:
+            return
+        if kind == "agent_thought_chunk":
+            # ACP clients concatenate adjacent chunks; only separate distinct summary parts.
+            if self.thought_state == "ended":
+                text = "\n\n" + text
+            self.thought_state = "ended" if complete else "streaming"
+        self.update(sessionUpdate=kind, content={"type": "text", "text": text})
 
     def start_tool(self, event: dict[str, Any]) -> None:
         self.tool = uuid.uuid4().hex
@@ -152,6 +161,8 @@ class Conversation:
             kind = event["type"]
             if kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
+            elif kind == "block_end" and self.thought_state == "streaming":
+                self.thought_state = "ended"
             elif kind in ("retry", "transport_fallback"):
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
@@ -177,6 +188,7 @@ class Conversation:
                 raise RpcError(-32000, "A prompt is already running in this session.")
             if session.credentials_problem(self.ctl.agent.cfg):
                 raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
+            self.thought_state = None
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
         try:
             self.ctl.send(text, images)
@@ -231,7 +243,7 @@ class Conversation:
             kind = event["type"]
             if kind in ("user", "assistant", "thought"):
                 self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",
-                           "thought": "agent_thought_chunk"}[kind], event.get("text", ""))
+                           "thought": "agent_thought_chunk"}[kind], event.get("text", ""), complete=True)
                 for name in event.get("pictures", []):
                     data, mime = self.ctl.image_file(str(self.ctl.dir / "images" / name))
                     self.update(sessionUpdate="user_message_chunk", content={"type": "image", "mimeType": mime,
