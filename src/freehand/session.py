@@ -41,6 +41,17 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "session directory,\n"
                 "or system temporary directory. Adding an image to your transcript lets you inspect it; it does not "
                 "display it in your\nreply.\n")
+DETAILS_NOTE = """
+## Presenting detailed results
+
+This interface supports collapsible Markdown sections using <details> and <summary>. Use them for lengthy
+supporting material such as benchmark tables, test results and implementation details that the user may
+want to consult later. Give each section a descriptive summary and leave it collapsed by default. Leave a
+blank line between the summary and Markdown content.
+
+Keep the main outcome, important caveats, useful visual comparisons and anything requiring the user's
+attention outside collapsible sections.
+"""
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. They may want to discuss, explore, or understand "
                     "something without requesting changes. A reply without a tool call ends your turn and is shown to "
@@ -573,7 +584,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           collapsible_sections: bool = False) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -584,6 +596,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
+    prompt += DETAILS_NOTE if collapsible_sections else ""
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and

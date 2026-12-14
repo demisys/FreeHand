@@ -123,7 +123,27 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
         assert peer.response(peer.send("session/new", params))["error"]["code"] == -32602
     sid = peer.new(tmp_path)
     assert (session.sessions_dir() / sid / "config.json").is_file()
+    assert "<details>" not in (session.sessions_dir() / sid / "prompt.md").read_text()
     assert not json.loads((session.sessions_dir() / sid / "config.json").read_text())["project_instructions"]
+
+
+def test_only_new_orca_sessions_get_collapsible_sections(peers, tmp_path):
+    editor = peers()
+    editor.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "editor", "version": "1"}})
+    old = editor.new(tmp_path)
+    editor.close()
+    saved = session.sessions_dir() / old / "prompt.md"
+    base = session.PROMPT.read_text()
+    assert saved.read_text() == base + session.INTERACTIVE_NOTE
+
+    orca = peers()
+    orca.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "orca", "version": "1"}})
+    orca.request("session/load", {"sessionId": old, "cwd": str(tmp_path), "mcpServers": []})
+    assert saved.read_text() == base + session.INTERACTIVE_NOTE
+    new = orca.new(tmp_path)
+    prompt = (session.sessions_dir() / new / "prompt.md").read_text()
+    assert prompt == base + session.DETAILS_NOTE + session.INTERACTIVE_NOTE
+    assert "<details>" in prompt and "<summary>" in prompt and "collapsed by default" in prompt
 
 
 def test_effort_applies_to_next_prompt_and_only_this_session(peers, tmp_path):

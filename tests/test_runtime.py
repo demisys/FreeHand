@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -128,6 +129,11 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     sent = srv.requests[0]["instructions"]
     assert "{transcript_path}" not in sent and "{image_part}" not in sent
     assert f"Your editable context is stored in {h / 'transcript.json'}." in sent
+    assert "Write code for readability and maintainability." in sent
+    assert "review your changes as a whole" in sent
+    assert "Keep final answers concise and self-contained." in sent
+    assert "Preserve useful visual comparisons." in " ".join(sent.split())
+    assert "<details>" not in sent
     assert "Manage your context as a working document." in sent
     assert "Keep tool calls and results paired." in sent
     assert "Preserve the facts, constraints, decisions and source excerpts you expect to need again." in sent
@@ -136,7 +142,7 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     assert "If tracking a plan in context, prefer appending progress updates" in sent
     assert (f"To view an image, add it as an input_image part to {h / 'transcript.json'}; "
             "you will see it on the next turn.") in sent
-    assert "Tool: bash." in sent and "finish" not in sent
+    assert "Tool: bash." in sent and not re.search(r"\bfinish\b", sent)
     assert "When the task is done, reply without calling a tool" in sent
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
     assert "setsid" not in json.dumps(srv.requests[0]["tools"])     # not on macOS; nohup is everywhere
