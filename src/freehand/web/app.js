@@ -917,7 +917,9 @@ function addTool(name, args) {
 function endTool(tool, data) {
   tool.box.classList.remove("running");
   const stopped = data.status === "stopped";
-  if (tool.name === "python" && tool.args.reset === true && (data.ok || data.done || data.reset)) {
+  // History omits unconfirmed resets, so a mid-cell reload must use the live completion flag.
+  const reset = data.reset ?? (tool.args.reset === true && (data.ok || data.done));
+  if (tool.name === "python" && reset) {
     const title = pythonTitle(tool.args, true);
     tool.box.querySelector(".cmd").textContent = title;
     tool.box.dataset.description = tool.box.querySelector("summary").title = title;

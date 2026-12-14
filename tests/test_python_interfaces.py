@@ -414,12 +414,58 @@ def test_terminal_fork_closes_python_and_reports_discarded_state(tmp_path, monke
     assert (tmp_path / "late.txt").read_text() == "late"
 
 
-def test_disabled_call_reports_failure_to_browser_and_acp(client):
-    c = client.hub.controller(wb.create(client))
-    seen = []
-    c.listeners.append(seen.append)
-    c.observe("tool_end", {"name": "python (disabled)", "result": "unknown tool python", "args": {}})
-    assert not seen[-1]["ok"] and seen[-1]["status"] == "not run"
+def test_disabled_calls_stay_not_run_in_history_terminal_and_html(client):
+    args = {"code": "print('<bad>')", "reset": True}
+    srv = FakeResponses([[call("python", 1, **args), dict(call("python", 2), arguments="{")], [say("done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        c = client.hub.controller(wb.create(client))
+        seen = []
+        c.listeners.append(seen.append)
+        c.send("try Python")
+        wait_until(lambda: not c.busy, what="the turn to end")
+        live = [e for e in seen if e["type"] == "tool_end"]
+        history = [e for e in control.history(c.dir) if e["type"] == "tool"]
+        assert len(live) == len(history) == 2
+        assert history[0]["args"] == args and "not valid JSON" in history[1]["output"]
+        for event, saved in zip(live, history):
+            assert saved["done"] and saved["output"] == event["output"]
+            assert saved["name"] == event["name"] == "python (disabled)"
+            assert saved["status"] == event["status"] == "not run" and not saved["ok"] and not event["ok"]
+        assert c.state()["commands"] == 0
+        output = io.StringIO()
+        renderer = ui.Renderer(Console(file=output, width=110), live=True)
+        for entry in export.timeline(c.dir):
+            renderer.replay(entry)
+        assert renderer.group is None
+        html = export.export_html(c.dir)
+        assert "&lt;bad&gt;" in html and "<bad>" not in html
+        for text in (html, output.getvalue()):
+            assert text.count("python (disabled)") == text.count("not run") == 2
+            assert "unknown tool python" in text and " · reset" not in text
+    finally:
+        srv.close()
+
+
+def test_disabled_calls_from_older_journals_need_no_result_record(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    agent = control.Agent(d)
+    agent.journal("tool_call", tool="python (disabled)", args='{"code":"42"}')
+    agent.journal("model_call")
+    agent.journal("assistant", text="done")
+    assert [e["kind"] for e in export.timeline(d)] == ["not_run", "step", "assistant"]
+    refused, reply = control.history(d)
+    assert refused["done"] and refused["status"] == "not run" and not refused["ok"]
+    assert reply["text"] == "done"
+
+
+def test_unknown_tool_named_not_run_cannot_impersonate_a_replay_entry(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    agent = control.Agent(d)
+    agent.journal("tool_call", tool="not_run", args="{}")
+    agent.journal("assistant", text="done")
+    reply, = control.history(d)
+    assert reply["text"] == "done"
 
 
 def test_non_live_renderer_confirms_only_executed_resets():

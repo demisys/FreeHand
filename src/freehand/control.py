@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime.agent import DISABLED_PYTHON, Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -162,6 +162,9 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
+        elif k == "not_run":
+            out.append({"type": "tool", "name": e["name"], "args": e["args"], "at": e.get("ts"), "done": True,
+                        "ok": False, "status": "not run", "output": clip(e["output"])})
         elif k in ("bash", "python", "apply_patch", "view_image"):
             r = e.get("result") or {}
             args = e["args"]
@@ -487,7 +490,7 @@ class Controller:
             output, ok, status = str(data["result"]), True, ""
             if data["name"] in ("bash", "python"):
                 output, ok, status = ui.bash_parts(output)
-            elif data["name"] == "python (disabled)":
+            elif data["name"] == DISABLED_PYTHON:
                 ok, status = False, "not run"
             event = {"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status}
             if data["name"] == "python" and status not in ("not run", "stopped"):

@@ -652,6 +652,26 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     assert text.startswith("partial") and text.endswith("replacement")
 
 
+def test_disabled_python_is_a_failed_non_command_live_and_on_load(peers, tmp_path):
+    srv = FakeResponses([[call("python", 1, code="42")], [say("done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "try Python"))["result"]["stopReason"] == "end_turn"
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        calls = updates(peer, "tool_call")
+        results = updates(peer, "tool_call_update")
+        assert len(calls) == len(results) == 2
+        for start, end in zip(calls, results):
+            assert start["kind"] == "other" and start["rawInput"] == {"code": "42"}
+            assert end["toolCallId"] == start["toolCallId"] and end["status"] == "failed"
+            assert end["content"][0]["content"]["text"] == "unknown tool python"
+    finally:
+        srv.close()
+
+
 def test_python_cells_use_execute_events_and_keep_state_across_prompts(peers, tmp_path):
     srv = FakeResponses([[call("python", 1, code="x = 21")], [say("first")],
                          [call("python", 2, code="2 * x")], [say("second")]])

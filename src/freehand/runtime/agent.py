@@ -392,6 +392,7 @@ def image_part(data: bytes) -> dict[str, Any] | None:
 
 
 REQUIRED_ARGS = {"bash": ("command",), "python": ("code",)}
+DISABLED_PYTHON = "python (disabled)"
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
@@ -2013,8 +2014,9 @@ class Agent:
                         result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
                 # Keep unsupported requests distinct from commands in both the live display and replay.
-                label = "python (disabled)" if disabled else name
-                self.journal("tool_call", tool=label, args=json.dumps(args, ensure_ascii=False))
+                label = DISABLED_PYTHON if disabled else name
+                refusal = {"not_run": result} if disabled else {}
+                self.journal("tool_call", tool=label, args=json.dumps(args, ensure_ascii=False), **refusal)
                 shown_args = args if isinstance(args, dict) else {}
                 self.observe("tool_start", name=label, args=shown_args,
                              output=str(self.out_path(k)) if name in ("bash", "python") and not result else None)

@@ -1248,6 +1248,10 @@ class Renderer:
             self.interrupted()
         elif k == "turn_end" and entry.get("status") not in (None, "replied", "done"):
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
+        elif k == "not_run":
+            self.gap("tool")
+            self.c.print(Deferred(lambda: self.header(entry["name"], entry["args"], Text("not run", style="err"))))
+            self.output_lines(entry["output"])
         elif k in ("bash", "python") and "_truncated" not in entry["args"] and (entry.get("stopped")
                                                                                 or entry.get("result")):
             self.tool_start(k, entry["args"])

@@ -128,6 +128,16 @@ def test_python_source_and_reset_with_output_on_live_and_replayed_steps(page):
         assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == "42"
 
 
+def test_mid_cell_reload_shows_reset_only_when_confirmed_even_if_the_cell_fails(page):
+    history = [{"type": "user", "text": "Reset and try again", "n": 0},
+               {"type": "tool", "name": "python", "args": {"code": "1/0"}, "done": False}]
+    page.eval(f"setState({{busy:true,model:'fake',project:null}}); drawHistory({json.dumps(history)}, true)")
+    assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python: 1/0"
+    page.eval("show({type:'tool_end',name:'python',ok:false,status:'exit 1',reset:true,output:'ZeroDivisionError'})")
+    assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python · reset: 1/0"
+    assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == "ZeroDivisionError"
+
+
 def test_rejected_python_reset_uses_first_source_line_not_a_reset_title(page):
     args = {"code": "\n\n  first()\nsecond()", "reset": True}
     step = {"type": "tool_start", "name": "python", "args": args}

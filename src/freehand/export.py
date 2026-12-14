@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from freehand import __version__, session
-from freehand.runtime.agent import command_tail, image_mime
+from freehand.runtime.agent import DISABLED_PYTHON, command_tail, image_mime
 
 MAX_OUTPUT_LINES = 400
 
@@ -91,8 +91,8 @@ def _known_calls(d: Path) -> dict[str, Any]:
 
 
 def timeline(d: Path) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, python, apply_patch, view_image, finish, edit, interrupt,
-    refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
+    """Entries: user, shared, assistant, reasoning, bash, python, not_run, apply_patch, view_image, finish, edit,
+    interrupt, refusal, changes, step, turn_end. A rewind drops everything from the selected message onward."""
     out: list[dict[str, Any]] = []
     for e in _timeline(d):
         if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
@@ -131,13 +131,18 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
         elif kind == "tool_call":
             if pending:
                 yield pending
-            args = _args(str(ev.get("args") or ""), known)
-            if ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
                 pending = None
+            args = _args(str(ev.get("args") or ""), known)
+            if ev.get("tool") == DISABLED_PYTHON:
+                # No command result follows a disabled call. Older journals kept the label but not the diagnostic.
+                yield {"kind": "not_run", "name": DISABLED_PYTHON, "args": args, "ts": ev.get("ts"),
+                       "output": str(ev.get("not_run") or "The Python tool was disabled.")}
+            elif ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),
                        "ts": ev.get("ts")}
-            else:
-                pending = {"kind": str(ev.get("tool")), "args": args, "result": None}
+            elif ev.get("tool") in ("bash", "python", "apply_patch", "view_image"):
+                # Arbitrary tool names must not become timeline kinds such as not_run or rewind.
+                pending = {"kind": ev["tool"], "args": args, "result": None}
         elif kind == "tool_result":
             if pending and pending["kind"] == ev.get("tool"):
                 pending["result"] = ev
@@ -324,6 +329,11 @@ def export_html(d: Path) -> str:
                        f'{html.escape(e["text"])}</pre></div>')
         elif k == "assistant":
             out.append(f'<div class="entry reply">{_md(e["text"])}</div>')
+        elif k == "not_run":
+            args = html.escape(json.dumps(e["args"], ensure_ascii=False, indent=2))
+            body = f'<pre class="out">{args}</pre><pre class="out">{html.escape(e["output"])}</pre>'
+            title = str(e["args"].get("description") or "")
+            out.append('<div class="entry">' + _tool("bad", e["name"], title, "not run", body) + "</div>")
         elif k in ("bash", "python"):
             r = e.get("result") or {}
             command = command_source(k, e["args"])
