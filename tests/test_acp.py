@@ -148,7 +148,7 @@ def test_only_new_orca_sessions_get_details_and_orchestration_notes(peers, tmp_p
     new = orca.new(tmp_path)
     prompt = (session.sessions_dir() / new / "prompt.md").read_text()
     assert "<details>" in prompt and "<summary>" in prompt and "collapsed by default" in prompt
-    assert "orca orchestration worker-start" in prompt and "--keep-open" in prompt
+    assert "orca orchestration worker-start" in prompt and "--inline" in prompt
     assert "orca skills get orchestration" in prompt
     assert prompt == base + session.DETAILS_NOTE + session.ORCA_NOTE + session.INTERACTIVE_NOTE
 

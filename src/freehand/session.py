@@ -57,8 +57,9 @@ ORCA_NOTE = """
 
 When starting or managing other agents, prefer `orca orchestration` through bash over running agent CLIs
 directly (e.g. `claude -p`). Run `orca skills get orchestration` for the current workflow. For independent
-reviews, use `orca orchestration worker-start` with `--keep-open` so the user can follow the review in
-Orca and inspect the session afterwards.
+reviews in the current workspace, use `orca orchestration worker-start` with `--inline` when the
+installed orchestration guide lists it. This keeps the review in the parent chat until the user opens
+it. On older versions, launch the worker normally. Use `--keep-open` only when the user asks.
 """
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. They may want to discuss, explore, or understand "
