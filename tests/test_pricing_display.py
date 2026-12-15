@@ -7,7 +7,7 @@ import pytest
 from rich.console import Console
 
 from fakes import load_runtime
-from freehand import ui
+from freehand import stats, ui
 
 
 def charge(tmp_path, model, usage, pricing=None):
@@ -28,6 +28,15 @@ def test_gpt_6_1_sol_bills_reads_writes_and_plain_input_separately(tmp_path):
     expected = 5_000 * 2e-6 + 80_000 * 0.1e-6 + 15_000 * 2.5e-6 + 2_000 * 10e-6
     assert m["cost_usd"] == pytest.approx(expected) and m["cost_known"] is True
     assert m["cache_write_tokens"] == 15_000
+
+
+@pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.3-astra"])
+def test_astra_prices_for_stats_totals_and_long_requests(tmp_path, model):
+    cost = stats.estimate(model, inp=300_000, cached=200_000, written=50_000, out=1_000)
+    assert cost == pytest.approx(50_000 * 8e-6 + 200_000 * 0.40e-6 + 50_000 * 10e-6 + 1_000 * 40e-6)
+
+    m = charge(tmp_path, model, usage(300_000, cached=200_000, written=50_000, out=1_000))
+    assert m["cost_usd"] == pytest.approx(50_000 * 16e-6 + 200_000 * 0.80e-6 + 50_000 * 20e-6 + 1_000 * 60e-6)
 
 
 def test_requests_above_272k_input_use_the_long_context_rates(tmp_path):

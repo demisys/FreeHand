@@ -34,6 +34,10 @@ ChatGPT, paste an OpenAI or an Anthropic API key, or how to set up a gateway or 
 until one is there; a pasted key is typed unseen and kept in `~/.freehand/auth.json` only. `/login` brings the same
 list back at any time.
 
+To compare estimated API costs by tool and model, run `freehand stats --by-model --days 7`. The report counts
+whole sessions and log files updated in that period. It uses recorded Freehand costs when available and otherwise
+estimates costs from token totals at standard rates. `+ unpriced` means some usage has no known price.
+
 ## Providers
 
 | Provider | Flag | Credentials |
