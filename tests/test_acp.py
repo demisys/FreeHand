@@ -72,6 +72,10 @@ class Peer:
     def prompt(self, sid, text):
         return self.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
 
+    def steer(self, sid, text):
+        params = {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}
+        return self.request("_session/steering", params)["outcome"]
+
     def close(self):
         if self.proc.poll() is None:
             self.proc.stdin.close()
@@ -234,6 +238,33 @@ def test_reasoning_summary_paragraphs_live_and_replayed(peers, tmp_path, monkeyp
         srv.close()
 
 
+def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers, tmp_path):
+    command = "while [ ! -f release ]; do sleep 0.05; done; printf finished"
+    srv = FakeResponses([[call("bash", 1, command=command)], [say("Noted")]])
+    configure(srv)
+    try:
+        peer = peers()
+        hello = peer.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "orca", "version": "1"}})
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "run a command")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+
+        assert hello["_meta"]["steering"]["supported"] is True
+        assert peer.steer(sid, "Review complete") == "injected"
+        assert peer.steer(sid, "Check this too") == "injected"
+        (tmp_path / "release").touch()
+        assert peer.response(rid)["result"] == {"stopReason": "end_turn"}
+        assert peer.steer(sid, "too late") == "promptRequired"
+        assert len(srv.requests) == 2
+        items = srv.requests[1]["input"]
+        assert any(i["type"] == "function_call_output" and "finished" in i["output"] for i in items[:-2])
+        assert [(i["role"], i["content"][0]["text"]) for i in items[-2:]] == [
+            ("user", "Review complete"), ("user", "Check this too")]
+    finally:
+        (tmp_path / "release").touch()
+        srv.close()
+
+
 def test_cancel_running_command_and_continue(peers, tmp_path):
     command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])
@@ -253,6 +284,7 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         assert peer.response(change)["result"]["configOptions"][0]["currentValue"] == "low"
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert busy["error"]["code"] == 1001
+        assert peer.steer(sid, "cancel this steer too") == "injected"
         load = peer.send("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
         assert peer.response(load)["error"]["code"] == 1001
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
@@ -261,6 +293,7 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
             os.kill(pid, 0)
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+        assert "cancel this steer too" not in json.dumps(srv.requests[1]["input"])
         assert [req["reasoning"]["effort"] for req in srv.requests] == ["high", "low"]
         fresh = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
         assert fresh["configOptions"][0]["currentValue"] == "high"

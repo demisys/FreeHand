@@ -89,6 +89,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
+- `_session/steering` (extension): when `initialize` returns `_meta.steering.supported: true`, send `sessionId`
+  and the same `prompt` blocks to add input without interrupting a running tool. `outcome: "injected"` means the
+  active prompt accepted the message for live steering or its next model call. If `outcome` is `"promptRequired"`,
+  nothing was queued; send a normal prompt once the session is idle.
 - `session/cancel`: stops the model request and running command, including an active session MCP request. The original
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current

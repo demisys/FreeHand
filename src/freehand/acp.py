@@ -169,7 +169,9 @@ class Conversation:
             if not self.active:
                 return
             kind = event["type"]
-            if kind in ("text", "reasoning"):
+            if kind == "user":
+                self.status = "running"
+            elif kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind == "block_end" and self.thought_state == "streaming":
                 self.thought_state = "ended"
@@ -226,12 +228,23 @@ class Conversation:
                     else:
                         reply = {"error": {"code": -32603,
                                            "message": "The Freehand turn failed or reached a usage limit."}}
+                    # Failed turns can leave unread steers; never deliver those on an unrelated prompt.
+                    self.ctl.agent.take_pending()
                     self.active = False
                     finish(rid, reply)
                     return
 
         self.finished = threading.Thread(target=wait, name="freehand-acp-prompt", daemon=True)
         self.finished.start()
+
+    def steer(self, blocks: Any) -> dict[str, str]:
+        text, images = content(blocks)
+        # Controller.send starts a new worker when idle. Check and enqueue under the same lock, in event order.
+        with self.ctl.lock, self.lock:
+            if not self.active or self.cancelled or self.status != "running" or not self.ctl.busy:
+                return {"outcome": "promptRequired"}
+            self.ctl.send(text, images, mode="steer")
+            return {"outcome": "injected"}
 
     def cancel(self) -> None:
         with self.lock:
@@ -348,6 +361,7 @@ class Server:
             self.is_orca = isinstance(client, dict) and client.get("name") == "orca"
             self.initialized = True
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
+                    "_meta": {"steering": {"supported": True}},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
                                           "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
@@ -355,7 +369,7 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/set_config_option", "session/prompt", "session/cancel"):
+        if method not in ("session/set_config_option", "session/prompt", "session/cancel", "_session/steering"):
             raise RpcError(-32601, "Method not found")
         sid = session_id(params)
         conv = self.sessions.get(sid)
@@ -363,6 +377,8 @@ class Server:
             raise RpcError(-32002, "Unknown sessionId; create or load the session first.", sessionId=sid)
         if method == "session/set_config_option":
             return conv.set_config_option(string(params, "configId"), string(params, "value"))
+        if method == "_session/steering":
+            return conv.steer(params.get("prompt"))
         if method == "session/cancel":
             conv.cancel()
         else:
