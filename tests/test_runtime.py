@@ -130,7 +130,10 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     assert "{transcript_path}" not in sent and "{image_part}" not in sent
     assert f"Your editable context is stored in {h / 'transcript.json'}." in sent
     assert "Write code for readability and maintainability." in sent
+    assert "Make side effects clear at the call site." in sent
+    assert "readers who haven't seen the plan" in sent
     assert "review your changes as a whole" in sent
+    assert "misleading or outdated names" in sent
     assert "Keep final answers concise and self-contained." in sent
     assert "Preserve useful visual comparisons." in " ".join(sent.split())
     assert "<details>" not in sent
