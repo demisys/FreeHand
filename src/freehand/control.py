@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+import functools
 import hashlib
 import json
 import os
@@ -23,7 +24,7 @@ from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, questions, session, ui
 from freehand.runtime import imagefiles, osutil
-from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, image_part
+from freehand.runtime.agent import DISABLED_PYTHON, Agent, Cancelled, Resume, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -50,11 +51,15 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         args = event.get("args") if isinstance(event.get("args"), dict) else {}
         description = args.get("description")
         description = " ".join(description.split())[:120] if isinstance(description, str) else ""
-        line = description or next((ln.strip() for ln in str(args.get("command") or "").splitlines() if ln.strip()), "")
+        source = export.command_source(event.get("name", ""), args)
+        line = description or next((ln.strip() for ln in source.splitlines() if ln.strip()), "")
         if description:
             label = {"label": description}
-        return ({"kind": "command", "text": line[:160], **label} if event.get("name") == "bash"
-                else {"kind": "tool", "text": str(event.get("name") or ""), **label})
+        if event.get("name") == "python":
+            return {"kind": "command", "tool": "python", "text": line[:160], **label}
+        if event.get("name") == "bash":
+            return {"kind": "command", "text": line[:160], **label}
+        return {"kind": "tool", "text": str(event.get("name") or ""), **label}
     if kind == "retry":
         return {"kind": "retrying", **label}
     if kind == "compaction_start":
@@ -70,6 +75,35 @@ class ControlError(Exception):
     def __init__(self, message: str = "", detail: str = "") -> None:
         super().__init__(message)
         self.detail = detail
+
+
+class AuthenticationRequired(ControlError):
+    """The session has no credentials to start a turn."""
+
+
+class SessionInUse(ControlError):
+    """A turn in another process prevented this message from being sent."""
+
+
+def session_locked(directory: Path) -> bool:
+    """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
+    with a shared lock let go at once, and only when there is reason to (see watch), since the other process
+    could not take the lock in the moment this one holds it."""
+    if not osutil.can_lock():
+        return False
+    try:
+        fd = os.open(session.session_lock_path(directory), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        osutil.lock(fd, exclusive=False, blocking=False)
+    except OSError:
+        return True
+    else:
+        osutil.unlock(fd)
+        return False
+    finally:
+        os.close(fd)
 
 
 def clip(text: str, limit: int = OUTPUT_MAX) -> str:
@@ -232,17 +266,19 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
                         "turn": e.get("turn")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
-        elif k in ("bash", "apply_patch", "view_image", "request_user_input"):
+        elif k == "not_run":
+            out.append({"type": "tool", "name": e["name"], "args": e["args"], "at": e.get("ts"), "done": True,
+                        "ok": False, "status": "not run", "output": clip(e["output"])})
+        elif k in ("bash", "python", "apply_patch", "view_image", "request_user_input"):
             r = e.get("result") or {}
-            args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
+            args = e["args"]
+            if "_truncated" in args:
+                args = {"code" if k == "python" else "command": args["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts")}
-            if k == "bash" and r:
-                took = f"{float(r.get('duration_s') or 0):.1f}s"
-                ok = r.get("exit_code") == 0 and not r.get("killed")
-                entry.update(output=clip(export.bash_output(e).rstrip("\n")), ok=ok,
-                             status=(f"killed after {took}" if r.get("killed") else took if ok
-                                     else f"exit {r.get('exit_code')} · {took}"))
+            if k in ("bash", "python") and r:
+                _, ok, status = ui.bash_parts(export.command_tail(r))
+                entry.update(output=clip(export.command_output(e).rstrip("\n")), ok=ok, status=status)
             elif k == "request_user_input" and r:
                 entry["status"], entry["output"] = questions.receipt(r["result"])
                 entry["answers"] = questions.answered(r["result"])
@@ -278,16 +314,17 @@ def item_summary(item: Any) -> dict[str, Any]:
             texts.append(content)
         for b in blocks:
             if isinstance(b, dict):
-                texts.append(str(b.get("text") or b.get("content") or (b.get("input") or {}).get("command") or ""))
+                args = b.get("input")
+                source = export.command_source(b.get("name", ""), args) if isinstance(args, dict) else ""
+                texts.append(str(b.get("text") or b.get("content") or source))
         texts.append(str(item.get("output") or ""))
         texts += [str(part.get("text") or "") for part in item.get("summary") or [] if isinstance(part, dict)]
-        if typ == "function_call":
-            try:
-                texts.append(str(json.loads(item.get("arguments") or "{}").get("command") or item.get("arguments")))
-            except ValueError:
-                texts.append(str(item.get("arguments")))
-        for call in item.get("tool_calls") or []:
-            texts.append(str((call.get("function") or {}).get("arguments") or ""))
+        functions = [item] if typ == "function_call" else []
+        functions.extend(c.get("function") for c in item.get("tool_calls") or [] if isinstance(c, dict))
+        for function in functions:
+            if isinstance(function, dict):
+                raw = str(function.get("arguments") or "")
+                texts.append(export.command_source(function.get("name", ""), export._args(raw)) or raw)
     images = json.dumps(item).count('"input_image"') + json.dumps(item).count('"image"') if size < 5_000_000 else 0
     preview = " ".join(" ".join(t for t in texts if t).split())[:160]
     if kind == "user" and preview.startswith("[harness]"):
@@ -298,9 +335,26 @@ def item_summary(item: Any) -> dict[str, Any]:
 said_item = ui.said_item
 
 
+def _restore_when_idle(method: Callable) -> Callable:
+    @functools.wraps(method)
+    def restore(self: Controller, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.idle()
+        # The checkpoint callback itself acquires the lock. Wait outside, then exclude send() and watch().
+        self._wait_snapshot()
+        with self.lock:
+            self.idle()
+            if self.closed:
+                raise ControlError("This session is closed.")
+            self.invalidate_suggestion()
+            return method(self, *args, **kwargs)
+    return restore
+
+
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path, *, user_input: bool = False) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, *, user_input: bool = False,
+                 persist_user_defaults: bool = True) -> None:
         self.dir, self.cwd = session_dir, cwd
+        self.persist_user_defaults = persist_user_defaults
         self.history_index = HistoryIndex()
         self.lock = threading.RLock()
         self.agent = Agent(session_dir)
@@ -469,7 +523,7 @@ class Controller:
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
-                "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
+                "commands": m.get("bash_calls", 0) + m.get("python_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "questions": self.questions.snapshot(),
                 "queued_messages": waiting, "pending": dict(self.pending)}
@@ -536,28 +590,22 @@ class Controller:
             return 0
 
     def locked_elsewhere(self) -> bool:
-        """Whether another Freehand process runs a turn of this session now: it holds the session's lock. Looked at
-        with a shared lock let go at once, and only when there is reason to (see watch), since the other process
-        could not take the lock in the moment this one holds it."""
-        if not osutil.can_lock() or self.busy:
-            return False
-        try:
-            fd = os.open(session.session_lock_path(self.dir), os.O_RDONLY)
-        except OSError:
-            return False
-        try:
-            osutil.lock(fd, exclusive=False, blocking=False)
-        except OSError:
-            return True
-        else:
-            osutil.unlock(fd)
-            return False
-        finally:
-            os.close(fd)
+        return not self.busy and session_locked(self.dir)
 
     def mine(self) -> None:
         """What this process wrote to the journal is not another's work."""
         self.journal_size = self._journal_size()
+
+    def close(self) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            idle = not self.busy
+        self.suggestions.cancel()
+        self.interrupt()
+        if idle:  # an active turn owns its worker until work() finishes
+            self.agent.close_python()
 
     def watch(self) -> None:
         """Follow another process's turn: when the journal grows while nothing runs here, the page gets the session
@@ -611,15 +659,19 @@ class Controller:
                 self.emit({"type": "block_end"})
         elif kind == "tool_start":
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})
-            if data["name"] == "bash":
+            if data["name"] in ("bash", "python"):
                 self.follow_output()
         elif kind == "tool_end":
             if self.tail:
                 self.tail.set()
             output, ok, status = str(data["result"]), True, ""
             event: dict[str, Any] = {"type": "tool_end", "name": data["name"]}
-            if data["name"] == "bash":
+            if data["name"] in ("bash", "python"):
                 output, ok, status = ui.bash_parts(output)
+                if data["name"] == "python" and status not in ("not run", "stopped"):
+                    event["reset"] = data["args"].get("reset") is True
+            elif data["name"] == DISABLED_PYTHON:
+                ok, status = False, "not run"
             elif data["name"] == "request_user_input":
                 event["answers"] = questions.answered(output)
                 event["request"] = questions.pending_id(output)
@@ -691,9 +743,14 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
+    def require_credentials(self) -> None:
+        problem = session.credentials_problem(self.agent.cfg)
+        if problem:
+            raise AuthenticationRequired(problem)
+
     def send(self, text: str | Resume, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
-        Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
+        Returns "started" or "queued". Raises AuthenticationRequired when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
             raise ControlError("Message mode must be steer or queue.")
         if isinstance(text, str):
@@ -702,6 +759,8 @@ class Controller:
                 raise ControlError("The message is empty.")
             text = text or "(see the image)"
         with self.lock:
+            if self.closed:
+                raise ControlError("This session is closed.")
             if isinstance(text, Resume):
                 self.idle()  # A second click must never be queued as user input.
                 self.agent.sync()
@@ -721,13 +780,11 @@ class Controller:
                 return "queued"
             if self.locked_elsewhere():
                 self.elsewhere = True
-                raise ControlError("The model is working on this session in another Freehand window or terminal. "
+                raise SessionInUse("The model is working on this session in another Freehand window or terminal. "
                                    "Your message stays in the input: send it once that turn is done.")
             if osutil.WINDOWS and not osutil.find_bash():
                 raise ControlError(f"Freehand needs Git Bash: {osutil.NO_BASH}. Then restart Freehand and send again.")
-            problem = session.credentials_problem(self.agent.cfg)
-            if problem:
-                raise ControlError(problem)
+            self.require_credentials()
             self.invalidate_suggestion()
             self.agent.reset_cancel()
             self.stopping = False
@@ -844,6 +901,8 @@ class Controller:
             self.questions.clear()
         self.mine()
         self.busy = False
+        if self.closed:
+            self.agent.close_python()
         self.stopping = False
         self.return_waiting()
         self.queued.clear()
@@ -897,9 +956,8 @@ class Controller:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         resuming = isinstance(text, Resume)
         asked = text if isinstance(text, str) else "Try again"
-        at, sent = len(self.agent.items), time.time()
         tools_before = self.agent.meta["tool_calls"]
-        entry = {"items": at, "commit": None, "text": asked[:4000], "time": sent}
+        entry = {**session.message_checkpoint(self.agent, asked), "commit": None}
         slot: int | None = None
         snap: dict[str, str | None] = {}
 
@@ -1053,19 +1111,18 @@ class Controller:
             shell = None if self.shell_proc is None else list(self.shell_proc)
             if self.shell_cancel is not None:
                 self.shell_cancel.set()
-        if shell is not None:
-            if shell:
-                inputs.stop_shell(shell[0])
-            return
-        with self.lock:
-            if not self.busy:
-                return
-            first = not self.stopping
-            self.stopping = True
-            self.questions.clear()
+            # Esc targets the person's shell first. Shutdown must stop both, even during shell startup.
+            stop_turn = self.busy and (shell is None or self.closed)
+            first = stop_turn and not self.stopping
+            if stop_turn:
+                self.stopping = True
+                self.questions.clear()
         if first:
             self.emit({"type": "stopping"})
-        self.agent.cancel()
+        if stop_turn:
+            self.agent.cancel()
+        if shell:
+            inputs.stop_shell(shell[0])
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -1086,6 +1143,8 @@ class Controller:
         box: list[Any] = []
         cancel = threading.Event()
         with self.lock:
+            if self.closed:
+                raise ControlError("This session is closed.")
             if self.shell_proc is not None:
                 raise ControlError("A shell command is already running. Stop it before starting another.")
             self.invalidate_suggestion()
@@ -1109,7 +1168,9 @@ class Controller:
         if share:
             shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
             with self.lock:
-                if self.busy:
+                if self.closed:
+                    share = False
+                elif self.busy:
                     self.agent.queue_message(shared)
                 else:
                     try:
@@ -1142,17 +1203,16 @@ class Controller:
                                "here. The Git panel still shows the folder's uncommitted changes.",
                                detail=str(exc)) from None
 
+    @_restore_when_idle
     def undo(self) -> dict[str, Any]:
         """Put the files back as they were before the person's last message; the model is told with the next one."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
         if self.snaps.disabled:
             raise ControlError(self.snaps.disabled)
         entries = self.snaps.entries()
         if not entries:
             raise ControlError("Nothing to undo in this session.")
         try:
+            session.close_before_restore(self.agent, self.snaps)
             last, done = self.snaps.undo(require_end=True) or (entries[-1], [])
         except SnapshotError as exc:
             raise ControlError(f"The files could not be restored: {exc}") from None
@@ -1162,11 +1222,9 @@ class Controller:
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
         return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
 
+    @_restore_when_idle
     def revert_files(self, paths: list[str], commit: str | None = None, to: str | None = None) -> dict[str, Any]:
         """Unlike undo, restore the entire selected files, including any edits made after the turn."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
         if self.snaps.disabled:
             raise ControlError(self.snaps.disabled)
         entries = self.snaps.entries()
@@ -1175,6 +1233,7 @@ class Controller:
         last = entries[-1]
         if commit is not None and last["commit"] != commit:
             raise ControlError("The checkpoint changed. Review the latest changes and try again.")
+        self.agent.close_python()
         try:
             before, done = self.snaps.restore_selected(last["commit"], paths, expected=to)
         except SnapshotError as exc:
@@ -1217,13 +1276,11 @@ class Controller:
         except SnapshotError as exc:
             return {"files": [], "off": str(exc)}
 
+    @_restore_when_idle
     def rewind(self, n: int, what: str, force: bool = False) -> dict[str, Any]:
         """Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
         message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
         restores them). The notes to the model are the terminal interface's."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
         shown = self.asked()
         if not 0 <= n < len(shown) or what not in ("conversation", "code", "both"):
             raise ControlError("There is no such message to go back to.")
@@ -1233,16 +1290,24 @@ class Controller:
         firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
         text = shown[n]["text"]
         cut = self.cut_point(record, text, sum(1 for f in firsts[:n] if f == firsts[n]))
-        changes: list[tuple[str, str]] = []
-        if (record and record.get("commit") and not self.snaps.disabled
-                and self.snaps.has_checkpoint(record["commit"])):
-            try:
-                changes = self.snaps.changes_since(record["commit"])
-            except SnapshotError:
-                changes = []
         code, talk = what in ("code", "both"), what in ("conversation", "both")
         if talk and cut is None:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
+        saved = (record and record.get("commit") and not self.snaps.disabled
+                 and self.snaps.has_checkpoint(record["commit"]))
+        if code and not talk and not saved:
+            raise ControlError("No saved file checkpoint for this message.")
+        changes: list[tuple[str, str]] = []
+        try:
+            if code and saved:
+                session.close_before_restore(self.agent, self.snaps)
+            else:
+                self.agent.close_python()
+            if saved:
+                changes = self.snaps.changes_since(record["commit"])
+        except SnapshotError as exc:
+            if code:
+                raise ControlError(f"The files could not be restored: {exc}") from None
         if code and not talk and not changes:
             raise ControlError("The files have not changed since this message.")
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
@@ -1258,6 +1323,7 @@ class Controller:
                 raise ControlError(f"The files could not be restored: {exc}") from None
         if talk and cut is not None:
             with self.lock:
+                session.rewind_state(self.agent.meta, record)
                 self.agent.cut_items(cut)
                 self.agent.save_transcript()
                 self.questions.clear()
@@ -1276,11 +1342,9 @@ class Controller:
         return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk,
                 "overwritten": overwritten}
 
+    @_restore_when_idle
     def put_back(self, recovery: str | None = None) -> dict[str, Any]:
         """Put back changes replaced by a single-file revert or forced rewind."""
-        self.idle()
-        self.invalidate_suggestion()
-        self._wait_snapshot()
         expected = None
         if recovery is not None:
             if recovery not in self._file_reverts:
@@ -1291,6 +1355,7 @@ class Controller:
             before, paths = self.snaps.overwritten
         else:
             raise ControlError("There are no overwritten changes to put back.")
+        self.agent.close_python()
         try:
             _, done = self.snaps.restore_selected(before, paths, expected=expected)
         except SnapshotError as exc:
@@ -1342,6 +1407,8 @@ class Controller:
         session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
+        if n + 1 < len(shown):
+            session.rewind_state(meta, record)
         session._atomic_write_json(d / ".state" / "meta.json", meta)
         copy = Agent(d)                                    # writes the transcript with its hash and last good copy
         copy.log_to_stderr = False
@@ -1486,7 +1553,8 @@ class Controller:
         if key == "progress_updates":
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled
-        if key in ("model", "reasoning_effort"):
-            session.save_session_setting(self.agent.cfg, key, value)
-        else:
-            session.save_setting(key, value)
+        if self.persist_user_defaults:
+            if key in ("model", "reasoning_effort"):
+                session.save_session_setting(self.agent.cfg, key, value)
+            else:
+                session.save_setting(key, value)

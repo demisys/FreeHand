@@ -975,6 +975,12 @@ function liveLabel() {
   return view.state?.stopping ? "Stopping…" : liveDescription() || "Working";
 }
 
+function pythonTitle(args, reset) {
+  const label = reset ? (document.documentElement.lang === "zh-CN" ? "Python · 重置" : "Python · reset") : "Python";
+  const title = toolDescription(args) || String(args.code ?? "").trim().split("\n", 1)[0].slice(0, 160);
+  return title ? `${label}: ${title}` : label;
+}
+
 function addTool(name, args) {
   const box = step("tool", "running");
   const run = box.parentNode;
@@ -983,7 +989,10 @@ function addTool(name, args) {
     run.open = true;
   }
   const summary = el("summary");
-  const description = name === "bash" ? toolDescription(args) : "";
+  const python = name === "python";
+  const command = String((python ? args.code : args.command) ?? "");
+  const description = python ? pythonTitle(args, false)
+    : name === "bash" ? toolDescription(args) : "";
   const asked = name === "request_user_input";
   // Waiting by ID carries no new questions. Use the original titles here and in a later skip.
   if (asked && args?.request_id && view.asks.has(args.request_id)) {
@@ -991,7 +1000,7 @@ function addTool(name, args) {
   }
   const cmd = el("span", description || asked ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
-  else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
+  else if (name === "bash") cmd.append(icon("prompt"), command);
   else if (asked) {
     // The questions are sentences, not a command: the line says how many, and they are listed below it.
     const count = Array.isArray(args?.questions) ? args.questions.length : 0;
@@ -1013,9 +1022,9 @@ function addTool(name, args) {
     box.dataset.description = description;
     summary.title = description;
     // Keep the executed source separate from its human-facing title, never replace or abbreviate it.
-    const source = el("pre", "raw-command", String(args.command ?? ""));
+    const source = el("pre", "raw-command", command);
     source.tabIndex = 0;
-    source.setAttribute("aria-label", "Bash command");
+    source.setAttribute("aria-label", python ? "Python code" : "Bash command");
     box.append(source);
   }
   const output = el("pre", "tool-output");
@@ -1023,14 +1032,21 @@ function addTool(name, args) {
   output.setAttribute("aria-label", "Command output");
   box.append(output);
   box.open = !description && !asked;       // the questions wait above the composer, not in this line
-  const tool = { box, output, status, args, asked, command: String(args.command ?? name), started: Date.now(),
-    at: view.clock, live: "" };
+  const tool = { box, output, status, args, asked, name, command: command || name,
+    started: Date.now(), at: view.clock, live: "" };
   return tool;
 }
 
 function endTool(tool, data) {
   tool.box.classList.remove("running");
   const stopped = data.status === "stopped";
+  // History omits unconfirmed resets, so a mid-cell reload must use the live completion flag.
+  const reset = data.reset ?? (tool.args.reset === true && (data.ok || data.done));
+  if (tool.name === "python" && reset) {
+    const title = pythonTitle(tool.args, true);
+    tool.box.querySelector(".cmd").textContent = title;
+    tool.box.dataset.description = tool.box.querySelector("summary").title = title;
+  }
   tool.box.classList.toggle("stopped", stopped);
   tool.box.classList.toggle("failed", data.ok === false && !stopped);
   if (tool.asked) {
@@ -7184,7 +7200,7 @@ async function openSettings(tab = null, adding = null) {
         mark.alt = "";
         const words = el("div");
         words.append(el("b", "", `Freehand ${data.version}`),
-                     el("span", "", "One loop, one bash tool, and a transcript the model edits itself."));
+                     el("span", "", "One loop, Bash and optional Python, and a transcript the model edits itself."));
         hero.append(mark, words);
         pane.append(hero, el("h3", "", "Where things are"));
         for (const [label, path] of [["Settings", data.paths.config], ["Conversations", data.paths.sessions]]) {

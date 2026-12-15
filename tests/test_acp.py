@@ -127,7 +127,57 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
         assert peer.response(peer.send("session/new", params))["error"]["code"] == -32602
     sid = peer.new(tmp_path)
     assert (session.sessions_dir() / sid / "config.json").is_file()
+    prompt = (session.sessions_dir() / sid / "prompt.md").read_text()
+    assert "<details>" not in prompt and "orca orchestration" not in prompt
     assert not json.loads((session.sessions_dir() / sid / "config.json").read_text())["project_instructions"]
+
+
+def test_only_new_orca_sessions_get_details_and_orchestration_notes(peers, tmp_path):
+    editor = peers()
+    editor.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "editor", "version": "1"}})
+    old = editor.new(tmp_path)
+    editor.close()
+    saved = session.sessions_dir() / old / "prompt.md"
+    base = session.PROMPT.read_text()
+    assert saved.read_text() == base + session.INTERACTIVE_NOTE
+
+    orca = peers()
+    orca.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "orca", "version": "1"}})
+    orca.request("session/load", {"sessionId": old, "cwd": str(tmp_path), "mcpServers": []})
+    assert saved.read_text() == base + session.INTERACTIVE_NOTE
+    new = orca.new(tmp_path)
+    prompt = (session.sessions_dir() / new / "prompt.md").read_text()
+    assert "<details>" in prompt and "<summary>" in prompt and "collapsed by default" in prompt
+    assert "orca orchestration worker-start" in prompt and "--keep-open" in prompt
+    assert "orca skills get orchestration" in prompt
+    assert prompt == base + session.DETAILS_NOTE + session.ORCA_NOTE + session.INTERACTIVE_NOTE
+
+
+def test_effort_applies_to_next_prompt_and_only_this_session(peers, tmp_path):
+    srv = FakeResponses([[say("First")], [say("Second")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        params = {"cwd": str(tmp_path), "mcpServers": []}
+        opened = peer.request("session/new", params)
+        sid = opened["sessionId"]
+        option, = opened["configOptions"]
+        assert option["category"] == "thought_level"
+        assert option["currentValue"] == "high"
+        assert {item["value"] for item in option["options"]} >= {"high", "low"}
+        assert peer.response(peer.prompt(sid, "first"))["result"]["stopReason"] == "end_turn"
+        change = {"sessionId": sid, "configId": "effort", "value": "low"}
+        changed = peer.request("session/set_config_option", change)
+        assert changed["configOptions"][0]["currentValue"] == "low"
+        bad = peer.send("session/set_config_option", {**change, "value": "invalid"})
+        assert peer.response(bad)["error"]["code"] == -32602
+        assert peer.response(peer.prompt(sid, "second"))["result"]["stopReason"] == "end_turn"
+        assert [req["reasoning"]["effort"] for req in srv.requests] == ["high", "low"]
+        assert peer.request("session/load", {**params, "sessionId": sid}) == changed
+        assert peer.request("session/new", params)["configOptions"] == opened["configOptions"]
+    finally:
+        srv.close()
 
 
 def test_prompt_bash_stream_and_reload(peers, tmp_path):
@@ -157,6 +207,37 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         srv.close()
 
 
+def test_reasoning_summary_paragraphs_live_and_replayed(peers, tmp_path, monkeypatch):
+    import fakes
+    original = fakes.stream_events
+
+    def streaming(resp):
+        for event in original(resp):
+            yield event
+            if event["type"] == "response.output_item.added" and event["item"]["type"] == "reasoning":
+                for title in ("First", "Second"):
+                    yield {"type": "response.reasoning_summary_part.added"}
+                    yield {"type": "response.reasoning_summary_text.delta", "delta": "**" + title}
+                    yield {"type": "response.reasoning_summary_text.delta", "delta": " step**"}
+                    yield {"type": "response.reasoning_summary_part.done"}
+
+    monkeypatch.setattr(fakes, "stream_events", streaming)
+    srv = FakeResponses([[say("Done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "go"))["result"]["stopReason"] == "end_turn"
+        expected = "**First step**\n\n**Second step**"
+        assert "".join(u["content"]["text"] for u in updates(peer, "agent_thought_chunk")) == expected
+        peer.seen.clear()
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert "".join(u["content"]["text"] for u in updates(peer, "agent_thought_chunk")) == expected
+    finally:
+        srv.close()
+
+
 def test_cancel_running_command_and_continue(peers, tmp_path):
     command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])
@@ -172,14 +253,21 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
                                  if isinstance(c, dict)))
         pid = int((tmp_path / "command.pid").read_text())
         os.kill(pid, 0)
+        change = peer.send("session/set_config_option", {"sessionId": sid, "configId": "effort", "value": "low"})
+        assert peer.response(change)["result"]["configOptions"][0]["currentValue"] == "low"
         busy = peer.response(peer.prompt(sid, "must not steer"))
-        assert "error" in busy
+        assert busy["error"]["code"] == 1001
+        load = peer.send("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert peer.response(load)["error"]["code"] == 1001
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
         assert not (tmp_path / "should-not-exist").exists()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+        assert [req["reasoning"]["effort"] for req in srv.requests] == ["high", "low"]
+        fresh = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        assert fresh["configOptions"][0]["currentValue"] == "high"
     finally:
         srv.close()
 
@@ -298,7 +386,7 @@ def test_load_replays_a_history_longer_than_the_output_queue(peers, tmp_path):
             f.write(json.dumps({"kind": "assistant", "text": f"answer {n}"}) + "\n")
     resumed = peers()
     resumed.initialize()
-    assert resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}) == {}
+    resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
     asked = [u["content"]["text"] for u in updates(resumed, "user_message_chunk")]
     answered = [u["content"]["text"] for u in updates(resumed, "agent_message_chunk")]
     assert asked == [f"question {n}" for n in range(turns)]
@@ -314,9 +402,13 @@ def test_prompt_rejects_bad_content_and_load_rejects_traversal(peers, tmp_path):
                    [{"type": "text", "text": 1}], [{"type": "resource", "resource": {}}]):
         reply = peer.response(peer.send("session/prompt", {"sessionId": sid, "prompt": blocks}))
         assert reply["error"]["code"] == -32602
-    for bad in ("../elsewhere", "..", "/tmp", "not-found"):
+    for bad in ("../elsewhere", "..", "/tmp"):
         reply = peer.response(peer.send("session/load", {"sessionId": bad, "cwd": str(tmp_path), "mcpServers": []}))
         assert reply["error"]["code"] == -32602
+    missing = peer.send("session/load", {"sessionId": "not-found", "cwd": str(tmp_path), "mcpServers": []})
+    for rid in (missing, peer.prompt("not-found", "hello")):
+        error = peer.response(rid)["error"]
+        assert error["code"] == -32002 and error["data"] == {"sessionId": "not-found"}
     reply = peer.response(peer.send("session/load", {"sessionId": sid, "cwd": "/tmp", "mcpServers": []}))
     assert reply["error"]["code"] == -32602
     assert peer.response(peer.prompt(sid, "no credentials"))["error"]["code"] == -32000
@@ -472,10 +564,43 @@ def test_a_client_that_does_not_read_stdout_cannot_hold_the_agent_open():
         proc.wait()
 
 
-def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
+def test_busy_session_is_retryable_not_missing_or_signed_out(peers, tmp_path):
     import fcntl
-    from freehand import acp, control
-    srv = FakeResponses([[say("sent the second time")]])
+    srv = FakeResponses([[say("done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        directory = session.sessions_dir() / sid
+        load = {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}
+        option = {"sessionId": sid, "configId": "effort", "value": "low"}
+        with (directory / ".state" / "session.lock").open("a+") as elsewhere:
+            fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert peer.response(peer.send("session/load", load))["error"]["code"] == 1001
+            assert peer.response(peer.send("session/set_config_option", option))["error"]["code"] == 1001
+            assert peer.response(peer.prompt(sid, "not sent"))["error"]["code"] == 1001
+            assert not srv.requests
+        orca = peers()
+        orca.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "orca", "version": "1"}})
+        # Orca retries this exact combination rather than replacing the saved session.
+        error = orca.response(orca.send("session/load", load))["error"]
+        assert error["code"] == -32603 and "when the session is idle" in error["message"]
+        peer.close()
+        with (directory / ".state" / "session.lock").open("a+") as elsewhere:
+            fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            error = orca.response(orca.send("session/load", load))["error"]
+            assert error["code"] == -32603 and "when the session is idle" in error["message"]
+        assert orca.request("session/load", load)["configOptions"][0]["currentValue"] == "high"
+        assert orca.response(orca.prompt(sid, "retry"))["result"]["stopReason"] == "end_turn"
+    finally:
+        srv.close()
+
+
+@pytest.fixture
+def local_prompt(tmp_path):
+    from freehand import acp
+    srv = FakeResponses([[say("sent on retry")]])
     configure(srv)
     out = []
     server = acp.Server(out.append)
@@ -491,28 +616,51 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
     try:
         ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         sid = ask(2, "session/new", {"cwd": str(tmp_path), "mcpServers": []})["result"]["sessionId"]
-        ctl = server.sessions[sid].ctl
-        work = ctl.work
 
-        def taken_first(*args):
-            # another Freehand process takes the session after send() found it free and before the turn locks it
-            ctl.work = work
-            with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
-                fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                work(*args)
+        def prompt(rid):
+            return ask(rid, "session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": "send once"}]})
 
-        ctl.work = taken_first
-        prompt = {"sessionId": sid, "prompt": [{"type": "text", "text": "never recorded"}]}
-        error = ask(3, "session/prompt", prompt)["error"]
-        assert error["code"] == -32000 and "not sent" in error["message"]
-        assert not srv.requests
-        assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
-        ctl.worker.join(5)
-        assert ask(4, "session/prompt", prompt)["result"] == {"stopReason": "end_turn"}
-        assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["never recorded"]
+        yield prompt, server.sessions[sid].ctl, srv
     finally:
         server.close()
         srv.close()
+
+
+def test_a_prompt_another_process_took_first_is_reported_as_not_sent(local_prompt):
+    import fcntl
+    from freehand import control
+    prompt, ctl, srv = local_prompt
+    work = ctl.work
+
+    def taken_first(*args):
+        # another Freehand process takes the session after send() found it free and before the turn locks it
+        ctl.work = work
+        with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
+            fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            work(*args)
+
+    ctl.work = taken_first
+    error = prompt(3)["error"]
+    assert error["code"] == 1001 and "not sent" in error["message"]
+    assert not srv.requests
+    assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
+    ctl.worker.join(5)
+    assert prompt(4)["result"] == {"stopReason": "end_turn"}
+    assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["send once"]
+
+
+def test_credentials_lost_after_prompt_preflight(local_prompt, monkeypatch):
+    prompt, _, srv = local_prompt
+    with monkeypatch.context() as patch:
+        # ACP sees a usable account, but by the time the controller checks, the user has signed out.
+        checks = iter([None])
+        patch.setattr(session, "credentials_problem", lambda cfg: next(checks, "private provider detail"))
+        error = prompt(3)["error"]
+        assert error["code"] == -32000 and "freehand login" in error["message"]
+        assert "private provider detail" not in error["message"]
+        assert prompt(4)["error"] == error
+        assert not srv.requests
+    assert prompt(5)["result"] == {"stopReason": "end_turn"}
 
 
 def test_a_sender_waiting_for_room_is_released_when_the_client_stops_reading(monkeypatch):
@@ -549,3 +697,42 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def test_disabled_python_is_a_failed_non_command_live_and_on_load(peers, tmp_path):
+    srv = FakeResponses([[call("python", 1, code="42")], [say("done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "try Python"))["result"]["stopReason"] == "end_turn"
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        calls = updates(peer, "tool_call")
+        results = updates(peer, "tool_call_update")
+        assert len(calls) == len(results) == 2
+        for start, end in zip(calls, results):
+            assert start["kind"] == "other" and start["rawInput"] == {"code": "42"}
+            assert end["toolCallId"] == start["toolCallId"] and end["status"] == "failed"
+            assert end["content"][0]["content"]["text"] == "unknown tool python"
+    finally:
+        srv.close()
+
+
+def test_python_cells_use_execute_events_and_keep_state_across_prompts(peers, tmp_path):
+    srv = FakeResponses([[call("python", 1, code="x = 21")], [say("first")],
+                         [call("python", 2, code="2 * x")], [say("second")]])
+    configure(srv)
+    session.save_setting("python_repl", "stateful")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        for text in ("first", "second"):
+            assert peer.response(peer.prompt(sid, text))["result"]["stopReason"] == "end_turn"
+        calls = updates(peer, "tool_call")
+        assert [c["kind"] for c in calls] == ["execute", "execute"]
+        assert calls[1]["rawInput"]["code"] == "2 * x"
+        assert updates(peer, "tool_call_update")[-1]["content"][0]["content"]["text"] == "42"
+    finally:
+        srv.close()

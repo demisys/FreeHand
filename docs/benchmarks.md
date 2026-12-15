@@ -1,5 +1,7 @@
 # Running benchmarks
 
+For a small local comparison using a ChatGPT sign-in, see [the Python tool pilot](#local-python-tool-pilot).
+
 Use the [headless runtime](../src/freehand/runtime/) inside each task environment. If your benchmark uses Harbor,
 [the adapter](#using-harbor) sets up the session and collects the results for you. Otherwise, your runner can start
 Freehand directly. Either way, the evaluation framework supplies the task, enforces resource and time limits, and
@@ -109,3 +111,103 @@ Omitting `cache_write` prices cache writes as ordinary input.
 ```bash
 --ak 'pricing_per_token={"input":0.00001,"cached_input":0.000001,"output":0.00005}'
 ```
+
+## Python tool
+
+Compare three settings of [`python_repl`](config.md#experimental-python-tool) without changing the task prompt:
+
+| Mode | Comparison |
+|---|---|
+| `off` | Baseline: Bash alone (including Python invoked through Bash) |
+| `stateful` | Experimental: Bash and a persistent interpreter |
+| `stateless` | Control: Bash and the same Python tool with a fresh interpreter per call |
+
+Start with one small data investigation, one ordinary code change and one task that edits a previously imported
+module. Run each in a fresh workspace for every mode. For example, with this checkout installed alongside Harbor,
+run the following once per combination, varying `task` and `mode`:
+
+```bash
+task=tasks/my-task
+mode=stateful
+harbor run -p "$task" -a freehand.integrations.harbor:FreehandAgent -m gpt-6-astra \
+  --ak reasoning_effort=high --ak python_repl="$mode"
+```
+
+These are **billable API runs**, not ChatGPT subscription requests. Keep the model version, effort, budgets,
+container image and task inputs fixed. Randomize the order within each task and repetition. Don't tell the model
+which tool to use. If the pilot looks useful, try five tasks each for logs, CSV/statistics, AST investigation,
+ordinary changes, debugging and stale-state cases. Three repetitions across all three modes give 270 runs.
+
+### Local Python tool pilot
+
+From a checkout with `uv` and a Freehand ChatGPT sign-in, preview the schedule, then explicitly choose **one**
+trial. The preview and comparison are offline. `--run` uses **ChatGPT plan quota**, never an API key. These are
+local Freehand sessions, not Harbor containers: commands and the coding verifier run as you, **not in a sandbox**.
+Use a trusted checkout. Keep the results directory private; it includes the session transcripts and tool output.
+
+```bash
+out="$HOME/.freehand/benchmarks/python-pilot"
+uv run python scripts/benchmark-python.py                         # offline schedule
+uv run python scripts/benchmark-python.py --out "$out" --run 1   # one live trial: logs, stateful
+uv run python scripts/compare-python.py "$out/logs"               # offline, including any controls run later
+```
+
+Trials 2 and 3 are the matching `off` and `stateless` controls. Change the number in `--run` to select one.
+There is no automatic next trial, and the runner refuses to overwrite an existing trial. The schedule has three
+repetitions of each task and mode (27 trials). The initial order is seeded per task and rotated so each mode
+occupies each position once. Keep the checkout and environment fixed within a comparison.
+
+| Task | What gets scored |
+|---|---|
+| `logs` | Five follow-ups on 100,000 seeded request records, from latency regressions to estimated savings |
+| `ast` | Four questions on call counts, file coupling, mutual dependencies and test references in a Git snapshot |
+| `change` | A grouping option for a small JSONL reporting CLI, checked on grouped, ungrouped and empty inputs |
+
+Each trial uses a fresh temporary workspace and a single live agent. Questions arrive separately, with the same
+wording in each mode and no tool hints. All requested JSON answers must match or all CLI checks must pass.
+`trial.json` records the revision, per-question checks and usage. A budget stop is a failed trial, not a cheap success.
+The raw session and binary reward use the same directory layout as Harbor downloads.
+
+The pilot pins `gpt-6.1-sol` at low effort with a 12-iteration limit **across all questions** and a $0.15 estimated
+cost threshold. The threshold is checked **between** calls, so the last response can go over. The dollar amount is
+an API-price estimate, not a charge or a conversion to subscription quota. Check how often trials hit the limit
+before interpreting token differences. Compare one task directory at a time, not just the pooled totals.
+
+### Compare recorded sessions offline
+
+From this checkout, pass individual Freehand session directories or directories containing Harbor jobs:
+
+```bash
+uv run python scripts/compare-python.py jobs/pilot-a jobs/pilot-b jobs/pilot-c
+```
+
+This reads `config.json`, `.state/meta.json` and `log/journal.jsonl` recursively, without calling a model or
+printing code or replies. The JSON groups sessions by mode. Use separate inputs for different models, efforts or
+task categories. Count the expected trials first: a trial without a downloaded session cannot be included.
+The script skips unreadable configuration or counters and reports the count on stderr. Invalid recorded modes
+are treated as `off`, as in the runtime. Harbor rejects invalid mode overrides before a trial starts.
+
+Use fresh sessions, not forks: branches copy the original counters and journal, so including both counts shared
+history twice. Overlapping paths to the same session are counted only once. A session with a Python result that
+contradicts the final configured mode is reported under `mixed`. Changes without Python results cannot be detected.
+
+- `runs` counts sessions; `finished` counts normal completion (`done` or interactive `idle`, excluding a final
+  interrupt), **not correctness**.
+  For `agent/harness` downloads, `scored` and `mean_reward` use the trial's `result.json` field
+  `verifier_result.rewards.reward` or `verifier/reward.txt`. `passed` counts scores of exactly 1. For a binary
+  verifier, `cost_per_pass_usd` divides total cost, including failures, by passes. It is `null` with no passes,
+  missing scores or unknown costs. For other scoring rules, use the verifier's own report.
+- `turn`, model/tool calls, tokens, estimated cost and `elapsed_s` are **totals**. Divide by `runs` for per-run
+  means. Input tokens include cached tokens. Session elapsed time includes idle time in interactive sessions.
+- `python_runs` and `repeat_python_runs` count sessions executing Python at least once or twice. `reused_worker`
+  counts calls to an existing interpreter, not proof of object reuse. `python_via_bash` counts Bash calls matching
+  a Python invocation pattern, not a full shell parse. `python_source_chars` measures native source length, not
+  model tokens. These source measures use calls with a recorded result, excluding blocked or rejected requests.
+  Legacy truncated arguments may only have a prefix available. `peak_worker_bytes` is the largest worker peak RSS
+  reported by a completed cell, not a sum. Zero means no reading (including missing `/proc` on Linux).
+- `tool_errors` counts nonzero exits, timeouts, crashes and recorded tool exceptions. Inspect `timeouts`, Python
+  `resets` and `crashes` separately. Review traces for actual recovery attempts, reused objects and stale-state
+  mistakes: e.g. a successful test against an old import can look like a normal call.
+
+Compare paired task results, not just aggregate totals. Stateful vs. off tests the overall change; stateless vs.
+off measures the dedicated tool; stateful vs. stateless includes both state reuse and avoided interpreter starts.

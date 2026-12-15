@@ -30,6 +30,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import socket
 import ssl
@@ -49,6 +50,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
+    from . import python_repl as _python_repl
     from . import shellenv as _shellenv
     from . import osutil as _osutil
     from . import calltrace as _trace
@@ -59,6 +61,7 @@ except ImportError:                    # run as a script (container mode): its o
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
+    import python_repl as _python_repl  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import osutil as _osutil  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -208,6 +211,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "bash_timeout_s": 120,
     "cache_keepalive_s": 240,
     "cache_keepalive_max": None,
+    "python_repl": "off",
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -243,7 +247,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
-        "bash_timeout_s": "default seconds before a bash command is killed (bash may pass timeout_s per call)",
+        "bash_timeout_s": "default seconds before a tool is killed (override with timeout_s per call)",
+        "python_repl": "off | stateful | stateless: experimental Python tool alongside bash",
         "cache_keepalive_s": "anthropic: while a command runs, refresh the prompt cache this many seconds after the "
                              "last request began, so that a wait longer than the cache's five-minute lifetime does "
                              "not make the next call write the whole context again; null or 0 = never",
@@ -274,11 +279,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root", *, interactive: bool = True) -> list[dict[str, Any]]:
-    """The one tool, bash. Its description names the account commands run as (root in most task containers)."""
+def tool_specs(user: str = "root", python_repl: str = "off", *, interactive: bool = True) -> list[dict[str, Any]]:
+    """Fresh schemas for the tools available in this session."""
     specs = _tool_specs(user)
-    if not interactive:
-        return specs
     params = specs[0]["parameters"]
     params["properties"]["description"] = {
         "type": "string",
@@ -298,6 +301,35 @@ def tool_specs(user: str = "root", *, interactive: bool = True) -> list[dict[str
         ),
     }
     params["required"].append("description")
+    if python_repl in ("stateful", "stateless"):
+        lifetime = ("Variables and imports persist across calls in this live session, including after exceptions. "
+                    "Reset, timeout, interruption, crash, rewind, undo, file restore, terminal session switch or "
+                    "restart discards the interpreter."
+                    if python_repl == "stateful" else "Each call starts a fresh interpreter.")
+        specs.append({
+            "type": "function", "name": "python",
+            "description": (f"Run Python 3 as {user}, initially in the configured workdir. Returns combined stdout and "
+                            f"stderr and displays the last expression unless it is None. {lifetime} "
+                            "Processes left in the interpreter's process group are stopped when it closes."),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "description": {"type": "string", "description": (
+                        "Required: briefly describe what this code does in active voice and in the person's language. "
+                        "Use plain words, not code or internal reasoning.")},
+                    "timeout_s": {"type": "integer", "description": "seconds before the interpreter is killed"},
+                    "reset": {"type": "boolean", "description": "start fresh before running code (default false)"},
+                },
+                "required": ["code", "description"], "additionalProperties": False,
+            },
+        })
+    if not interactive:
+        # Nobody reads the titles, so the model gets neither the instructions nor an optional field to fill.
+        for spec in specs:
+            params = spec["parameters"]
+            del params["properties"]["description"]
+            params["required"].remove("description")
     return specs
 
 
@@ -369,12 +401,27 @@ def image_part(data: bytes) -> dict[str, Any] | None:
             "detail": "auto"}
 
 
-REQUIRED_ARGS = {"bash": ("command",)}
+REQUIRED_ARGS = {"bash": ("command",), "python": ("code",)}
+DISABLED_PYTHON = "python (disabled)"
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
 UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
                       r"must be followed by tool messages responding to each|number of function response parts|"
                       r"not the same number of function calls and responses", re.I)
+
+
+def command_tail(result: dict[str, Any]) -> str:
+    """The same exit and state-loss details in the live result and replayed history."""
+    rc = result.get("exit_code")
+    persistent = result.get("mode") == "stateful"
+    if result.get("crashed"):
+        lost = "; state discarded" if persistent else ""
+        return f"[Python interpreter crashed (exit {rc}){lost}]"
+    if result.get("killed"):
+        lost = "; Python state discarded" if persistent else ""
+        limit = result.get("timeout_s", result.get("duration_s"))
+        return f"[killed after {limit}s timeout{lost}]"
+    return f"[exit {rc}, {float(result.get('duration_s') or 0):.1f}s]"
 
 
 def invalid_arguments(name: str | None, args: Any) -> str | None:
@@ -384,9 +431,11 @@ def invalid_arguments(name: str | None, args: Any) -> str | None:
     missing = [k for k in REQUIRED_ARGS.get(str(name), ()) if not isinstance(args.get(k), str)]
     if missing:
         return f"{name}: missing or invalid argument(s) {', '.join(missing)}; nothing was run. Received: {json.dumps(args)[:500]}"
-    t = args.get("timeout_s") if name == "bash" else None
+    if name == "python" and args.get("reset") is not None and not isinstance(args["reset"], bool):
+        return "python: reset must be true or false; nothing was run"
+    t = args.get("timeout_s") if name in ("bash", "python") else None
     if t is not None and not (isinstance(t, (int, float)) or (isinstance(t, str) and t.strip().isdigit())):
-        return "bash: timeout_s must be a number of seconds; nothing was run"
+        return f"{name}: timeout_s must be a number of seconds; nothing was run"
     return None
 
 
@@ -761,6 +810,8 @@ class Agent:
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
         self._edit_tail: list[dict[str, Any]] = []  # current turn items outside the provisional edit
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
+        self.trim_model: str | None = None  # a pending trim; a model switch makes cache usage incomparable
+        self.trim_report: str = ""
         self.notes: list[str] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
         self.meta: dict[str, Any] = {
@@ -777,7 +828,8 @@ class Agent:
         self._pending_summaries: list[str] = []
         self._cancel = threading.Event()     # set by cancel() from another thread; checked at every step
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
-        self._proc: subprocess.Popen | None = None    # the running bash command, so cancel() can kill it
+        self._proc: subprocess.Popen | None = None    # only while executing, so cancel() leaves idle Python alone
+        self._python: _python_repl.Worker | None = None
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -816,7 +868,7 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        specs = tool_specs(self.user, interactive=self._interactive)
+        specs = tool_specs(self.user, self.cfg.get("python_repl", "off"), interactive=self._interactive)
         if self._user_input_enabled:
             specs.append(self.user_input.spec)
         return specs
@@ -967,6 +1019,9 @@ class Agent:
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
+        if data.get("python_repl", "off") not in ("off", "stateful", "stateless"):
+            self.log("python_repl must be off, stateful or stateless; Python tool disabled")
+            data["python_repl"] = "off"
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
         if not data.get("api_key_env"):
@@ -985,8 +1040,13 @@ class Agent:
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
+        tools = ["bash"]
+        if self.cfg.get("python_repl") in ("stateful", "stateless"):
+            tools.append("python")
         if self._user_input_enabled:
-            self.prompt = self.prompt.replace("Tool: bash.", "Tools: bash, request_user_input.", 1)
+            tools.append("request_user_input")
+        if len(tools) > 1:
+            self.prompt = re.sub(r"(?m)^Tool: bash\.$", f"Tools: {', '.join(tools)}.", self.prompt, count=1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1010,6 +1070,7 @@ class Agent:
         self._last_wire, self._keepalive_off = None, False
         self.edited_pending = False
         self._edit_tail.clear()
+        self.trim_model = None
         if before:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
@@ -1026,6 +1087,11 @@ class Agent:
         self.provider.add_note(self, text)
 
     def flush_notes(self) -> None:
+        # The transcript can survive a restart or rewind. Its interpreter cannot.
+        if self.meta.get("python_state") and self._python is None:
+            next_call = "" if self.cfg.get("python_repl") == "off" else " The next Python call starts fresh."
+            self.notes.append("[harness] Python interpreter state was discarded." + next_call)
+            self.meta["python_state"] = False
         if self.notes:
             self.append_note("\n".join(self.notes))
             self.notes = []
@@ -1120,6 +1186,10 @@ class Agent:
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
         t1, i0, i1 = estimate_tokens(t0, old, items)
         self.context_est = t1
+        if not viewed:
+            # Compare with the last request, not the previous edit: a second edit can undo a trim.
+            trimmed = t1 is not None and t1 < self.meta["last_context_tokens"]
+            self.trim_model = self.cfg.get("model") if trimmed else None
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      bytes_before=bytes_before, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
                      images_before=i0, images_after=i1, viewed=viewed)
@@ -1177,6 +1247,7 @@ class Agent:
 
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
+        self.close_python()
         meta = read_json(self.state_dir / "meta.json", None)
         if not isinstance(meta, dict):
             meta = {}
@@ -1185,6 +1256,7 @@ class Agent:
             self.meta["turn"] = self._recover_turn()
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         self._edit_tail = list(meta.get("transcript_edit_tail", ())) if self.edited_pending else []
+        self.trim_model = None
         p = self.h / "transcript.json"
         if not p.exists():
             return bool(meta)
@@ -1515,7 +1587,17 @@ class Agent:
             return
         m["model_calls"] += 1
         context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
-        m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
+        context = context if type(context) is int and context > 0 else inp
+        if not self._compacting:
+            self.trim_report = ""
+            if self.trim_model == priced and inp:
+                # Both requests include more than the edited text. Report their net change, not a cost of editing.
+                delta = context - m["last_context_tokens"]
+                sign = "−" if delta < 0 else "+"
+                self.trim_report = (f" | after trim: context {sign}{abs(delta):,} net; "
+                                    f"{max(inp - cached, 0):,} uncached this call")
+            self.trim_model = None
+        m["last_context_tokens"] = context
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
@@ -1646,6 +1728,7 @@ class Agent:
         self.meta.pop("compaction_usage", None)
         self.context_est = _compaction.context_tokens(self)
         self.edited_pending = True
+        self.trim_model = None               # the summary replaced the edit
         self.save_transcript()
         self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
@@ -1657,34 +1740,52 @@ class Agent:
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
-    def tool_bash(self, args: dict[str, Any], k: int) -> str:
-        gate = self.tools_gate
-        while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
-            self._check_cancel()
-        cmd = str(args.get("command") or "")
-        raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
-            self.cfg.get("bash_timeout_s") or 120)
+    def close_python(self) -> None:
+        with self._cancel_lock:
+            worker, self._python = self._python, None
+        if worker is not None:
+            worker.close()
+            if worker.proc.returncode != 0 and self.cfg.get("python_repl") == "stateful":
+                with contextlib.suppress(OSError):
+                    self.log(f"Python shutdown ended with status {worker.proc.returncode}; writes may be incomplete")
+
+    def _run_python(self, args: dict[str, Any], outfile: Path, cwd: str, env: dict[str, str],
+                    timeout: int) -> _python_repl.Result:
+        self._check_cancel()  # A slow policy hook can be cancelled without disturbing the live namespace.
+        persistent = self.cfg["python_repl"] == "stateful"
+        if args.get("reset") or not persistent:
+            self.close_python()
+        existing = self._python
+        worker = existing or _python_repl.Worker(cwd, env, outfile)
         try:
-            timeout = int(float(raw_timeout))
-        except (TypeError, ValueError):
-            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
-        if timeout < 1 or timeout > 86400:
-            return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
-        cwd = self.cfg.get("workdir") or "/app"
-        Path(cwd).mkdir(parents=True, exist_ok=True)
-        outfile = self.out_path(k)
-        env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
-        env["FREEHAND_SESSION"] = str(self.h)
-        if self.pre_bash_hook:
-            blocked = self.pre_bash_hook(cmd)
-            if blocked:
-                return f"bash: blocked by hook: {blocked}"
-        t1 = now()
-        shell = _osutil.find_bash()
-        if shell is None:
-            if _osutil.WINDOWS:
-                return f"bash: {_osutil.NO_BASH}; the command was not run"
-            shell = "bash"
+            with self._cancel_lock:
+                self._check_cancel()
+                self._python = worker
+                self._proc = worker.proc
+        except BaseException:
+            if existing is None:  # cancellation during spawn, before the agent took ownership
+                worker.close()
+            raise
+        self.meta["python_state"] = persistent
+        try:
+            try:
+                result = worker.execute(args["code"], outfile, timeout, final=not persistent)
+            finally:
+                with self._cancel_lock:
+                    self._proc = None
+                    interrupted = self._cancel.is_set()
+            if interrupted:
+                raise Cancelled()
+        except BaseException:
+            self.close_python()
+            raise
+        if not persistent or result.timed_out or result.crashed:
+            self.close_python()
+            self.meta["python_state"] = False
+        return result
+
+    def _run_bash(self, shell: str, cmd: str, outfile: Path, cwd: str, env: dict[str, str],
+                  timeout: int) -> tuple[int, bool]:
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
@@ -1711,7 +1812,63 @@ class Agent:
             finally:
                 with self._cancel_lock:
                     self._proc = None
-        self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
+        return rc, killed
+
+    def tool_bash(self, args: dict[str, Any], k: int) -> str:
+        return self._command("bash", args, k)
+
+    def tool_python(self, args: dict[str, Any], k: int) -> str:
+        if self.cfg.get("python_repl") not in ("stateful", "stateless"):
+            return "unknown tool python"
+        return self._command("python", args, k)
+
+    def _command(self, name: str, args: dict[str, Any], k: int) -> str:
+        gate = self.tools_gate
+        while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
+            self._check_cancel()
+        self._check_cancel()
+        raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
+            self.cfg.get("bash_timeout_s") or 120)
+        try:
+            timeout = int(float(raw_timeout))
+        except (TypeError, ValueError, OverflowError):
+            return (f"{name}: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; "
+                    "the command was not run")
+        if timeout < 1 or timeout > 86400:
+            return f"{name}: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+        cwd = self.cfg.get("workdir") or "/app"
+        Path(cwd).mkdir(parents=True, exist_ok=True)
+        outfile = self.out_path(k)
+        env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
+        env["FREEHAND_SESSION"] = str(self.h)
+        # Existing command policy hooks see the equivalent invocation, never a shell interpolation of the code.
+        cmd = shlex.join(["python3", "-c", args["code"]]) if name == "python" else str(args.get("command") or "")
+        if self.pre_bash_hook:
+            blocked = self.pre_bash_hook(cmd)
+            if blocked:
+                return f"{name}: blocked by hook: {blocked}"
+        t1 = now()
+        details: dict[str, Any] = {}
+        if name == "python":
+            prefix = "# python\n"
+            reset = bool(args.get("reset"))
+            notice = ""
+            if not reset and self._python is not None and self._python.proc.poll() is not None:
+                self.close_python()
+                notice = "[Python interpreter exited between calls; state discarded, starting fresh]\n"
+            outfile.write_text(prefix + notice, encoding="utf-8")
+            reused = self._python is not None and not reset
+            result = self._run_python(args, outfile, cwd, env, timeout)
+            rc, killed = result.exit_code, result.timed_out
+            details.update(mode=self.cfg["python_repl"], reset=reset, reused_worker=reused,
+                           crashed=result.crashed, peak_bytes=result.peak_bytes)
+        else:
+            prefix = f"$ {cmd}\n"
+            shell = _osutil.find_bash()
+            if shell is None and _osutil.WINDOWS:
+                return f"bash: {_osutil.NO_BASH}; the command was not run"
+            rc, killed = self._run_bash(shell or "bash", cmd, outfile, cwd, env, timeout)
+        self._check_cancel()                   # a cancelled command's output is not shown to the model
         dur = now() - t1
         if self.post_bash_hook:
             try:
@@ -1721,18 +1878,23 @@ class Agent:
         size = outfile.stat().st_size
         with open(outfile, "rb") as f:
             if size <= 4_000_000:
-                raw = f.read()
+                raw = f.read(size)
             else:
                 raw = f.read(2_000_000) + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
                 f.seek(size - 2_000_000)
-                raw += f.read()
+                raw += f.read(2_000_000)
         text = raw.decode("utf-8", errors="replace")
-        prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
-        self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
+        counter = f"{name}_calls"
+        self.meta[counter] = self.meta.get(counter, 0) + 1
+        details.update(exit_code=rc, killed=killed, duration_s=round(dur, 1))
+        if name == "python":
+            details["output_bytes"] = size  # inherited descriptors may still append after this call returns
+        if killed:
+            details["timeout_s"] = timeout
+        self.journal("tool_result", tool=name, chars=len(text), output=str(outfile), **details)
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
-        tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+        tail = command_tail(details)
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
@@ -1834,7 +1996,7 @@ class Agent:
             used = self.context_est
         return (f"[harness] turn {m['turn']} | context {used:,}{window} tokens | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
-                f"{(now() - m['t0']) / 60:.1f} min elapsed")
+                f"{(now() - m['t0']) / 60:.1f} min elapsed{self.trim_report}")
 
     def finish(self, status: str, summary: str) -> None:
         self.meta["status"] = status
@@ -1876,7 +2038,10 @@ class Agent:
                          f"api={self.cfg['api_base']}")
             else:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
+            try:
+                status, summary = self.run_turn(interactive=False)
+            finally:
+                self.close_python()
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
@@ -2062,6 +2227,7 @@ class Agent:
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
                     self.journal("transcript_revert", error=exc.body[:1500])
                     self.edited_pending = False
+                    self.trim_model = None
                     self.save_transcript()
                     self.save_meta()
                     continue
@@ -2178,21 +2344,30 @@ class Agent:
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
+                disabled = name == "python" and self.cfg.get("python_repl") not in ("stateful", "stateless")
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
                     args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
                 else:
-                    result = call.get("invalid") or invalid_arguments(name, args)
+                    if disabled and isinstance(args, dict):
+                        result = call.get("invalid") or "unknown tool python"
+                    else:
+                        result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
-                # output: where a bash command's output is being written, for a display to show it as it comes
-                self.observe("tool_start", name=name, args=args,
-                             output=str(self.out_path(k)) if name == "bash" and result is None else None)
+                # Keep unsupported requests distinct from commands in both the live display and replay.
+                label = DISABLED_PYTHON if disabled else name
+                refusal = {"not_run": result} if disabled else {}
+                self.journal("tool_call", tool=label, args=json.dumps(args, ensure_ascii=False), **refusal)
+                shown_args = args if isinstance(args, dict) else {}
+                self.observe("tool_start", name=label, args=shown_args,
+                             output=str(self.out_path(k)) if name in ("bash", "python") and not result else None)
                 if result is None:
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
+                        elif name == "python":
+                            result = self.tool_python(args, k)
                         elif name == "request_user_input" and self._user_input_enabled:
                             result = self.user_input(args, self._check_cancel)
                             self.journal("tool_result", tool=name, result=result)
@@ -2204,7 +2379,7 @@ class Agent:
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+                self.observe("tool_end", name=label, args=shown_args, result=result)
             # The next disposable session imports the new tool output too. Keep this estimate out of billing.
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])

@@ -16,7 +16,7 @@ from typing import Any, Iterable, Iterator
 
 from freehand import __version__, session
 from freehand.runtime import osutil
-from freehand.runtime.agent import image_mime
+from freehand.runtime.agent import DISABLED_PYTHON, command_tail, image_mime
 
 MAX_OUTPUT_LINES = 400
 
@@ -34,9 +34,11 @@ def _journal_lines(d: Path) -> Iterator[bytes]:
 def journal(d: Path) -> Iterator[dict[str, Any]]:
     for raw in _journal_lines(d):
         try:
-            yield json.loads(raw.decode("utf-8"))
+            event = json.loads(raw.decode("utf-8"))
         except ValueError:
             continue
+        if isinstance(event, dict):
+            yield event
 
 
 def _args(raw: str, known: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -128,13 +130,17 @@ def asked_count(d: Path) -> int:
 
 def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int = 0, *,
              image_offset: int | None = None) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit, interrupt, refusal,
-    changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before.
+    """Entries: user, shared, assistant, reasoning, bash, python, not_run, apply_patch, view_image, finish, edit,
+    interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before.
     Pass the number of images preceding this page as image_offset to include attachment paths."""
     entries = _timeline(d, journal(d) if events is None else events)
     if image_offset is not None:
         entries = _with_pictures(d, entries, image_offset)
-    yield from after_rewinds(entries, first)
+    for e in after_rewinds(entries, first):
+        if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
+            # Requests blocked by a hook, validation or interruption did not confirm a reset.
+            e["args"].pop("reset", None)
+        yield e
 
 
 def after_rewinds(entries: Iterable[dict[str, Any]], first: int = 0) -> Iterator[dict[str, Any]]:
@@ -183,16 +189,21 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
         elif kind == "tool_call":
             if pending:
                 yield pending
+                pending = None
             raw = str(ev.get("args") or "")
             if len(raw) == 3000 and known is None:
                 known = _known_calls(d)
             args = _args(raw, known)
-            if ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
-                pending = None
+            if ev.get("tool") == DISABLED_PYTHON:
+                # No command result follows a disabled call. Older journals kept the label but not the diagnostic.
+                yield {"kind": "not_run", "name": DISABLED_PYTHON, "args": args, "ts": ev.get("ts"),
+                       "output": str(ev.get("not_run") or "The Python tool was disabled.")}
+            elif ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),
                        "ts": ev.get("ts")}
-            else:
-                pending = {"kind": str(ev.get("tool")), "args": args, "result": None, "called": ev.get("ts")}
+            elif ev.get("tool") in ("bash", "python", "apply_patch", "view_image", "request_user_input"):
+                # Arbitrary tool names must not become timeline kinds such as not_run or rewind.
+                pending = {"kind": ev["tool"], "args": args, "result": None, "called": ev.get("ts")}
         elif kind == "tool_result":
             if pending and pending["kind"] == ev.get("tool"):
                 pending["result"] = ev
@@ -226,11 +237,27 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
         yield pending
 
 
-def bash_output(entry: dict[str, Any]) -> str:
-    """The command's full output from its output file, without the "$ command" line the file starts with."""
+def command_source(name: str, args: dict[str, Any]) -> str:
+    return str(args.get("code" if name == "python" else "command") or args.get("_truncated") or "")
+
+
+def command_status(result: dict[str, Any]) -> str:
+    if result.get("crashed") or (result.get("killed") and result.get("tool") == "python"):
+        return command_tail(result)[1:-1]
+    return "killed (timeout)" if result.get("killed") else f"exit {result.get('exit_code')}"
+
+
+def command_output(entry: dict[str, Any]) -> str:
+    """The full output, without the command or Python marker the file starts with."""
     result = entry.get("result") or {}
     try:
-        text = Path(str(result.get("output"))).read_text(encoding="utf-8", errors="replace")
+        path = Path(str(result.get("output")))
+        size = result.get("output_bytes")
+        if isinstance(size, int) and size >= 0:
+            with path.open("rb") as log:
+                text = log.read(min(size, path.stat().st_size)).decode("utf-8", errors="replace")
+        else:
+            text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
         return ""
     command = entry["args"].get("command")
@@ -496,23 +523,31 @@ def export_html(d: Path) -> str:
                        f'{html.escape(e["text"])}</pre></div>'))
         elif k == "assistant":
             turn.append(("reply", f'<div class="entry reply">{_md(e["text"])}</div>'))
-        elif k == "bash":
+        elif k == "not_run":
+            args = html.escape(json.dumps(e["args"], ensure_ascii=False, indent=2))
+            body = f'<pre class="out">{args}</pre><pre class="out">{html.escape(e["output"])}</pre>'
+            title = " ".join(str(e["args"].get("description") or "").split())
+            step(False, _tool(e["name"] + (f": {title}" if title else ""), "not run", body, True))
+        elif k in ("bash", "python"):
             r = e.get("result") or {}
-            command = str(e["args"].get("command") or e["args"].get("_truncated") or "")    # _truncated: unreadable
+            command = command_source(k, e["args"])
             ok = r.get("exit_code") == 0 and not r.get("killed")
-            side = ("killed (timeout)" if r.get("killed") else f"exit {r.get('exit_code')}") + (
+            side = command_status(r) + (
                 f" · {r.get('duration_s')}s" if r.get("duration_s") is not None else "") if r else "interrupted"
-            lines = bash_output(e).rstrip("\n").splitlines()
+            lines = command_output(e).rstrip("\n").splitlines()
             if len(lines) > MAX_OUTPUT_LINES:
                 half = MAX_OUTPUT_LINES // 2
                 lines = lines[:half] + [f"… {len(lines) - MAX_OUTPUT_LINES} lines …"] + lines[-half:]
-            body = (f'<pre class="out"><code>$ {_code(command, "bash")}</code></pre>'
+            prompt = "$ " if k == "bash" else ""
+            body = (f'<pre class="out"><code>{prompt}{_code(command, k)}</code></pre>'
                     + (f'<pre class="out">{html.escape(chr(10).join(lines))}</pre>' if lines else ""))
             said = " ".join(str(e["args"].get("description") or "").split())
-            first = command.splitlines()[0] if command else ""
+            title = said or next((line.strip() for line in command.splitlines() if line.strip()), "")
+            if k == "python":
+                title = ("Python · reset: " if r.get("reset") is True else "Python: ") + title
             took = f"{r['duration_s']}s" if r.get("duration_s") is not None else ""
             failed = bool(r) and not ok                      # one that was interrupted did not fail
-            step(not failed, _tool(said or first, took if ok else side, body, failed, code=not said))
+            step(not failed, _tool(title, took if ok else side, body, failed, code=not said and k == "bash"))
         elif k == "apply_patch":
             r = e.get("result") or {}
             patch = str(e["args"].get("patch") or e["args"].get("_truncated") or "")

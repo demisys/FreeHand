@@ -420,6 +420,70 @@ of your own (a gateway, a proxy, a local server, any `openai-chat` service) no k
 names one, so a key is never handed to a service it was not issued for. To send the OpenAI key through a proxy of
 yours, say so: `"api_key_env": "OPENAI_API_KEY"`.
 
+### Experimental Python tool
+
+Bash is always available. To add a native `python` tool for **new sessions**, choose **Settings → General →
+Commands and network → Python tool (experimental)** in the browser or desktop app, or add this to
+`~/.freehand/config.json`:
+
+```json
+{
+  "python_repl": "stateful"
+}
+```
+
+| `python_repl` | What the model gets |
+|---|---|
+| `"off"` (default) | Bash alone, with the original prompt and tool definition |
+| `"stateful"` | Bash and Python; imports and variables persist between calls and messages in a live session |
+| `"stateless"` | The same two tools, but a fresh interpreter for every Python call |
+
+Python starts on the first call in the session working directory. It uses `python3` (3.9 or later) on the
+filtered `PATH`, not the login shell's `PATH`. Relative entries are resolved from the working directory.
+If no `python3` is found, the CLI can use its own Python. The bundled desktop app needs a separate `python3`.
+A broken launcher or unsupported interpreter reports an error instead of silently switching environments.
+Packages must be installed for that interpreter. Activating a virtual environment in a Bash call does not change it.
+
+A call takes `code` and a user-facing `description`, with optional `timeout_s` and `reset`. The result combines
+stdout and stderr, displays the final expression unless it is `None`, and reports the exit status. Like Bash, it
+uses `bash_timeout_s` (120 seconds by default) and `tool_output_max_chars` (40,000 by default). Full output is saved
+in the session's `log/outputs/` directory. Standard input is unavailable. Code, output and exceptions can appear
+in history and exports; don't put secrets in them.
+
+#### What persists
+
+In stateful mode, an exception does **not** roll back earlier statements. The interpreter remembers imports, its
+working directory and its environment. Editing a module, including through the Git panel, does not reload it.
+If a directory was removed and recreated or imports are stale, `reset: true` starts clean **before** executing the
+cell. Use an empty `code` string to just reset. Resetting does not undo file changes.
+
+- A timeout, interrupt during a cell, or crash discards the worker. A restart, rewind, Undo, Revert or Put back
+  also starts the next cell fresh. Python objects are never serialized. If tracked files change while Python
+  closes during Undo or a file rewind, Freehand stops before restoring anything. Review those changes and retry.
+  Files written after the turn are not automatically treated as part of that turn's edits.
+- A browser branch gets a new interpreter; the original live conversation keeps its own. Switching terminal
+  sessions (`/fork`, `/new`, `/resume`) closes the old interpreter. Using the same session from another Freehand
+  process does not transfer its variables; resyncing the history also discards the old interpreter.
+- Stateless cells use the remaining call timeout to flush writes and run exit handlers. Their output includes
+  exit handler output, and you can still interrupt the call during shutdown. A stateful interpreter gets one
+  second to close; a failed shutdown is recorded in `log/harness.log`. A timeout or cancellation can prevent
+  cleanup. Close files explicitly before reading them elsewhere. Processes still in the worker's process group
+  are killed on closure, including ones started by earlier cells.
+- Finish background work within the cell: thread output can appear during a later call. A child can append to
+  the raw log after completion, but replay stops at the recorded byte count. With `spawn` or `forkserver`, use
+  functions from importable modules, not functions defined inside a cell. A raw `os.fork()` child that reaches
+  the end of a cell exits without running the parent's cleanup. Flush or close files in the child explicitly.
+  Avoid repurposing stdout/stderr file descriptors or replacing standard-library internals. A logging handler
+  attached to a stream you explicitly closed stays broken.
+
+#### Permissions and hooks
+
+The worker is a separate process, **not a sandbox**. It has the same user permissions as Bash and inherits
+`shell_environment_policy` at startup. In sessions with command hooks, `pre_bash` and `post_bash` see a
+shell-quoted `python3 -c …` representation of each cell. Code runs directly in Python. A rejected call does not
+run or reset the interpreter. A hook sees the source, not each action within the cell: shell patterns cannot
+enforce restrictions on Python operations or subprocesses. See [comparing Python modes](benchmarks.md#python-tool).
+
 ### Commands, trust and hooks
 
 Freehand has no sandbox: commands run with your account's permissions. See the

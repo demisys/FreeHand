@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -155,9 +156,23 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     sent = srv.requests[0]["instructions"]
     assert "{transcript_path}" not in sent and "{image_part}" not in sent
     assert f"Your editable context is stored in {h / 'transcript.json'}." in sent
-    assert (f"so you can stay more focused and do better work. To view an image, add it as an input_image part to "
-            f"{h / 'transcript.json'}; you will see it on the next turn.") in sent
-    assert "Tool: bash." in sent and "finish" not in sent
+    assert "Write code for readability and maintainability." in sent
+    assert "Make side effects clear at the call site." in sent
+    assert "readers who haven't seen the plan" in sent
+    assert "review your changes as a whole" in sent
+    assert "misleading or outdated names" in sent
+    assert "Keep final answers concise and self-contained." in sent
+    assert "Preserve useful visual comparisons." in " ".join(sent.split())
+    assert "<details>" not in sent
+    assert "Manage your context as a working document." in sent
+    assert "Keep tool calls and results paired." in sent
+    assert "Preserve the facts, constraints, decisions and source excerpts you expect to need again." in sent
+    assert "Unchanged prefixes of the conversation can be cached." in sent
+    assert "Prefer trimming obsolete material while it is recent." in sent
+    assert "If tracking a plan in context, prefer appending progress updates" in sent
+    assert (f"To view an image, add it as an input_image part to {h / 'transcript.json'}; "
+            "you will see it on the next turn.") in sent
+    assert "Tool: bash." in sent and not re.search(r"\bfinish\b", sent)
     assert "When the task is done, reply without calling a tool" in sent
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
     assert "setsid" not in json.dumps(srv.requests[0]["tools"])     # not on macOS; nohup is everywhere
@@ -565,6 +580,75 @@ def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
     assert meta(h)["transcript_edits"] == 2 and meta(h)["status"] == "done"
     edits = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines() if '"transcript_edit"' in ln]
     assert [e["viewed"] for e in edits] == [[{"kb": 0, "w": 0, "h": 0}], None]
+    assert not any("after trim:" in t for t in developer_texts(transcript(h)))
+
+
+def test_the_first_request_after_a_trim_reports_even_net_growth_once(tmp_path):
+    trim = "\n".join([
+        "python3 - <<'PY'",
+        "import json, os",
+        "from pathlib import Path",
+        "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'",
+        "t = json.loads(p.read_text())",
+        "for i in t['items']:",
+        "    if i.get('type') == 'function_call_output': i['output'] = '[trimmed]'",
+        "p.write_text(json.dumps(t))",
+        "PY",
+    ])
+    srv = FakeResponses([[call("bash", 1, command="python3 -c \"print('x' * 4000)\"")], [call("bash", 2, command=trim)],
+                         [call("bash", 3, command="true")], [say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert meta(h)["transcript_edits"] == 1
+    # The fake's input grows by one token per call even though the edit cut a long tool result.
+    reports = [t for t in developer_texts(transcript(h)) if "after trim:" in t]
+    assert len(reports) == 1 and reports[0].startswith("[harness] turn 3 ")
+    assert reports[0].endswith("min elapsed | after trim: context +1 net; 102 uncached this call")
+    assert reports[0] in developer_texts(srv.requests[3]["input"])
+
+
+def test_trim_report_measures_two_requests_even_with_multiple_edits(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    agent.items = [{"role": "user", "content": "x" * 4000}]
+    agent.save_transcript()
+    agent.account({"usage": {"input_tokens": 99_225}})
+
+    def edit(size):
+        items = [{"role": "user", "content": "x" * size}]
+        (h / "transcript.json").write_text(json.dumps({"items": items}))
+        agent.load_transcript_if_edited()
+        agent.save_transcript()
+
+    edit(500)
+    edit(1000)       # put some of the cut back; the size estimate is still far from the measured context
+    agent.account({"usage": {"input_tokens": 54_497, "input_tokens_details": {"cached_tokens": 0}}})
+    assert agent.status_line().endswith(" | after trim: context −44,728 net; 54,497 uncached this call")
+    edit(100)
+    edit(2000)       # more than the original: not a trim even if the next input count drops
+    agent.account({"usage": {"input_tokens": 50_000}})
+    assert "after trim:" not in agent.status_line()
+
+
+def test_trim_report_needs_comparable_usage_for_the_edited_transcript(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    cold = {"usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 0}}}
+    agent.trim_model, agent._compacting = "fake", True
+    agent.account(cold)                                  # a compaction's summary request: not the edited transcript
+    assert (agent.trim_report, agent.trim_model) == ("", "fake")
+    agent._compacting = False
+    agent.cfg["model"] = "another"                       # the person switched models: its cache is empty anyway
+    agent.account(cold)
+    assert (agent.trim_report, agent.trim_model) == ("", None)
+    agent.trim_model = "another"
+    agent.account({})                                    # missing usage is not a drop to zero tokens
+    assert (agent.trim_report, agent.trim_model) == ("", None)
 
 
 @pytest.mark.parametrize("length, edit", [(400, "append"), (401, "append"), (10, "mixed"), (10, "rewrite")])
@@ -893,3 +977,25 @@ def test_a_second_edit_after_shortening_history_keeps_the_unsaved_tool_call_and_
     path.write_text(json.dumps({"items": [edited]}))
     agent.load_transcript_if_edited(when="mid-turn")
     assert agent.items == [edited, call, result]
+
+
+def test_harbor_rejects_invalid_python_experiment_before_starting_a_trial(tmp_path, monkeypatch):
+    import runpy
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    # Exercise the real adapter without installing Harbor or creating a container.
+    class Base:
+        def __init__(self, logs_dir, model_name, *args, **kwargs):
+            self.model_name = model_name
+
+    monkeypatch.setitem(sys.modules, "harbor.agents.base", SimpleNamespace(BaseAgent=Base))
+    monkeypatch.setitem(sys.modules, "harbor.environments.base", SimpleNamespace(BaseEnvironment=object))
+    monkeypatch.setitem(sys.modules, "harbor.models.agent.context", SimpleNamespace(AgentContext=object))
+    adapter = runpy.run_path(str(Path(freehand.__file__).parent / "integrations/harbor.py"))["FreehandAgent"]
+    for invalid in ("on", True, None, "Stateful"):
+        with pytest.raises(ValueError, match="python_repl"):
+            adapter(tmp_path, python_repl=invalid)
+    for mode in ("off", "stateful", "stateless"):
+        assert adapter(tmp_path, python_repl=mode)._config()["python_repl"] == mode

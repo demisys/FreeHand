@@ -16,11 +16,14 @@ import time
 import uuid
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterator
 
 from freehand import modelmetadata, safepath
 from freehand.runtime import auth, imagefiles, osutil, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
+from freehand.runtime.agent import DEFAULT_CONFIG, Agent, base_model, supports_persistent
+
+if TYPE_CHECKING:
+    from freehand.snapshots import Snapshots
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -37,13 +40,33 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "session directory,\n"
                 "or system temporary directory. Adding an image to your transcript lets you inspect it; it does not "
                 "display it in your\nreply.\n")
+DETAILS_NOTE = """
+## Presenting detailed results
+
+This interface supports collapsible Markdown sections using <details> and <summary>. Use them for lengthy
+supporting material such as benchmark tables, test results and implementation details that the user may
+want to consult later. Give each section a descriptive summary and leave it collapsed by default. Leave a
+blank line between the summary and Markdown content.
+
+Keep the main outcome, important caveats, useful visual comparisons and anything requiring the user's
+attention outside collapsible sections.
+"""
+ORCA_NOTE = """
+## Other agents in Orca
+
+When starting or managing other agents, prefer `orca orchestration` through bash over running agent CLIs
+directly (e.g. `claude -p`). Run `orca skills get orchestration` for the current workflow. For independent
+reviews, use `orca orchestration worker-start` with `--keep-open` so the user can follow the review in
+Orca and inspect the session afterwards.
+"""
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
-INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
-                    "shown to them; their next message continues the session.\n")
+INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. They may want to discuss, explore, or understand "
+                    "something without requesting changes. A reply without a tool call ends your turn and is shown to "
+                    "them; their next message continues the session.\n")
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "request_user_input", "next_question", "send_reasoning", "image_max_bytes",
+                 "request_user_input", "next_question", "send_reasoning", "python_repl", "image_max_bytes",
                  "context_window", "max_output_tokens", "model_options", "service_tier",
                  "cache_instructions", "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
@@ -770,7 +793,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           orca: bool = False) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -781,6 +805,9 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
+    if orca:
+        # ACP does not advertise which Markdown extensions a client renders.
+        prompt += DETAILS_NOTE + ORCA_NOTE
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
@@ -982,6 +1009,34 @@ def copy_journal(src: Path, new: Path) -> None:
     os.replace(tmp, target)
 
 
+def message_checkpoint(agent: Agent, text: str) -> dict[str, Any]:
+    # Save before submit() adds the discard notice. A second rewind can cut that notice out again.
+    record = {"items": len(agent.items), "text": text[:4000], "time": time.time()}
+    if agent.meta.get("python_state"):
+        record["python_state"] = True
+    return record
+
+
+def close_before_restore(agent: Agent, snaps: Snapshots) -> None:
+    from freehand.snapshots import SnapshotError
+    if agent._python is None:
+        return
+    # Exit handlers can write after the turn's recorded end. Such writes and concurrent user edits cannot be
+    # distinguished, and neither appeared in the preview. Never extend the turn's ownership to include them.
+    before = snaps._commit("before Python shutdown")
+    agent.close_python()
+    changed = snaps.changes_since(before)
+    if changed:
+        paths = ", ".join(path for _, path in changed[:10])
+        raise SnapshotError(f"Files changed while Python was closing: {paths}. Nothing was restored. "
+                            "Review these changes before trying again.")
+
+
+def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None) -> None:
+    if "python_state" in meta:
+        meta["python_state"] = bool(record and record.get("python_state"))
+
+
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
          rewind_users: int | None = None) -> Path:
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
@@ -990,7 +1045,6 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
     import shutil
 
-    from freehand.runtime.agent import Agent
     if items is None:
         items = _transcript_items(d)
     src = info(d)
@@ -1132,7 +1186,7 @@ def auto_title(d: Path) -> str | None:
         h = Path(td) / "title"
         h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
-                    "progress_updates": False})
+                    "progress_updates": False, "python_repl": "off"})
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8", newline="\n")
         agent = Agent(h)
@@ -1176,6 +1230,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     open_console = False
     from freehand import export
     known = export._known_calls(d)
+    python_start: int | None = None
+    args: dict[str, Any] = {}
     for ev in export.after_rewinds(export.journal(d)):
         kind = ev.get("kind")
         if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
@@ -1189,28 +1245,29 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
         elif kind == "assistant" and ev.get("text"):
             out += ["## Model", "", str(ev["text"]), ""]
         elif kind == "tool_call":
+            python_start = len(out) if ev.get("tool") == "python" else None
             args = export._args(str(ev.get("args") or ""), known)
             if ev.get("tool") == "bash":
-                out += [f"{fence}console", f"$ {args.get('command', '')}"]
+                out += [f"{fence}console", "$ " + export.command_source("bash", args)]
                 open_console = True
+            elif ev.get("tool") == "python":
+                out += [f"{fence}python", export.command_source("python", args), fence, ""]
             elif ev.get("tool") == "apply_patch":
                 out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
             elif ev.get("tool") == "finish":
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
-        elif kind == "tool_result" and ev.get("tool") == "bash":
+        elif kind == "tool_result" and ev.get("tool") in ("bash", "python"):
+            if ev.get("tool") == "python" and ev.get("reset") is True and python_start is not None:
+                out[python_start:python_start] = ["**Reset Python**", ""]
             if not open_console:
                 out += [f"{fence}console"]
-            text = ""
-            try:
-                text = Path(str(ev.get("output"))).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
-            except (OSError, ValueError):
-                pass
+            text = export.command_output({"result": ev, "args": args})
             body = text.rstrip("\n").splitlines()
             if len(body) > max_output_lines:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
-            status = "killed (timeout)" if ev.get("killed") else f"exit {ev.get('exit_code')}"
+            status = export.command_status(ev)
             out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
             open_console = False
         elif kind == "transcript_edit" and ev.get("viewed"):

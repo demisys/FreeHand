@@ -259,6 +259,10 @@
     "bash_timeout_s": {
       "description": "Default shell command timeout in seconds.", "type": "number", "minimum": 0, "default": 120
     },
+    "python_repl": {
+      "description": "Experimental Python tool alongside bash.", "enum": ["off", "stateful", "stateless"],
+      "default": "off"
+    },
     "shell_environment_policy": {
       "description": "Environment passed to subprocesses.", "type": "object",
       "properties": {

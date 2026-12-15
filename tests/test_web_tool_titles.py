@@ -344,3 +344,38 @@ def test_a_long_sentence_from_the_model_gives_way_to_the_clock_beside_it(page):
     assert look["inside"], look
     assert (look["clock"], look["tall"], look["row"]) == ("1m 33s", short["tall"], short["row"])
 
+
+
+def test_python_source_and_reset_with_output_on_live_and_replayed_steps(page):
+    args = {"description": "Count rows", "code": "print('<b>rows</b>')\n42", "reset": True}
+    step = {"type": "tool_start", "name": "python", "args": args}
+    user = {"type": "user", "text": "Read the data", "n": 0}
+    page.eval(f"setState({{busy:true,model:'fake',project:null}}); show({json.dumps(user)}); "
+              f"show({json.dumps(step)}); show({{type:'tool_end',ok:true,output:'42'}})")
+    for replay in (False, True):
+        if replay:
+            events = [user, dict(step, type="tool", ok=True, done=True, output="42"), {"type": "turn_end"}]
+            page.eval(f"drawHistory({json.dumps(events)})")
+        assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python · reset: Count rows"
+        assert page.eval(f"{STEP}.querySelector('[aria-label=\"Python code\"]').textContent") == args["code"]
+        assert page.eval(f"{STEP}.querySelector('.raw-command').children.length") == 0
+        assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == "42"
+
+
+def test_mid_cell_reload_shows_reset_only_when_confirmed_even_if_the_cell_fails(page):
+    history = [{"type": "user", "text": "Reset and try again", "n": 0},
+               {"type": "tool", "name": "python", "args": {"code": "1/0"}, "done": False}]
+    page.eval(f"setState({{busy:true,model:'fake',project:null}}); drawHistory({json.dumps(history)}, true)")
+    assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python: 1/0"
+    page.eval("show({type:'tool_end',name:'python',ok:false,status:'exit 1',reset:true,output:'ZeroDivisionError'})")
+    assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python · reset: 1/0"
+    assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == "ZeroDivisionError"
+
+
+def test_rejected_python_reset_uses_first_source_line_not_a_reset_title(page):
+    args = {"code": "\n\n  first()\nsecond()", "reset": True}
+    step = {"type": "tool_start", "name": "python", "args": args}
+    page.eval("setState({busy:true,model:'fake',project:null}); show({type:'user',text:'Go',n:0}); "
+              f"show({json.dumps(step)}); show({{type:'tool_end',ok:false,status:'not run',output:'blocked'}})")
+    assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python: first()"
+    assert page.eval(f"{STEP}.querySelector('.raw-command').textContent") == args["code"]

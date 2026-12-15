@@ -15,18 +15,23 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
-from freehand import __version__, acp_mcp, control, mcp, session
+from freehand import __version__, acp_mcp, control, mcp, session, ui
 from freehand.runtime import osutil
 from freehand.runtime.agent import image_part
 
+SESSION_IN_USE = 1001  # Application errors live outside the JSON-RPC and ACP reserved ranges.
+PROMPT_NOT_SENT = "Session is running in another Freehand process; the prompt was not sent."
+EFFORT_SETTING = "reasoning_effort"
 MAX_BYTES = 16 * 1024 * 1024
 
 
 class RpcError(Exception):
-    def __init__(self, code: int, message: str):
-        self.code, self.message = code, message
+    def __init__(self, code: int, message: str, **data: Any):
+        self.error: dict[str, Any] = {"code": code, "message": message}
+        if data:
+            self.error["data"] = data
 
 
 def string(obj: dict[str, Any], key: str) -> str:
@@ -34,6 +39,13 @@ def string(obj: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value or "\x00" in value:
         raise RpcError(-32602, f"{key} must be a nonempty string.")
     return value
+
+
+def session_id(params: dict[str, Any]) -> str:
+    sid = string(params, "sessionId")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
+        raise RpcError(-32602, "Invalid sessionId.")
+    return sid
 
 
 def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
@@ -94,18 +106,50 @@ class Conversation:
         self.cancel_done.set()
         self.status = "error"
         self.not_sent = False               # the turn ended before the prompt was recorded
+        self.thought_state: Literal["streaming", "ended"] | None = None
         self.tool: str | None = None
         self.output = ""
         self.finished: threading.Thread | None = None
         ctl.listeners.append(self.event)
 
+    def config_options(self) -> dict:
+        with self.ctl.lock:
+            cfg = self.ctl.agent.cfg
+            current = self.ctl.pending.get(EFFORT_SETTING, cfg[EFFORT_SETTING])
+            levels = session.model_efforts(cfg)
+        if not levels:
+            return {"configOptions": []}
+        choices = [{"value": v, "name": ui.effort_label(v, levels).title()} for v in levels]
+        return {"configOptions": [{"id": "effort", "category": "thought_level", "type": "select",
+                                   "name": "Reasoning effort", "currentValue": current,
+                                   "options": choices}]}
+
+    def set_config_option(self, key: str, value: str) -> dict:
+        if self.ctl.locked_elsewhere():
+            raise RpcError(SESSION_IN_USE, "Session is running in another Freehand process.")
+        if key != "effort":
+            raise RpcError(-32602, "Unsupported session option.")
+        try:
+            self.ctl.configure(EFFORT_SETTING, value)
+        except control.ControlError:
+            raise RpcError(-32602, "Unsupported reasoning effort.") from None
+        return self.config_options()
+
     def update(self, **update: Any) -> None:
+        if update["sessionUpdate"] != "agent_thought_chunk":
+            self.thought_state = None
         self.write({"jsonrpc": "2.0", "method": "session/update",
                     "params": {"sessionId": self.ctl.dir.name, "update": update}})
 
-    def text(self, kind: str, text: str) -> None:
-        if text:
-            self.update(sessionUpdate=kind, content={"type": "text", "text": text})
+    def text(self, kind: str, text: str, *, complete: bool = False) -> None:
+        if not text:
+            return
+        if kind == "agent_thought_chunk":
+            # ACP clients concatenate adjacent chunks; only separate distinct summary parts.
+            if self.thought_state == "ended":
+                text = "\n\n" + text
+            self.thought_state = "ended" if complete else "streaming"
+        self.update(sessionUpdate=kind, content={"type": "text", "text": text})
 
     def start_tool(self, event: dict[str, Any]) -> None:
         self.tool = uuid.uuid4().hex
@@ -113,7 +157,8 @@ class Conversation:
         args = event.get("args") or {}
         name = event.get("name", "tool")
         self.update(sessionUpdate="tool_call", toolCallId=self.tool, title=str(args.get("description") or name),
-                    kind="execute" if name == "bash" else "other", status="in_progress", rawInput=args)
+                    kind="execute" if name in ("bash", "python") else "other",
+                    status="in_progress", rawInput=args)
 
     def tool_update(self, text: str, status: str) -> None:
         if self.tool:
@@ -127,6 +172,8 @@ class Conversation:
             kind = event["type"]
             if kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
+            elif kind == "block_end" and self.thought_state == "streaming":
+                self.thought_state = "ended"
             elif kind in ("retry", "transport_fallback"):
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
@@ -149,9 +196,9 @@ class Conversation:
         text, images = content(blocks)
         with self.lock:
             if self.active:
-                raise RpcError(-32000, "A prompt is already running in this session.")
-            if session.credentials_problem(self.ctl.agent.cfg):
-                raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
+                raise RpcError(SESSION_IN_USE, "A prompt is already running in this session.")
+            self.ctl.require_credentials()
+            self.thought_state = None
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
         try:
             self.ctl.send(text, images)
@@ -172,9 +219,7 @@ class Conversation:
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
                     if self.not_sent:
-                        # -32000 as for the busy check in prompt(): nothing was recorded, so the client may resend
-                        reply = {"error": {"code": -32000, "message": "Session is running in another Freehand "
-                                                                      "process; the prompt was not sent."}}
+                        reply = {"error": {"code": SESSION_IN_USE, "message": PROMPT_NOT_SENT}}
                     elif self.cancelled or self.status == "interrupted":
                         reply = {"result": {"stopReason": "cancelled"}}
                     elif self.status in reasons:
@@ -206,7 +251,7 @@ class Conversation:
             kind = event["type"]
             if kind in ("user", "assistant", "thought"):
                 self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",
-                           "thought": "agent_thought_chunk"}[kind], event.get("text", ""))
+                           "thought": "agent_thought_chunk"}[kind], event.get("text", ""), complete=True)
                 for name in event.get("pictures", []):
                     data, mime = self.ctl.image_file(str(self.ctl.dir / "images" / name))
                     self.update(sessionUpdate="user_message_chunk", content={"type": "image", "mimeType": mime,
@@ -218,8 +263,7 @@ class Conversation:
 
     def close(self) -> None:
         self.cancel()
-        self.ctl.closed = True
-        self.ctl.suggestions.cancel()
+        self.ctl.close()
         if self.ctl.tail:
             self.ctl.tail.set()
         if self.finished:
@@ -232,11 +276,16 @@ class Server:
     def __init__(self, write: Callable[[dict], None], overrides: dict[str, Any] | None = None):
         self.write, self.overrides = write, overrides or {}
         self.initialized = False
+        self.is_orca = False
         self.sessions: dict[str, Conversation] = {}
         self.pending: set[Any] = set()
         self.lock = threading.Lock()
 
     def finish(self, rid: Any, reply: dict[str, Any]) -> None:
+        error = reply.get("error")
+        if self.is_orca and error and error["code"] == SESSION_IN_USE:
+            # Orca recognizes this code and phrase as temporary, keeping the saved session on a refused load.
+            error.update(code=-32603, message=error["message"] + " Retry when the session is idle.")
         with self.lock:
             self.write({"jsonrpc": "2.0", "id": rid, **reply})
             self.pending.discard(rid)
@@ -272,11 +321,16 @@ class Server:
                 return
             reply = {"result": result}
         except RpcError as exc:
-            reply = {"error": {"code": exc.code, "message": exc.message}}
+            reply = {"error": exc.error}
+        except control.AuthenticationRequired:
+            message = "Authentication required. Run `freehand login` in a terminal first."
+            reply = {"error": {"code": -32000, "message": message}}
+        except control.SessionInUse:
+            reply = {"error": {"code": SESSION_IN_USE, "message": PROMPT_NOT_SENT}}
+        except acp_mcp.BindingInUse as exc:
+            reply = {"error": {"code": SESSION_IN_USE, "message": str(exc)}}
         except ValueError:
             reply = {"error": {"code": -32602, "message": "Invalid session or MCP configuration."}}
-        except control.ControlError:
-            reply = {"error": {"code": -32000, "message": "Session is busy or unavailable."}}
         except Exception:
             # Client MCP values and provider errors may carry secrets. Protocol diagnostics must not echo them.
             reply = {"error": {"code": -32603, "message": "Freehand could not complete the request."}}
@@ -291,6 +345,8 @@ class Server:
                 raise RpcError(-32602, "protocolVersion must be a positive integer.")
             if not isinstance(params.get("clientCapabilities", {}), dict):
                 raise RpcError(-32602, "clientCapabilities must be an object.")
+            client = params.get("clientInfo")
+            self.is_orca = isinstance(client, dict) and client.get("name") == "orca"
             self.initialized = True
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
@@ -300,12 +356,14 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel"):
+        if method not in ("session/set_config_option", "session/prompt", "session/cancel"):
             raise RpcError(-32601, "Method not found")
-        sid = string(params, "sessionId")
+        sid = session_id(params)
         conv = self.sessions.get(sid)
         if conv is None:
-            raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
+            raise RpcError(-32002, "Unknown sessionId; create or load the session first.", sessionId=sid)
+        if method == "session/set_config_option":
+            return conv.set_config_option(string(params, "configId"), string(params, "value"))
         if method == "session/cancel":
             conv.cancel()
         else:
@@ -321,29 +379,30 @@ class Server:
         cwd = cwd.resolve()
         specs = acp_mcp.validate(params.get("mcpServers"), cwd)
         if load:
-            sid = string(params, "sessionId")
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
-                raise RpcError(-32602, "Invalid sessionId.")
+            sid = session_id(params)
             directory = session.sessions_dir() / sid
             if directory.is_symlink() or not (directory / "config.json").is_file():
-                raise RpcError(-32602, "Session not found.")
+                raise RpcError(-32002, "Session not found.", sessionId=sid)
             config = json.loads(osutil.read_text((directory / "config.json")))
             if Path(config["workdir"]).resolve() != cwd:
                 raise RpcError(-32602, "cwd does not match the saved session directory.")
             old = self.sessions.get(sid)
+            if old and old.active:
+                raise RpcError(SESSION_IN_USE, "Cannot load a session while a prompt is running.")
+            # Don't tear down the current connection or publish a new binding for a locked session.
+            if control.session_locked(directory):
+                raise RpcError(SESSION_IN_USE, "Session is running in another Freehand process.")
             if old:
-                if old.active:
-                    raise RpcError(-32000, "Cannot load a session while a prompt is running.")
                 old.close()
                 del self.sessions[sid]
         else:
-            directory = session.create(cwd, interactive=True, overrides=self.overrides)
+            directory = session.create(cwd, interactive=True, overrides=self.overrides, orca=self.is_orca)
         broker = acp_mcp.Broker(directory, specs)
         try:
-            ctl = control.Controller(directory, cwd)
+            ctl = control.Controller(directory, cwd, persist_user_defaults=False)
             if ctl.locked_elsewhere():
                 ctl.closed = True
-                raise RpcError(-32000, "Session is running in another Freehand process.")
+                raise RpcError(SESSION_IN_USE, "Session is running in another Freehand process.")
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names
@@ -355,6 +414,7 @@ class Server:
             conv = Conversation(ctl, broker, self.write)
             if load:
                 conv.replay()
+            result = conv.config_options()
             self.sessions[directory.name] = conv
         except Exception:
             if "ctl" in locals():
@@ -362,7 +422,9 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        if not load:
+            result["sessionId"] = directory.name
+        return result
 
     def close(self) -> None:
         for conv in self.sessions.values():
@@ -448,7 +510,7 @@ def run(overrides: dict[str, Any] | None = None) -> int:
             if len(buffer) > MAX_BYTES:
                 raise RpcError(-32600, "ACP message exceeds 16 MiB.")
     except RpcError as exc:
-        wire.send({"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": exc.message}})
+        wire.send({"jsonrpc": "2.0", "id": None, "error": exc.error})
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     finally:
