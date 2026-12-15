@@ -108,6 +108,7 @@ class Conversation:
         self.thought_state: Literal["streaming", "ended"] | None = None
         self.tool: str | None = None
         self.output = ""
+        self.steers: dict[str, Callable[[str], None]] = {}
         self.finished: threading.Thread | None = None
         ctl.listeners.append(self.event)
 
@@ -171,6 +172,9 @@ class Conversation:
             kind = event["type"]
             if kind == "user":
                 self.status = "running"
+                receipt = self.steers.pop(event.get("queue_id"), None)
+                if receipt:
+                    receipt("injected")
             elif kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind == "block_end" and self.thought_state == "streaming":
@@ -188,6 +192,9 @@ class Conversation:
                 self.tool = None
             elif kind == "turn_end":
                 self.status = event["status"]
+                # Only the ACP client may start the next prompt with unread input, not Controller.work.
+                if self.steers and self.status in ("replied", "done"):
+                    self.ctl.agent.take_pending()
                 # only a session another process took first ends in an error with the message handed back
                 self.not_sent = self.status == "error" and bool(event.get("not_sent"))
                 if self.status not in ("replied", "interrupted", "error"):
@@ -228,8 +235,11 @@ class Conversation:
                     else:
                         reply = {"error": {"code": -32603,
                                            "message": "The Freehand turn failed or reached a usage limit."}}
-                    # Failed turns can leave unread steers; never deliver those on an unrelated prompt.
+                    # Return unread messages to the client before it closes the turn or retries them.
                     self.ctl.agent.take_pending()
+                    for receipt in self.steers.values():
+                        receipt("promptRequired")
+                    self.steers.clear()
                     self.active = False
                     finish(rid, reply)
                     return
@@ -237,14 +247,15 @@ class Conversation:
         self.finished = threading.Thread(target=wait, name="freehand-acp-prompt", daemon=True)
         self.finished.start()
 
-    def steer(self, blocks: Any) -> dict[str, str]:
+    def steer(self, blocks: Any, receipt: Callable[[str], None]) -> None:
         text, images = content(blocks)
         # Controller.send starts a new worker when idle. Check and enqueue under the same lock, in event order.
         with self.ctl.lock, self.lock:
             if not self.active or self.cancelled or self.status != "running" or not self.ctl.busy:
-                return {"outcome": "promptRequired"}
+                receipt("promptRequired")
+                return
             self.ctl.send(text, images, mode="steer")
-            return {"outcome": "injected"}
+            self.steers[self.ctl.waiting[-1]["id"]] = receipt
 
     def cancel(self) -> None:
         with self.lock:
@@ -329,7 +340,7 @@ class Server:
             if not isinstance(params, dict):
                 raise RpcError(-32602, "params must be an object.")
             result = self.dispatch(method, params, rid)
-            if method == "session/prompt":
+            if method in ("session/prompt", "_session/steering"):
                 return
             reply = {"result": result}
         except RpcError as exc:
@@ -361,7 +372,7 @@ class Server:
             self.is_orca = isinstance(client, dict) and client.get("name") == "orca"
             self.initialized = True
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
-                    "_meta": {"steering": {"supported": True}},
+                    "_meta": {"steering": {"supported": True, "acknowledgesDelivery": True}},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
                                           "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
@@ -378,8 +389,8 @@ class Server:
         if method == "session/set_config_option":
             return conv.set_config_option(string(params, "configId"), string(params, "value"))
         if method == "_session/steering":
-            return conv.steer(params.get("prompt"))
-        if method == "session/cancel":
+            conv.steer(params.get("prompt"), lambda outcome: self.finish(rid, {"result": {"outcome": outcome}}))
+        elif method == "session/cancel":
             conv.cancel()
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)

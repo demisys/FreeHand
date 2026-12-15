@@ -429,7 +429,7 @@ class Responses:
             agent._resp = ws
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
-                agent._steer = steer                          # before the request: a message typed at once is not lost
+                agent.set_steering(steer)
                 ws.send_json(request)
                 watch.start()
                 while True:
@@ -493,7 +493,7 @@ class Responses:
                 watch.stop()
                 with lock:
                     state["open"] = False
-                agent._steer = None
+                agent.set_steering(None)
                 agent._resp = None
                 ws.close()
         result = dict(last or {})

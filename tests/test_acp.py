@@ -72,9 +72,9 @@ class Peer:
     def prompt(self, sid, text):
         return self.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
 
-    def steer(self, sid, text):
+    def send_steer(self, sid, text):
         params = {"sessionId": sid, "prompt": [{"type": "text", "text": text}]}
-        return self.request("_session/steering", params)["outcome"]
+        return self.send("_session/steering", params)
 
     def close(self):
         if self.proc.poll() is None:
@@ -238,6 +238,41 @@ def test_reasoning_summary_paragraphs_live_and_replayed(peers, tmp_path, monkeyp
         srv.close()
 
 
+@pytest.mark.parametrize("reason", ["refusal", "end_turn"])
+def test_prompt_returns_unread_steers_to_the_client_once(peers, tmp_path, reason):
+    entered, release = threading.Event(), threading.Event()
+
+    def finish(_):
+        entered.set()
+        assert release.wait(10)
+        if reason == "refusal":
+            return [{**say(""), "content": [{"type": "refusal", "refusal": "Declined."}]}]
+        return [say("Done")]
+
+    srv = FakeResponses([finish, [say("Noted")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "work")
+        assert entered.wait(5)
+        review = peer.send_steer(sid, "Review complete")
+        follow_up = peer.send_steer(sid, "Check this too")
+        # A synchronous request proves both steers reached the running prompt before it ended.
+        assert peer.response(peer.prompt(sid, "still busy"))["error"]["code"] == 1001
+        release.set()
+        assert peer.response(rid)["result"] == {"stopReason": reason}
+        assert [(m["id"], m["result"]) for m in peer.seen if m.get("id") in (review, follow_up)] == [
+            (review, {"outcome": "promptRequired"}), (follow_up, {"outcome": "promptRequired"})]
+        assert peer.response(peer.prompt(sid, "Review complete"))["result"] == {"stopReason": "end_turn"}
+        sent = json.dumps(srv.requests[1]["input"])
+        assert sent.count("Review complete") == 1 and "Check this too" not in sent
+    finally:
+        release.set()
+        srv.close()
+
+
 def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers, tmp_path):
     command = "while [ ! -f release ]; do sleep 0.05; done; printf finished"
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Noted")]])
@@ -249,12 +284,16 @@ def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers,
         rid = peer.prompt(sid, "run a command")
         peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
 
-        assert hello["_meta"]["steering"]["supported"] is True
-        assert peer.steer(sid, "Review complete") == "injected"
-        assert peer.steer(sid, "Check this too") == "injected"
+        assert hello["_meta"]["steering"] == {"supported": True, "acknowledgesDelivery": True}
+        review = peer.send_steer(sid, "Review complete")
+        follow_up = peer.send_steer(sid, "Check this too")
+        assert peer.response(peer.prompt(sid, "still busy"))["error"]["code"] == -32603
+        assert not any(m.get("id") in (review, follow_up) for m in peer.seen)
         (tmp_path / "release").touch()
         assert peer.response(rid)["result"] == {"stopReason": "end_turn"}
-        assert peer.steer(sid, "too late") == "promptRequired"
+        assert [m["result"] for m in peer.seen if m.get("id") in (review, follow_up)] == [
+            {"outcome": "injected"}, {"outcome": "injected"}]
+        assert peer.response(peer.send_steer(sid, "too late"))["result"]["outcome"] == "promptRequired"
         assert len(srv.requests) == 2
         items = srv.requests[1]["input"]
         assert any(i["type"] == "function_call_output" and "finished" in i["output"] for i in items[:-2])
@@ -284,10 +323,11 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         assert peer.response(change)["result"]["configOptions"][0]["currentValue"] == "low"
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert busy["error"]["code"] == 1001
-        assert peer.steer(sid, "cancel this steer too") == "injected"
+        steer = peer.send_steer(sid, "cancel this steer too")
         load = peer.send("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
         assert peer.response(load)["error"]["code"] == 1001
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(steer)["result"] == {"outcome": "promptRequired"}
         assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)

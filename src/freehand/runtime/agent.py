@@ -877,6 +877,16 @@ class Agent:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
+    def set_steering(self, steer: Callable[[str], bool] | None) -> None:
+        with self._inbox_lock:
+            self._steer = steer
+            if steer is not None:
+                # Before response.create, seed the socket's early queue with messages from the handshake.
+                for text, images in self._inbox:
+                    if images:
+                        break
+                    steer(text)
+
     def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         with self._inbox_lock:

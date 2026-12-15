@@ -42,6 +42,36 @@ def test_a_message_sent_while_the_model_writes_steers_the_running_response(tmp_p
     assert any(e["kind"] == "user" and e.get("steered") and e["text"] == "stop, say steered" for e in journal)
 
 
+def test_message_during_websocket_setup_precedes_a_later_live_steer(tmp_path, monkeypatch):
+    srv = FakeResponsesWS([{"output": [say("Working")], "hold": True, "continue": [call("bash", 1, command="echo ok")]},
+                           [say("Done")]])
+    try:
+        _, agent = steerable_agent(tmp_path, srv.url)
+        handler = srv.httpd.RequestHandlerClass
+        handshake = handler.do_GET
+
+        def accept(request):
+            if not srv.creates:
+                agent.queue_message("First review")
+            handshake(request)
+
+        def follow_up(kind, data):
+            if kind == "response.created":
+                agent.stream_listener = None
+                agent.queue_message("Second message")
+
+        monkeypatch.setattr(handler, "do_GET", accept)
+        agent.stream_listener = follow_up
+        assert agent.submit("start") == ("replied", "Done")
+        assert [s["input"] for s in srv.steers] == ["First review"]
+        sent = json.dumps(srv.creates[1]["input"])
+        assert sent.count("First review") == sent.count("Second message") == 1
+        assert sent.index("First review") < sent.index("Second message")
+        assert agent.take_pending() == []
+    finally:
+        srv.close()
+
+
 def test_a_message_steered_at_a_tool_call_waits_for_the_next_call(tmp_path):
     srv = FakeResponsesWS([{"output": [call("bash", 1, command="echo hi")], "hold": True, "continue": None},
                            [say("Done, and noted.")]])
