@@ -501,17 +501,18 @@ def test_manual_compaction_needs_space_for_the_request(tmp_path, measured):
     assert not a._compacting and not list(a.out_dir.glob("compaction-*.json"))
 
 
-@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("sender", ["same", "resumed", "other_window"])
 @pytest.mark.parametrize("image", [False, True])
-def test_rejected_request_after_manual_compaction_keeps_follow_ups(tmp_path, resume, image):
+def test_rejected_request_after_manual_compaction_keeps_follow_ups(tmp_path, sender, image):
     a, mod = agent(tmp_path, compaction={"enabled": False})
     original = copy.deepcopy(a.items)
     a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
     assert a.compact()
-    if resume:
+    original_window = a
+    if sender != "same":
         a = mod.Agent(a.h)
         assert a.start()
-    a.add_user_context("new shared output")
+    (original_window if sender == "other_window" else a).add_user_context("new shared output")
     a.queue_message("also check the tests")
     requests = []
 

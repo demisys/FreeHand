@@ -997,6 +997,10 @@ class Agent:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
         reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
+        with self.between_turns():
+            self._switch_api(model, provider, **settings)
+
+    def _switch_api(self, model: str, provider: str, **settings: Any) -> None:
         self.load_transcript_if_edited(when="between turns")
         old = self.provider.name
         items = _providers.convert(self.items, old, provider)
@@ -1512,8 +1516,7 @@ class Agent:
 
     def compact(self, focus: str = "", *, clear_cancel: bool = True) -> bool:
         """An explicit, between-turn edit, not a user message or a continuation of the task."""
-        with self._session_lock():
-            self.sync()
+        with self.between_turns():
             if clear_cancel:
                 self.reset_cancel()
             self._check_cancel()
@@ -1815,6 +1818,13 @@ class Agent:
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     @contextlib.contextmanager
+    def between_turns(self) -> Iterator[None]:
+        """Refresh under the same lock as the write: even a failed compaction can change usage."""
+        with self._session_lock():
+            self.sync()
+            yield
+
+    @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
         if fcntl is None:
@@ -1885,12 +1895,16 @@ class Agent:
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
+    @property
+    def has_user_turn(self) -> bool:
+        # Shared shell output alone is not a turn. Older sessions only recorded the loop counter.
+        return bool(self.items and self.meta.get("has_user_turn", self.meta["turn"]))
+
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
         Raises SessionBusy while another Freehand process runs a turn of this session."""
         # Unlocked, this save could land inside another process's turn and replace what that turn had written.
-        with self._session_lock():
-            self.sync()
+        with self.between_turns():
             self.load_transcript_if_edited(when="between turns")
             self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
             self.journal("user", text=text, context_only=True)
@@ -1912,6 +1926,7 @@ class Agent:
                 self.flush_notes()
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
                 self.journal("user", text=text, images=len(images or []))
+                self.meta["has_user_turn"] = True
                 self.meta["status"] = "running"
                 self.save_transcript()
                 status, summary = self.run_turn(interactive=True)
@@ -2009,12 +2024,14 @@ class Agent:
                     self.save_meta()
                     continue
                 if revert:
+                    before = len(self.items)
                     self.items = self.rollback_items(last_good)
+                    shift = len(self.items) - before if "pending_compaction_items" in m else 0
                     self.context_est = None
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
-                    self.journal("transcript_revert", error=exc.body[:1500])
+                    self.journal("transcript_revert", error=exc.body[:1500], checkpoint_shift=shift)
                     self.edited_pending = False
                     self.trim_model = None
                     self.save_transcript()

@@ -98,6 +98,15 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
         if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
             # Requests blocked by a hook, validation or interruption did not confirm a reset.
             e["args"].pop("reset", None)
+        if e["kind"] == "transcript_revert":
+            # The restored prefix moved every follow-up since compaction. Their file checkpoints were
+            # taken against the short prefix, and a repeated message can also match at the old offset.
+            for entry in reversed(out):
+                if entry["kind"] == "compaction":
+                    break
+                if entry["kind"] == "user" and not entry.get("queued"):
+                    entry["checkpoint_shift"] = e["checkpoint_shift"]
+            continue
         if e["kind"] != "rewind":
             out.append(e)
             continue
@@ -163,6 +172,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                 pending["result"] = ev
                 yield pending
                 pending = None
+        elif kind == "transcript_revert" and ev.get("checkpoint_shift"):
+            yield {"kind": kind, "checkpoint_shift": ev["checkpoint_shift"]}
         elif kind == "transcript_edit":
             yield {"kind": "edit", "you": ev.get("when") == "between turns", "before": ev.get("items_before"),
                    "after": ev.get("items_after"), "tokens_before": ev.get("tokens_before"),

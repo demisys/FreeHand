@@ -14,10 +14,10 @@ from prompt_toolkit.key_binding import KeyPress
 from prompt_toolkit.keys import Keys
 from rich.console import Console
 
-from fakes import FakeResponses, call, developer_texts, load_runtime, make_session, say, transcript
+from fakes import TEST_PRICING, FakeResponses, call, developer_texts, load_runtime, make_session, meta, say, transcript
 from repl_driver import Driver, wait_until
-from freehand import cli, session, ui
-from freehand.runtime import agent as runtime, progress
+from freehand import cli, control, session, ui
+from freehand.runtime import agent as runtime, progress, providers
 
 
 # ---- turns ------------------------------------------------------------------------------------------------------------ #
@@ -62,6 +62,65 @@ def test_a_session_open_in_two_processes_takes_up_the_others_turns_and_counts(tm
     assert meta["model_calls"] == 4
     users = [i["content"][0]["text"] for i in transcript(h) if i.get("role") == "user"]
     assert users == ["hello", "Remember the word BANANA.", "Which word?", "And now?"]
+
+
+@pytest.mark.parametrize("interface", ["terminal", "web"])
+def test_resume_with_only_shared_output_still_sends_first_question_context(tmp_path, interface):
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    (cwd / "AGENTS.md").write_text("Use the local build script.")
+    session.set_trust(cwd, True)
+    srv = FakeResponses([[say("First answer")], [say("Second answer")]])
+    try:
+        d = session.create(cwd, interactive=True, overrides={"api_base": srv.url})
+        c = control.Controller(d, cwd)
+        try:
+            assert c.shell("echo shared-before-first")["shared"]
+        finally:
+            c.close()
+        assert cli.pick_session(cwd, d.name, latest=False) == d
+        if interface == "terminal":
+            assert ui.Interactive(d, cwd).send("first question")
+        else:
+            c = control.Controller(d, cwd)
+            try:
+                assert c.turn("first question", [])
+            finally:
+                c.close()
+        assert ui.Interactive(d, cwd).send("next question")
+    finally:
+        srv.close()
+    assert len(srv.requests) == 2
+    for request in srv.requests:
+        users = [i["content"][0]["text"] for i in request["input"] if i.get("role") == "user"]
+        assert "shared-before-first" in users[0] and users[1].endswith("first question")
+        assert users[1].startswith("<context>") and "Use the local build script." in users[1]
+    assert users[2] == "next question"
+
+
+@pytest.mark.parametrize("operation", ["rewind", "switch_api"])
+def test_between_turn_writes_retain_another_windows_failed_compaction_charge(tmp_path, monkeypatch, operation):
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    d = session.create(cwd, interactive=True, overrides={"pricing_per_token": TEST_PRICING, "max_cost_usd": 0.05})
+    app = ui.Interactive(d, cwd)
+    app.agent.call_model = lambda: {"status": "completed", "output": [say("done")]}
+    assert app.send("first") and app.send("second")
+    other = runtime.Agent(d)
+    assert other.start()
+    other.call_model = lambda: {"status": "completed", "output": [say("not a plan")], "usage": {"input_tokens": 6000}}
+    assert not other.compact() and meta(d)["cost_usd"] == 0.06
+    assert other.transcript_sha == app.agent.transcript_sha and app.agent.meta["cost_usd"] == 0
+    if operation == "rewind":
+        picks = iter([1, 0])
+        monkeypatch.setattr(app, "select", lambda *args, **kwargs: next(picks))
+        app.rewind()
+        assert app.prefill == "second"
+    else:
+        app.agent.switch_api("chat", providers.CHAT)
+    assert meta(d)["cost_usd"] == 0.06 and meta(d)["model_calls"] == 3
+    app.agent.call_model = lambda: pytest.fail("the failed plan already exceeded the shared budget")
+    assert app.agent.submit("again")[0] == "stopped_max_cost"
 
 
 def test_finish_is_not_a_tool_and_a_reply_ends_the_turn(tmp_path):

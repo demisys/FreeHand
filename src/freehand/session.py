@@ -741,7 +741,7 @@ def close_before_restore(agent: Agent, snaps: Snapshots) -> None:
 
 
 def rewind_conversation(agent: Agent, record: dict[str, Any] | None, prefix: list[dict[str, Any]], users: int) -> None:
-    rewind_state(agent.meta, record)
+    rewind_state(agent.meta, record, users)
     agent.items = prefix
     agent.request_ends = []
     agent.context_est = agent.trim_model = None
@@ -752,7 +752,8 @@ def rewind_conversation(agent: Agent, record: dict[str, Any] | None, prefix: lis
     agent.save_meta()
 
 
-def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None) -> None:
+def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None, users: int) -> None:
+    meta["has_user_turn"] = users > 0
     meta["transcript_edit_pending"] = False
     meta.pop("compaction_usage", None)
     if "python_state" in meta:
@@ -760,7 +761,7 @@ def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None) -> None:
 
 
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
-         rewind_users: int | None = None) -> Path:
+         rewind_users: int | None = None, rewind_record: dict[str, Any] | None = None) -> Path:
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
     the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
     records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
@@ -781,12 +782,9 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     (new / "log").mkdir(exist_ok=True)
     if (d / "log" / "journal.jsonl").exists():
         shutil.copy2(d / "log" / "journal.jsonl", new / "log" / "journal.jsonl")
-    meta = {}
-    try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError):
-        pass
+    meta = src.get("meta", {})
     if rewind_users is not None:                    # what came after, taken back as a rewind takes it back
+        rewind_state(meta, rewind_record, rewind_users)
         with open(new / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": round(time.time(), 3), "turn": meta.get("turn", 0), "kind": "rewind",
                                 "users": rewind_users}) + "\n")
@@ -803,6 +801,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     copy.log_to_stderr = False
     copy.start()
     copy.items = list(items)
+    # An unverified edit cannot serve as its own rollback copy. A cut instead starts at a new, safe prefix.
+    last_good = d / ".state" / "transcript.last_good.json"
+    if copy.edited_pending and last_good.is_file():
+        shutil.copyfile(last_good, copy.state_dir / last_good.name)
     copy.save_transcript()
     copy.save_meta()
     title = src.get("title") or "Untitled"

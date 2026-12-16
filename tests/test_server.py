@@ -1480,3 +1480,50 @@ def test_manual_compaction_rewind_uses_the_archive_for_each_turn(compacted_sessi
     assert transcript(c.branch(2)) == compacted
     assert c.rewind(1, "conversation")["conversation"]
     assert transcript(c.dir) == first
+
+
+def reject_first_history(agent):
+    from freehand.runtime.agent import ModelError
+    requests = []
+
+    def respond():
+        requests.append(list(agent.items))
+        if len(requests) == 1:
+            raise ModelError(400, "invalid message history")
+        return {"status": "completed", "output": [say("recovered")]}
+
+    agent.call_model = respond
+    return requests
+
+
+@pytest.mark.parametrize("reject", [True, False])
+def test_repeated_message_cuts_at_the_follow_up_after_compaction(compacted_session, reject):
+    c, _, compacted = compacted_session
+    original = json.loads((c.agent.state_dir / "transcript.last_good.json").read_text())["items"]
+    if reject:
+        requests = reject_first_history(c.agent)
+    c.send("second decision")  # identical to the one kept verbatim
+    c.worker.join(5)
+    assert not c.busy
+    if reject:
+        assert len(requests) == 2 and requests[1][:len(original)] == original
+    expected = original if reject else compacted
+    assert transcript(c.branch(2)) == expected
+    assert c.rewind(3, "conversation")["conversation"]
+    assert transcript(c.dir) == expected
+
+
+@pytest.mark.parametrize("interface", ["terminal", "web"])
+def test_full_fork_recovers_rejected_compaction_independently(compacted_session, interface):
+    from freehand.runtime.agent import Agent
+    c, _, compacted = compacted_session
+    original = json.loads((c.agent.state_dir / "transcript.last_good.json").read_text())["items"]
+    branch = session.fork(c.dir) if interface == "terminal" else c.branch(2)
+    child = Agent(branch)
+    assert child.start() and child.items == compacted
+    requests = reject_first_history(child)
+    assert child.submit("on the fork") == ("replied", "recovered")
+    assert len(requests) == 2 and requests[1][:len(original)] == original
+    assert str(requests[1]).count("on the fork") == 1
+    assert transcript(c.dir) == compacted
+    assert json.loads((c.agent.state_dir / "transcript.last_good.json").read_text())["items"] == original

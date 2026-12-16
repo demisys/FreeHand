@@ -12,7 +12,6 @@ import codecs
 import functools
 import json
 import os
-import shutil
 import threading
 import time
 import uuid
@@ -254,8 +253,7 @@ class Controller:
         self.agent.observer = self.observe
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, cwd)
-        resumed = bool(self.agent.start())
-        self.fresh = not resumed or not self.agent.items
+        self.agent.start()
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or cwd))
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
         self.lock = threading.RLock()
@@ -464,7 +462,6 @@ class Controller:
                 self.elsewhere = now
                 if not now:
                     self.agent.sync()
-                    self.fresh = self.fresh and not self.agent.items
                 asks = [e for e in shown if e["type"] == "user" and not e.get("queued")]
                 self.elsewhere_since = ((asks[-1].get("at") if asks else None) or time.time()) if now else None
                 self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
@@ -760,10 +757,9 @@ class Controller:
         for _, data in images:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        if self.fresh:
+        if not self.agent.has_user_turn:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
             text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
-            self.fresh = False
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
         self.mcp_refresh = None
@@ -1013,6 +1009,13 @@ class Controller:
         """Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
         message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
         restores them). The notes to the model are the terminal interface's."""
+        try:
+            with self.agent.between_turns():
+                return self._rewind(n, what, force)
+        except SessionBusy as exc:
+            raise SessionInUse(str(exc)) from None
+
+    def _rewind(self, n: int, what: str, force: bool) -> dict[str, Any]:
         shown = self.asked()
         if not 0 <= n < len(shown) or what not in ("conversation", "code", "both"):
             raise ControlError("There is no such message to go back to.")
@@ -1057,7 +1060,6 @@ class Controller:
                 session.rewind_conversation(self.agent, record, prefix, n)
                 self.mine()
             self.save_messages(records[:max(n - offset, 0)])
-            self.fresh = self.fresh or not prefix
             if not code and changes:
                 self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "
                                         f"the files kept the changes made after it: {listing}.")
@@ -1096,45 +1098,16 @@ class Controller:
             raise ControlError("There is no such reply to branch from.")
         records = self.messages()
         offset = len(shown) - len(records)                 # records line up with the newest messages
-        items, kept = list(self.agent.items), records[:max(n + 1 - offset, 0)]
-        if n + 1 < len(shown):                             # a reply before the last: cut before the next message
-            nxt = n + 1
-            record = records[nxt - offset] if 0 <= nxt - offset < len(records) else None
-            prefix = ui.rewind_prefix(self.agent, record, shown, nxt)
-            if prefix is None:
-                raise ControlError("A context edit took the next message out of the transcript, so the conversation "
-                                   "cannot be cut after this reply.")
-            items = prefix
-        d = session.create(self.cwd, interactive=True, project=session.project_path(session.info(self.dir)) is not None)
-        for name in ("config.json", "prompt.md", "snapshots.json"):
-            if (self.dir / name).exists():
-                shutil.copy2(self.dir / name, d / name)
-        for name in ("images", "snapshots.git"):
-            if (self.dir / name).is_dir():
-                shutil.copytree(self.dir / name, d / name)
-        (d / "log").mkdir(exist_ok=True)
-        journal = self.dir / "log" / "journal.jsonl"
-        if journal.exists():
-            shutil.copy2(journal, d / "log" / "journal.jsonl")
-        if n + 1 < len(shown):                             # what came after, taken back as a rewind takes it back
-            with open(d / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
-                f.write(json.dumps({"ts": round(time.time(), 3), "turn": self.agent.meta.get("turn", 0),
-                                    "kind": "rewind", "users": n + 1}) + "\n")
-        session._atomic_write_json(d / "messages.json", kept)
-        (d / ".state").mkdir(exist_ok=True)
-        meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
-        if n + 1 < len(shown):
-            session.rewind_state(meta, record)
-        session._atomic_write_json(d / ".state" / "meta.json", meta)
-        copy = Agent(d)                                    # writes the transcript with its hash and last good copy
-        copy.log_to_stderr = False
-        copy.start()
-        copy.items = items
-        copy.save_transcript()
-        copy.save_meta()
-        title = session.info(self.dir).get("title") or "Untitled"
-        session.set_title(d, title if title.endswith("(branch)") else f"{title} (branch)")
-        return d
+        nxt = n + 1
+        kept = records[:max(nxt - offset, 0)]
+        if nxt == len(shown):
+            return session.fork(self.dir, items=self.agent.items, messages=kept)
+        record = records[nxt - offset] if 0 <= nxt - offset < len(records) else None
+        prefix = ui.rewind_prefix(self.agent, record, shown, nxt)
+        if prefix is None:
+            raise ControlError("A context edit took the next message out of the transcript, so the conversation "
+                               "cannot be cut after this reply.")
+        return session.fork(self.dir, items=prefix, messages=kept, rewind_users=nxt, rewind_record=record)
 
     IMAGE_FILE_MAX = 20_000_000
 
@@ -1203,7 +1176,7 @@ class Controller:
             if route and route["provider"] != self.agent.provider.name:
                 try:                                 # e.g. GPT -> Claude through one gateway: another transcript format
                     self.agent.switch_api(value, **route)
-                except ValueError as exc:
+                except (ValueError, SessionBusy) as exc:
                     raise ControlError(str(exc)) from None
                 changes.update(route)
             changes.update(session.model_changes(self.agent.cfg, value))

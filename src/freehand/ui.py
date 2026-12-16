@@ -321,7 +321,7 @@ def rewind_prefix(agent: Agent, record: dict[str, Any] | None, shown: list[dict[
     snippet = message["text"].strip()[:200]
     found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)]
     if record is not None:
-        at = int(record.get("items") or 0)
+        at = int(record.get("items") or 0) + message.get("checkpoint_shift", 0)
         if any(at <= i <= at + 2 for i in found):
             return items[:at]
     if "archive" in message or not found:
@@ -1397,7 +1397,6 @@ class Interactive:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
-        self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
@@ -2066,9 +2065,8 @@ class Interactive:
         for _, data in images or []:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        if self.fresh:
+        if not self.agent.has_user_turn:
             text = session.context_block(self.cwd, project=self.trusted()) + text
-            self.fresh = False
         t0 = time.time()
 
         def stopped() -> None:
@@ -2206,6 +2204,13 @@ class Interactive:
         """Esc Esc: rewind to before one of your messages, with the conversation, the files or
         both; the message goes back into the input."""
         self._wait_snapshot()
+        try:
+            with self.agent.between_turns():
+                self._rewind()
+        except SessionBusy as exc:
+            self.say(str(exc), "err")
+
+    def _rewind(self) -> None:
         shown = export.turn_messages(self.dir)
         if not shown:
             self.say("Nothing to rewind yet.", "dim")
@@ -2266,7 +2271,6 @@ class Interactive:
         if "conversation" in what and prefix is not None:
             session.rewind_conversation(self.agent, record, prefix, pick)
             self.save_messages(records[:max(pick - offset, 0)])
-            self.fresh = self.fresh or not prefix
             self.context_estimate = None
             if "code" not in what and changes:
                 self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "
@@ -2509,7 +2513,7 @@ class Interactive:
                 had_items = bool(self.agent.items)
                 try:                                     # e.g. GPT -> Claude: the transcript changes format
                     self.agent.switch_api(arg, **route)
-                except ValueError as exc:
+                except (ValueError, SessionBusy) as exc:
                     self.say(str(exc), "err")
                     arg = ""
                 else:
