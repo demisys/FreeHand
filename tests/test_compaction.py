@@ -420,3 +420,82 @@ def test_fallback_summarizes_once_on_overflow_then_retries(tmp_path):
     assert a.run_turn(interactive=True) == ("replied", "finished")
     assert seen == [False, True, False]
 
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+def test_manual_compaction_retains_model_selected_groups_and_prompt_prefix(tmp_path, provider):
+    plan = json.dumps({"summary": "The build failed. Retry after fixing imports.", "keep": [2, 4]})
+    if provider == providers.RESPONSES:
+        server = FakeResponses([[say(plan)], [say("resumed")]])
+    elif provider == providers.CHAT:
+        server = FakeChat([{"content": plan}, {"content": "resumed"}])
+    else:
+        server = FakeAnthropic([[anthropic_text(plan)], [anthropic_text("resumed")]])
+    try:
+        a, _ = agent(tmp_path, server.url, provider, compaction={"enabled": False}, parallel_tool_calls=False)
+        items = [user("build " + "x" * 12000), call("bash", 1, command="make"),
+                 {"type": "function_call_output", "call_id": "call_bash_1", "output": "missing import"},
+                 user("details " + "y" * 6000), say("I have a fix.")]
+        original = providers.convert(items, providers.RESPONSES, provider)
+        a.items = copy.deepcopy(original)
+        a.save_transcript()
+        events = []
+        a.observer = lambda kind, data: events.append((kind, data))
+        assert a.compact("keep the diagnostic")
+        assert len(server.requests) == 1
+        body = server.requests[0]
+        messages = body.get("input", body.get("messages"))
+        assert "keep the diagnostic" in str(messages[-1])
+        assert "missing import" in str(messages[:-1]) and body["tools"]
+        assert "x" * 1000 not in str(messages[-1])
+        assert not [d for k, d in events if k == "stream"]
+        assert [d["reason"] for k, d in events if k == "compaction"] == ["manual"]
+        assert a.meta["model_calls"] == 1 and not a.meta["tool_calls"]
+        assert c.text(a.items[0]["content"]) == c.PREFIX + "The build failed. Retry after fixing imports." + c.SUFFIX
+        assert a.items[1:] == [*original[1:3], original[-1]]
+        assert transcript(a.h) == a.items and not a.provider.open_calls(a.items)
+        assert json.loads(next(a.out_dir.glob("compaction-*.json")).read_text())["items"] == original
+        estimate, a.context_est = a.context_est, None
+        assert a.load_state() and estimate and a.context_est == estimate
+        assert a.submit("resume") == ("replied", "resumed")
+        follow_up = server.requests[1]
+        for key in ("tools", "instructions", "system", "parallel_tool_calls", "tool_choice"):
+            assert body.get(key) == follow_up.get(key)
+        assert "keep the diagnostic" not in str(follow_up) and "missing import" in str(follow_up)
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("reply", ["not a plan", '{"summary":"", "keep":[]}', '{"summary":"ok", "keep":[true]}',
+                                   '{"summary":"ok", "keep":[99]}', '{"summary":"ok", "keep":[1,2,3]}', None])
+def test_manual_compaction_fails_closed(tmp_path, reply):
+    a, _ = agent(tmp_path)
+    original = copy.deepcopy(a.items)
+    output = say(reply) if reply else call("bash", 1, command="false")
+    a.call_model = lambda: {"status": "completed", "output": [output]}
+    assert not a.compact()
+    assert transcript(a.h) == a.items == original
+    assert not a.meta["tool_calls"] and not list(a.out_dir.glob("compaction-*.json"))
+
+
+def test_manual_compaction_skips_empty_and_over_budget_sessions(tmp_path):
+    a, _ = agent(tmp_path, max_cost_usd=1)
+    a.call_model = lambda: pytest.fail("unexpected model call")
+    a.meta["cost_usd"] = 1
+    assert not a.compact()
+    a.items = []
+    a.save_transcript()
+    a.meta["cost_usd"] = 0
+    assert not a.compact()
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_manual_compaction_needs_space_for_the_request(tmp_path, measured):
+    a, _ = agent(tmp_path, compaction={"enabled": False})
+    original = copy.deepcopy(a.items)
+    a.call_model = lambda: pytest.fail("unexpected model call")
+    if measured:
+        a.meta["last_context_tokens"] = 100_000
+    a.cfg["context_window"] = (a.meta["last_context_tokens"] or c.context_tokens(a)) + 1000
+    assert not a.compact()
+    assert a.items == transcript(a.h) == original
+    assert not a._compacting and not list(a.out_dir.glob("compaction-*.json"))

@@ -458,3 +458,18 @@ def test_the_terminal_names_a_session_after_its_first_exchange(tmp_path, monkeyp
     finally:
         srv.close()
     assert len(srv.requests) == 2
+
+
+def test_repl_compact_with_focus_does_not_create_a_turn(tmp_path):
+    srv = FakeResponses([[say("initial answer")], [say('{"summary":"Keep this decision.","keep":[]}')]])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        drv.turn("make a decision")
+        drv.turn("/compact preserve my decision")
+        drv.quit()
+        assert "Context compacted" in drv.out and "Keep this decision." not in drv.out
+        assert "preserve my decision" in str(srv.requests[1]["input"][-1])
+        assert len(drv.app.messages()) == 1
+    finally:
+        srv.close()

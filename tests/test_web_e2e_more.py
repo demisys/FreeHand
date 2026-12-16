@@ -799,3 +799,22 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         assert not page.exceptions, f"JS exceptions: {page.exceptions}"
     finally:
         stop(httpd, srv)
+
+
+def test_slash_compact_takes_optional_focus_and_preserves_visible_messages(tmp_path, page):
+    srv = FakeResponses([[say("the original answer")], [say('{"summary":"The outcome.","keep":[]}')]])
+    httpd, _ = serve(tmp_path, srv.url, page)
+    try:
+        send(page, "a long conversation")
+        page.wait_for("!view.busy && $('log').innerText.includes('the original answer')")
+        _type(page, "/compa")
+        page.wait_for("[...document.querySelectorAll('#popup .k')].some(k => k.textContent === '/compact')")
+        _press(page, "Enter", 13)
+        assert page.eval("$('input').value") == "/compact "
+        send(page, "keep the outcome")
+        page.wait_for("!view.busy && $('log').innerText.includes('Context compacted:')")
+        assert page.eval("$('log').innerText.includes('the original answer')")
+        assert "keep the outcome" in str(srv.requests[1]["input"][-1])
+        assert not page.exceptions, page.exceptions
+    finally:
+        stop(httpd, srv)

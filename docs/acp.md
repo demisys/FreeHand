@@ -89,6 +89,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
+- `/compact`: `initialize` advertises `_meta.compaction.supported: true` and `available_commands_update` lists
+  `compact` on new and loaded sessions. Send a text-only `session/prompt` with `/compact` or `/compact keep the
+  test results` between turns. The reply reports the size change, not the summary. `session/load` still replays the
+  original messages. See [manual compaction](config.md#optional-context-compaction).
 - `_session/steering` (extension): when `initialize` returns `_meta.steering.supported: true`, send `sessionId`
   and the same `prompt` blocks to add input without interrupting a running tool. With `acknowledgesDelivery: true`,
   the request stays open until the input joins the conversation (`outcome: "injected"`) or the prompt ends without

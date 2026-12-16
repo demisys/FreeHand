@@ -256,6 +256,15 @@ A model may return nothing when no natural follow-up is implied; suggestions are
 
 Context remains model-managed by default: Freehand does not summarize or remove history on a schedule. The one
 exception is a last-resort fallback, described below, for a context that would no longer fit the model's window.
+
+To compact just once between turns, use `/compact` in the terminal, browser, desktop app or an ACP chat. You can
+add a focus, for example `/compact keep the failing test, decisions and remaining work`. This makes a billable
+request to the current model, with the conversation's normal prompt prefix so a provider can reuse its cache.
+The model chooses which messages and tool exchanges to keep verbatim, summarizes other useful details and can
+omit obsolete ones. Freehand runs no tools, archives the original transcript and only applies a valid, shorter
+result. Your visible chat history stays intact. The request itself needs room in the context window, so use it
+before the window fills. It does not enable automatic summaries or require them to be enabled.
+
 To opt into rolling automatic summaries, use **Settings → Context** in the browser or desktop app, or add this
 object to `~/.freehand/config.json` for new sessions:
 

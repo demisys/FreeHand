@@ -37,13 +37,14 @@ SPLIT_FORMAT = ("Summarize the beginning of this user task so the retained later
 class SummaryRequest:
     """Isolate the request input while sharing cancellation, transports and accounting with the real agent."""
 
-    def __init__(self, agent: Any) -> None:
+    def __init__(self, agent: Any, *, manual: bool = False) -> None:
         object.__setattr__(self, "agent", agent)
         object.__setattr__(self, "cfg", dict(agent.cfg))
         object.__setattr__(self, "items", [])
-        object.__setattr__(self, "prompt", SYSTEM)
-        object.__setattr__(self, "tools", [])
-        object.__setattr__(self, "request_ends", [])
+        # Manual edits use the live prefix for cache reuse. No tool call is executed from a summary response.
+        object.__setattr__(self, "prompt", agent.prompt if manual else SYSTEM)
+        object.__setattr__(self, "tools", agent.tools if manual else [])
+        object.__setattr__(self, "request_ends", agent.request_ends.copy() if manual else [])
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.agent, name)
@@ -172,10 +173,8 @@ def user_start(item: dict[str, Any]) -> bool:
             and not text(item.get("content")).startswith(("[harness]", PREFIX)))
 
 
-def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | None:
-    previous = text(items[0].get("content")) if items else ""
-    start = int(previous.startswith(PREFIX) and previous.endswith(SUFFIX))
-    previous = previous[len(PREFIX):-len(SUFFIX)] if start else ""
+def boundaries(items: list[dict[str, Any]], start: int = 0) -> list[int]:
+    """Safe places to cut, without separating a call from any of its results."""
     pending: set[str] = set()
     valid = []
     for i, item in enumerate(items):
@@ -189,8 +188,43 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
             valid.append(i)
         pending.update(calls)
         pending.difference_update(results)
-    if pending:
-        return None
+    return [] if pending else valid
+
+
+def manual_prompt(items: list[dict[str, Any]], starts: list[int], provider: Any, focus: str) -> str:
+    # Append a short index, not a second copy of the conversation. The original prefix can stay cached.
+    index = []
+    for n, (start, end) in enumerate(zip(starts, starts[1:] + [len(items)]), 1):
+        preview = serialize(items[start:end], provider)[:100]
+        index.append(f"{n} {' '.join(preview.split())}")
+    return ("Compact this conversation for your next turn. Do not continue the task or call tools. "
+            "Decide what to discard, what to summarize and what to keep verbatim. Preserve the person's goals, "
+            "instructions, decisions, progress, unresolved questions and details needed to resume. "
+            "Below are the numbered groups of the conversation, identified by their opening words. "
+            "Tool calls and their results stay together. Return only a JSON object with two fields: "
+            '"keep" (an array of group numbers to retain verbatim in their original order, possibly empty) and '
+            '"summary" (a nonempty string covering what still matters from all other groups).\n'
+            + "\n".join(index) + ("\nAdditional focus from the person: " + focus if focus else ""))
+
+
+def manual_edit(items: list[dict[str, Any]], starts: list[int], reply: str) -> tuple[str, list[dict[str, Any]]]:
+    plan = json.loads(reply)
+    if not isinstance(plan, dict) or set(plan) != {"keep", "summary"}:
+        raise ValueError("the model did not return a compaction plan")
+    keep, summary = plan["keep"], plan["summary"]
+    if (not isinstance(summary, str) or not summary.strip() or not isinstance(keep, list)
+            or any(type(n) is not int or not 1 <= n <= len(starts) for n in keep)):
+        raise ValueError("invalid summary or group numbers")
+    ends = starts[1:] + [len(items)]
+    kept = [item for n in sorted(set(keep)) for item in items[starts[n - 1]:ends[n - 1]]]
+    return summary.strip(), kept
+
+
+def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | None:
+    previous = text(items[0].get("content")) if items else ""
+    start = int(previous.startswith(PREFIX) and previous.endswith(SUFFIX))
+    previous = previous[len(PREFIX):-len(SUFFIX)] if start else ""
+    valid = boundaries(items, start)
     total, target = 0, len(items)
     for i in range(len(items) - 1, start - 1, -1):
         total += estimate(items[i])
@@ -209,7 +243,7 @@ def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | N
 
 def serialize(items: list[dict[str, Any]], provider: Any) -> str:
     # Conversion is only for the summary prompt. Never round-trip the retained native messages.
-    if provider.name == "openai-chat":
+    if provider.name in ("openai-chat", "copilot"):
         try:
             from .providers import chat_to_responses
         except ImportError:

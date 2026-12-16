@@ -568,7 +568,8 @@ def test_bad_json_notifications_and_large_frame(peers):
     peer.close()
 
 
-def test_cancel_while_waiting_for_model_response(peers, tmp_path):
+@pytest.mark.parametrize("compact", [False, True])
+def test_cancel_while_waiting_for_model_response(peers, tmp_path, compact):
     entered, release = threading.Event(), threading.Event()
 
     def wait(_):
@@ -576,18 +577,23 @@ def test_cancel_while_waiting_for_model_response(peers, tmp_path):
         release.wait(5)
         return [say("late")]
 
-    srv = FakeResponses([wait, [say("continued")]])
+    initial = [[say("keep this answer")]] if compact else []
+    srv = FakeResponses([*initial, wait, [say("continued")]])
     configure(srv)
     try:
         peer = peers()
         peer.initialize()
         sid = peer.new(tmp_path)
-        rid = peer.prompt(sid, "wait for model")
+        if compact:
+            peer.response(peer.prompt(sid, "original"))
+        rid = peer.prompt(sid, "/compact" if compact else "wait for model")
         assert entered.wait(3)
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
         assert peer.response(rid)["result"]["stopReason"] == "cancelled"
         release.set()
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+        if compact:
+            assert "keep this answer" in str(srv.requests[-1]["input"])
     finally:
         release.set()
         srv.close()
@@ -783,5 +789,49 @@ def test_python_cells_use_execute_events_and_keep_state_across_prompts(peers, tm
         assert [c["kind"] for c in calls] == ["execute", "execute"]
         assert calls[1]["rawInput"]["code"] == "2 * x"
         assert updates(peer, "tool_call_update")[-1]["content"][0]["content"]["text"] == "42"
+    finally:
+        srv.close()
+
+
+def test_manual_compaction_is_a_command_not_a_conversation_turn(peers, tmp_path):
+    plan = json.dumps({"keep": [], "summary": "Ready to resume the review."})
+    srv = FakeResponses([[say("original reply")], [say(plan)], [say("continued")]])
+    configure(srv)
+    try:
+        peer = peers()
+        assert peer.initialize()["_meta"]["compaction"]["supported"]
+        sid = peer.new(tmp_path)
+        assert updates(peer, "available_commands_update")[-1]["availableCommands"][0]["name"] == "compact"
+        assert peer.response(peer.prompt(sid, "review " + "x" * 8000))["result"]["stopReason"] == "end_turn"
+        peer.seen.clear()
+        result = peer.response(peer.prompt(sid, "/compact keep the review decisions"))
+        assert result["result"]["stopReason"] == "end_turn"
+        receipt = "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
+        assert receipt.startswith("Context compacted:") and "Ready to resume" not in receipt
+        assert "keep the review decisions" in str(srv.requests[1]["input"][-1])
+        peer.seen.clear()
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert len(updates(peer, "user_message_chunk")) == 1
+        assert updates(peer, "agent_message_chunk")[0]["content"]["text"] == "original reply"
+        assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+        resumed = str(srv.requests[2]["input"])
+        assert "Ready to resume" in resumed and "original reply" not in resumed and "/compact" not in resumed
+    finally:
+        srv.close()
+
+
+def test_manual_compaction_rejects_attachments_and_never_runs_tools(peers, tmp_path):
+    srv = FakeResponses([[say("done")], [call("bash", 1, command="touch should-not-exist")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        peer.response(peer.prompt(sid, "original"))
+        blocks = [{"type": "text", "text": "/compact"}, {"type": "resource_link", "name": "file", "uri": "file:/x"}]
+        reply = peer.response(peer.send("session/prompt", {"sessionId": sid, "prompt": blocks}))
+        assert reply["error"]["code"] == -32602
+        assert "error" in peer.response(peer.prompt(sid, "/compact"))
+        assert len(srv.requests) == 2 and not (tmp_path / "should-not-exist").exists()
     finally:
         srv.close()

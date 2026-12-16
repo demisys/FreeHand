@@ -260,6 +260,7 @@ class Controller:
         self.listeners: list[Callable[[dict[str, Any]], Any]] = []
         self.lock = threading.RLock()
         self.busy = False
+        self.compacting = False
         self.stopping = False
         self._interrupted_event: dict[str, Any] | None = None
         self.worker: threading.Thread | None = None
@@ -360,7 +361,7 @@ class Controller:
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
-                "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
+                "context_tokens": ui.context_tokens(self.agent), "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
@@ -503,7 +504,8 @@ class Controller:
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
-            self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
+            self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state(),
+                       "manual": self.compacting, "success": kind == "compaction"})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
         elif kind == "delivered":
@@ -570,18 +572,24 @@ class Controller:
         if problem:
             raise AuthenticationRequired(problem)
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
-        """Start a turn, steer the running one, or defer a separate turn until it finishes.
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer", *,
+             compact: bool = False) -> str:
+        """Start an idle compaction, or send, steer or queue a message.
         Returns "started" or "queued". Raises AuthenticationRequired when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
             raise ControlError("Message mode must be steer or queue.")
         text = text.strip()
-        if not text and not images:
+        if compact and images:
+            raise ControlError("/compact does not accept attachments.")
+        if not text and not images and not compact:
             raise ControlError("The message is empty.")
-        text = text or "(see the image)"
+        if images and not text:
+            text = "(see the image)"
         with self.lock:
             if self.closed:
                 raise ControlError("This session is closed.")
+            if self.busy and (compact or self.compacting):
+                raise ControlError("Wait until the current operation finishes.")
             if self.busy:
                 parts = [image_part(data) for _, data in images or []]
                 attachments = [{"name": name, "picture": export.store_image(self.dir / ".state" / "queue", data).name}
@@ -603,8 +611,10 @@ class Controller:
             self.agent.reset_cancel()
             self.stopping = False
             self.busy = True
+            self.compacting = compact
             self.asked_at = time.time()
-        self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
+        if not compact:
+            self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
@@ -661,6 +671,14 @@ class Controller:
 
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
         try:
+            if self.compacting:
+                try:
+                    self.agent.compact(text, clear_cancel=False)
+                except (Cancelled, KeyboardInterrupt):
+                    self.observe("compaction_failed", {"error": "interrupted"})
+                except Exception as exc:  # noqa: BLE001
+                    self.observe("compaction_failed", {"error": str(exc)})
+                return
             message: str | None = text
             while message:
                 if not self.turn(message, images):
@@ -688,6 +706,7 @@ class Controller:
             with self.lock:
                 self.mine()
                 self.busy = False
+                self.compacting = False
                 if self.closed:
                     self.agent.close_python()
                 self.stopping = False
@@ -1158,7 +1177,7 @@ class Controller:
         """The transcript the model edits, item by item, for looking at: nothing here changes it."""
         rows = [item_summary(item) for item in self.agent.items]
         total = sum(r["chars"] for r in rows) or 1
-        tokens = self.agent.meta.get("last_context_tokens") or 0
+        tokens = ui.context_tokens(self.agent)
         for r in rows:                               # the API counts tokens for the whole; an item gets its share
             r["tokens"] = round(tokens * r["chars"] / total) if tokens else round(r["chars"] / 4)
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),

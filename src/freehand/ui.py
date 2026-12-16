@@ -55,6 +55,7 @@ COMMAND_GROUPS = [
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
         "/fork": "copy this conversation into a new session and go on there (also /branch)",
+        "/compact": "ask the model to trim its context, optionally saying what to keep",
         "/context": "open the model's editable transcript in $EDITOR",
         "/thinking": "show the model's reasoning summaries (full) or leave them out",
         "/export": "save this session as a web page (or Markdown: /export notes.md)",
@@ -197,15 +198,19 @@ def status_text(agent: Agent) -> str:
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
     cost = f" · {cost_text(agent)}" if cost_text(agent) else ""
     window = cfg.get("context_window")
-    used = (f"{kfmt(m['last_context_tokens'])}/{kfmt(window)} ({100 * m['last_context_tokens'] / window:.0f}%)"
-            if window else kfmt(m["last_context_tokens"]))
+    tokens = context_tokens(agent)
+    used = f"{kfmt(tokens)}/{kfmt(window)} ({100 * tokens / window:.0f}%)" if window else kfmt(tokens)
     return (f"{cfg['model']} · {cfg.get('reasoning_effort')} · context {used} · "
             f"session in {kfmt(m['input_tokens'])}{cached} out {kfmt(m['output_tokens'])}{cost}")
 
 
+def context_tokens(agent: Agent) -> int:
+    """After a transcript edit the last request's usage describes the old context."""
+    return agent.context_est or agent.meta.get("last_context_tokens") or 0
+
+
 def context_share(agent: Agent) -> float | None:
-    """The share of the context window the last request used, or None before the first one."""
-    window, used = agent.cfg.get("context_window"), agent.meta.get("last_context_tokens") or 0
+    window, used = agent.cfg.get("context_window"), context_tokens(agent)
     return min(1.0, used / window) if window and used else None
 
 
@@ -1378,6 +1383,8 @@ class Interactive:
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
             self._said = ""                               # the call streams the whole reply again
         with self.hold_lock:
+            if kind == "compaction":
+                self.context_estimate = None
             if kind == "transcript_edit" and self.held is None and self.context_edited(data):
                 return
             if kind == "transcript_edit":                 # one stage at a time: a second edit just moves the bar
@@ -1392,10 +1399,11 @@ class Interactive:
         context (not its byte size: an image is hundreds of KB of base64 but only a couple thousand tokens). When the
         move is big enough to see it plays on the stage, and the stage's last line goes to the scrollback when it
         closes, with whatever the model printed meanwhile after it (True)."""
-        before, window, t1 = self.context_level(), self.agent.cfg.get("context_window"), data.get("tokens_after_est")
-        if before is None or not window or t1 is None:
+        window = self.agent.cfg.get("context_window")
+        t0, t1 = data.get("tokens_before"), data.get("tokens_after_est")
+        if not t0 or not window or t1 is None:
             return False
-        after = min(1.0, t1 / window)
+        before, after = min(1.0, t0 / window), min(1.0, t1 / window)
         self.context_estimate = (after, self.agent.meta.get("last_context_tokens"))
         if not play or not self.prompt or data.get("viewed") or abs(after - before) <= 0.005:
             return False
@@ -1905,7 +1913,7 @@ class Interactive:
                 for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
         return {**COMMANDS, **mine}
 
-    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
+    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None, *, compact: bool = False) -> None:
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
         self.turns_started += 1
@@ -1914,6 +1922,14 @@ class Interactive:
 
         def work() -> None:
             try:
+                if compact:
+                    try:
+                        self.agent.compact(text, clear_cancel=False)
+                    except (Cancelled, KeyboardInterrupt):
+                        self.renderer.interrupted()
+                    except Exception as exc:  # noqa: BLE001
+                        self.renderer.notice(str(exc), "err")
+                    return
                 message: str | None = text
                 attached = images or []
                 while message:
@@ -2409,7 +2425,7 @@ class Interactive:
         grid.add_column(style="dim", no_wrap=True)
         grid.add_column()
         window = cfg.get("context_window")
-        used = m["last_context_tokens"]
+        used = context_tokens(self.agent)
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
         grid.add_row("Model", f"{cfg['model']} · {cfg.get('reasoning_effort')} · {cfg.get('provider') or 'openai-responses'}")
         grid.add_row("Account", plan_text(self.agent))
@@ -2433,6 +2449,12 @@ class Interactive:
             return "quit"
         if cmd == "/undo":
             self.undo()
+        elif cmd == "/compact":
+            if session.credentials_problem(self.agent.cfg):
+                self.prefill = text
+                self.login()
+            else:
+                self.start_turn(arg, compact=True)
         elif cmd == "/help":
             self.help()
         elif cmd == "/model":

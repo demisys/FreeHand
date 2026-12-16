@@ -4132,7 +4132,11 @@ async function send(mode = "steer") {
   notice("");
   hidePopup();
   if (text.startsWith("!")) return runShell(text);
-  if (input.value.startsWith("/")) {                 // " /like this" goes to the model as it is
+  const compact = /^\/compact(?:\s|$)/.test(input.value);
+  if (compact) {
+    if (!view.session) { notice("There is no conversation to compact yet."); return; }
+    if (view.images.length || view.files.length) { notice("/compact does not accept attachments."); return; }
+  } else if (input.value.startsWith("/")) {          // " /like this" goes to the model as it is
     const ran = runCommand(text);
     if (ran === "ran") { setInput(""); grow(); return; }
     if (ran === "unknown") return;
@@ -4166,7 +4170,8 @@ async function send(mode = "steer") {
     view.sentPics = images.length ? images.map((i) => i.url) : null;
     const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
     const sentSession = view.session, sentState = view.state;
-    const { result } = await api(at("message"), body);
+    const { result } = compact ? await api(at("compact"), { focus: text.slice("/compact".length).trim() })
+                             : await api(at("message"), body);
     if (view.session !== sentSession) return;
     if (result === "queued") {
       view.sentPics = null;
@@ -4221,6 +4226,9 @@ const COMMANDS = [
   ["/diff", "what the files changed since your last message", () => showChanges()],
   ["/undo", "put the files back as they were before your last message", () => undo()],
   ["/rewind", "go back to before one of your messages", () => pickRewind()],
+  ["/compact", "ask the model to trim its context; optionally say what to keep", () => {
+    setInput("/compact "); grow(); input.focus();
+  }],
   ["/context", "look inside the model's context", () => showContext()],
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
@@ -4294,7 +4302,7 @@ async function suggest() {
                      .map((c) => ({ key: `/${c.name}`, detail: c.description, message: true }))];
     showPopup(items, (item) => {
       hidePopup();
-      if (item.message) {                             // a command that is a message: written out, for its words
+      if (item.message || item.key === "/compact") {  // written out, for its arguments
         const rest = input.value.slice(input.selectionStart).replace(/^\s+/, "");
         setInput(`${item.key} ${rest}`, item.key.length + 1);
         grow();

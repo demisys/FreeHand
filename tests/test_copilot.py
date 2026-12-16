@@ -294,6 +294,21 @@ def test_provider_real_freehand_loop_executes_bash_and_sees_edited_transcript(tm
     assert sent[0]["prompt"] == sent[1]["prompt"]
 
 
+def test_manual_compaction_uses_the_copilot_bridge(tmp_path, monkeypatch):
+    class Bridge:
+        def request(self, operation, data, **kwargs):
+            assert data["tools"] and "keep the result" in str(data["items"][-1])
+            plan = json.dumps({"summary": "The result was 42.", "keep": []})
+            return {"status": "completed", "output": {"role": "assistant", "content": plan}}
+    monkeypatch.setattr(copilot, "Bridge", Bridge)
+    h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test")
+    agent = Agent(h)
+    agent.start()
+    agent.add_user_context("Log " + "x" * 1000 + " result: 42")
+    assert agent.compact("keep the result")
+    assert "The result was 42." in str(transcript(h))
+
+
 def test_copilot_transcripts_convert_to_other_providers():
     items = [{"role": "user", "content": "hello"}]
     for target in (providers.CHAT, providers.RESPONSES, providers.ANTHROPIC):

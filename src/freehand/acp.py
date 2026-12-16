@@ -104,6 +104,7 @@ class Conversation:
         self.cancel_done = threading.Event()
         self.cancel_done.set()
         self.status = "error"
+        self.compaction_error = ""
         self.not_sent = False               # the turn ended before the prompt was recorded
         self.thought_state: Literal["streaming", "ended"] | None = None
         self.tool: str | None = None
@@ -175,6 +176,12 @@ class Conversation:
                 receipt = self.steers.pop(event.get("queue_id"), None)
                 if receipt:
                     receipt("injected")
+            elif kind == "compaction" and event.get("manual"):
+                self.status = "replied" if event["success"] else "compaction_failed"
+                if event["success"]:
+                    self.text("agent_message_chunk", event["note"])
+                else:
+                    self.compaction_error = event["note"]
             elif kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind == "block_end" and self.thought_state == "streaming":
@@ -202,6 +209,9 @@ class Conversation:
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
         text, images = content(blocks)
+        compact = re.match(r"^/compact(?:\s|$)", text)
+        if compact and any(block["type"] != "text" for block in blocks):
+            raise RpcError(-32602, "/compact does not accept attachments.")
         with self.lock:
             if self.active:
                 raise RpcError(SESSION_IN_USE, "A prompt is already running in this session.")
@@ -209,7 +219,10 @@ class Conversation:
             self.thought_state = None
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
         try:
-            self.ctl.send(text, images)
+            if compact:
+                self.ctl.send(text[compact.end():], compact=True)
+            else:
+                self.ctl.send(text, images)
         except Exception:
             self.active = False
             raise
@@ -230,6 +243,8 @@ class Conversation:
                         reply = {"error": {"code": SESSION_IN_USE, "message": PROMPT_NOT_SENT}}
                     elif self.cancelled or self.status == "interrupted":
                         reply = {"result": {"stopReason": "cancelled"}}
+                    elif self.status == "compaction_failed":
+                        reply = {"error": {"code": -32603, "message": self.compaction_error}}
                     elif self.status in reasons:
                         reply = {"result": {"stopReason": reasons[self.status]}}
                     else:
@@ -372,7 +387,8 @@ class Server:
             self.is_orca = isinstance(client, dict) and client.get("name") == "orca"
             self.initialized = True
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
-                    "_meta": {"steering": {"supported": True, "acknowledgesDelivery": True}},
+                    "_meta": {"steering": {"supported": True, "acknowledgesDelivery": True},
+                              "compaction": {"supported": True}},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
                                           "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
@@ -440,6 +456,9 @@ class Server:
             conv = Conversation(ctl, broker, self.write)
             if load:
                 conv.replay()
+            conv.update(sessionUpdate="available_commands_update", availableCommands=[{
+                "name": "compact", "description": "Ask the model to trim its context for the next turn",
+                "input": {"hint": "Optional instructions about what to keep"}}])
             result = conv.config_options()
             self.sessions[directory.name] = conv
         except Exception:

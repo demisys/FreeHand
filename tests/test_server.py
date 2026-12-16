@@ -1358,3 +1358,23 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
     assert [e["queue_id"] for e in seen if e["type"] == "user"] == ids
     assert c.state()["queued_messages"] == []
     assert not c.queued and not c.deferred
+
+
+def test_manual_compaction_is_not_a_message_or_automatic_summary(tmp_path, client):
+    srv = FakeResponses([[say("initial answer")], [say('{"summary":"Status: done.","keep":[]}')]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        _, made = client.request("/api/sessions", {})
+        sid, seen = made["id"], []
+        client.events(sid, seen)
+        assert client.request(f"/api/sessions/{sid}/message", {"text": "a task"})[0] == 200
+        wait_until(lambda: seen[-1]["type"] == "idle")
+        assert client.request(f"/api/sessions/{sid}/compact", {"focus": "keep the status"})[0] == 200
+        wait_until(lambda: len([e for e in seen if e["type"] == "idle"]) == 2)
+        assert [e["text"] for e in seen if e["type"] == "user"] == ["a task"]
+        assert "keep the status" in str(srv.requests[1]["input"][-1])
+        assert seen[-2]["type"] == "compaction" and seen[-2]["note"].startswith("Context compacted:")
+        assert f"~{seen[-1]['state']['context_tokens']:,} tokens" in seen[-2]["note"]
+    finally:
+        srv.close()

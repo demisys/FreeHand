@@ -74,6 +74,7 @@ def test_a_context_edit_plays_the_slam_and_the_bar_shows_the_estimate(tmp_path):
                                      played.append((a, b, note, on_done))})()
     edit = {"when": "mid-turn", "before": 60, "after": 20, "bytes_before": 200_000, "bytes_after": 40_000,
             "tokens_before": 7_800, "tokens_after_est": 1_560}
+    app.agent.context_est = edit["tokens_after_est"]
     app.observe("transcript_edit", edit)
     assert len(played) == 1 and played[0][0] == 0.78 and abs(played[0][1] - 0.156) < 1e-9
     assert played[0][2] == "7.8K → ≈1.6K tokens (-80%)"
@@ -85,6 +86,7 @@ def test_a_context_edit_plays_the_slam_and_the_bar_shows_the_estimate(tmp_path):
     assert printed == ["transcript_edit", "stream"] and app.held is None
     head, level, tail = app.footer_parts()
     assert head.endswith(" high") and abs(level - 0.156) < 1e-9
+    app.agent.context_est = None
     app.agent.meta["last_context_tokens"] = 2_000                                    # the next request's real usage
     assert app.context_level() == 0.2
 

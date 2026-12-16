@@ -1072,6 +1072,7 @@ class Agent:
 
     def save_transcript(self, good: bool = True) -> None:
         self.meta["transcript_edit_pending"] = self.edited_pending
+        self.meta["transcript_edit_tokens"] = self.context_est if self.edited_pending else None
         raw = write_json(self.h / "transcript.json", {"items": self.items})
         self.saved_bytes = len(raw)
         self.transcript_sha = sha(raw)
@@ -1142,7 +1143,6 @@ class Agent:
         except FileNotFoundError:
             return False
         self.load_state()
-        self.context_est = None
         return True
 
     def save_meta(self) -> None:
@@ -1157,6 +1157,7 @@ class Agent:
             return False
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
+        self.context_est = meta.get("transcript_edit_tokens") if self.edited_pending else None
         self.trim_model = None
         p = self.h / "transcript.json"
         if p.exists():
@@ -1487,41 +1488,66 @@ class Agent:
         self.journal(kind, **fields)
         self.observe(kind, **fields)
 
-    def compact_context(self, *, force: bool = False) -> bool:
+    def compact(self, focus: str = "", *, clear_cancel: bool = True) -> bool:
+        """An explicit, between-turn edit, not a user message or a continuation of the task."""
+        with self._session_lock():
+            self.sync()
+            if clear_cancel:
+                self.reset_cancel()
+            self._check_cancel()
+            self.load_transcript_if_edited(when="between turns")
+            limit = self.cfg.get("max_cost_usd")
+            if limit and self.meta["cost_usd"] >= float(limit):
+                self.compaction_event("compaction_failed", error=f"max_cost_usd={limit} reached")
+                return False
+            return self.compact_context(focus=focus)
+
+    def compact_context(self, *, force: bool = False, focus: str | None = None) -> bool:
         opts = _compaction.settings(self.cfg)
         before = _compaction.context_tokens(self)
-        # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
-        # model that keeps its own context short never gets there. The person's start point is for opting in.
-        limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
-        if not force and (limit is None or before <= limit):
-            return False
-        prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
-        if prepared is None:
-            return False
+        manual = focus is not None
+        if focus is not None:
+            starts = _compaction.boundaries(self.items)
+            if not starts:
+                self.compaction_event("compaction_failed", error="no complete messages to compact")
+                return False
+            # Without rolling summaries there may be no usage checkpoint; don't ignore measured input.
+            before = max(before, self.context_est or self.meta["last_context_tokens"])
+            reason = "manual"
+            tasks = [(_compaction.manual_prompt(self.items, starts, self.provider, focus), False)]
+        else:
+            # With rolling summaries off, only the last-resort window edge applies.
+            limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
+            if not force and (limit is None or before <= limit):
+                return False
+            prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
+            if prepared is None:
+                return False
+            reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
+            kept = prepared["kept"]
+            tasks = []
+            if prepared["history"] or prepared["previous"]:
+                tasks.append((_compaction.prompt(prepared["history"], self.provider, prepared["previous"]), False))
+            if prepared["prefix"]:
+                tasks.append((_compaction.prompt(prepared["prefix"], self.provider, split=True), True))
         self._check_cancel()
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
-        reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
         self.observe("compaction_start", tokens_before=before, reason=reason)
         summary = ""
         try:
             self._compacting = True
-            request = self._summary_request = _compaction.SummaryRequest(self)
+            request = self._summary_request = _compaction.SummaryRequest(self, manual=manual)
             parts = []
-            tasks = [(prepared["history"], prepared["previous"], False)]
-            if prepared["prefix"]:
-                tasks.append((prepared["prefix"], "", True))
-            for messages, previous, split in tasks:
-                if not messages and not previous:
-                    continue
-                content = _compaction.prompt(messages, self.provider, previous, split)
-                request.items = [self.provider.user([{"type": "input_text", "text": content}])]
+            for content, split in tasks:
+                question = self.provider.user([{"type": "input_text", "text": content}])
+                request.items = [*original, question] if manual else [question]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
                 window = original_cfg.get("context_window")
                 if window:
-                    cap = min(cap, int(window) - _compaction.estimate(request.items)
-                              - _compaction.estimate(request.prompt) - 1024)
+                    prefix = before if manual else _compaction.estimate(request.prompt)
+                    cap = min(cap, int(window) - prefix - _compaction.estimate(question) - 1024)
                 if cap < 256:
                     raise ValueError("not enough context space to generate a summary")
                 extra = dict(original_cfg.get("request_extra") or {})
@@ -1529,8 +1555,11 @@ class Agent:
                             "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens",
                             "response_format", "text"):
                     extra.pop(key, None)
-                request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
-                               "parallel_tool_calls": True, "request_extra": extra}
+                request.cfg = {**original_cfg, "mid_turn_steering": "off", "request_extra": extra}
+                if self.provider.name != _providers.COPILOT:
+                    request.cfg["max_output_tokens"] = cap
+                if not manual:
+                    request.cfg["parallel_tool_calls"] = True
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
@@ -1543,6 +1572,8 @@ class Agent:
                     raise ValueError("the summary was empty, incomplete, refused, or contained tool calls")
                 parts.append(("## Current Task (Early Messages)\n" if split else "") + reply.strip())
             summary = "\n\n".join(parts)
+            if manual:
+                summary, kept = _compaction.manual_edit(original, starts, summary)
         except Cancelled:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
@@ -1557,7 +1588,7 @@ class Agent:
             self.save_meta()
         self._check_cancel()
         replacement = [self.provider.user([{"type": "input_text", "text":
-                                           _compaction.PREFIX + summary + _compaction.SUFFIX}]), *prepared["kept"]]
+                                           _compaction.PREFIX + summary + _compaction.SUFFIX}]), *kept]
         if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
@@ -1579,7 +1610,7 @@ class Agent:
         self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
+                              reason=reason, fallback=not manual and not opts["enabled"])
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
