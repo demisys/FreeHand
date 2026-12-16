@@ -294,7 +294,9 @@ def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers,
 
         assert hello["_meta"]["steering"] == {"supported": True, "acknowledgesDelivery": True}
         review = peer.send_steer(sid, "Review complete")
-        follow_up = peer.send_steer(sid, "/verify-fix Check this too")
+        blocks = [{"type": "resource_link", "name": "diff", "uri": "file:///change.diff"},
+                  {"type": "text", "text": "/verify-fix Check this too"}]
+        follow_up = peer.send("_session/steering", {"sessionId": sid, "prompt": blocks})
         assert peer.response(peer.prompt(sid, "still busy"))["error"]["code"] == -32603
         assert not any(m.get("id") in (review, follow_up) for m in peer.seen)
         (tmp_path / "release").touch()
@@ -307,7 +309,7 @@ def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers,
         assert any(i["type"] == "function_call_output" and "finished" in i["output"] for i in items[:-2])
         expanded = f"Use the `verify-fix` skill: read {manual_skill} first and follow it.\n\nCheck this too"
         assert [(i["role"], i["content"][0]["text"]) for i in items[-2:]] == [
-            ("user", "Review complete"), ("user", expanded)]
+            ("user", "Review complete"), ("user", "diff: file:///change.diff\n\n" + expanded)]
     finally:
         (tmp_path / "release").touch()
         srv.close()
@@ -817,7 +819,7 @@ def test_skill_commands_are_advertised_on_new_and_load(peers, tmp_path, manual_s
 
 
 def test_explicit_skill_prompt_keeps_arguments_and_attachments(peers, tmp_path, manual_skill):
-    srv = FakeResponses([[say("Checked")], [say("Noted")], [say("Literal")]])
+    srv = FakeResponses([[say("Checked")], [say("Noted")], [say("Literal")], [say("Literal")]])
     configure(srv)
     try:
         peer = peers()
@@ -835,6 +837,33 @@ def test_explicit_skill_prompt_keeps_arguments_and_attachments(peers, tmp_path, 
         link = {"type": "resource_link", "name": "/verify-fix this", "uri": "file:///x"}
         peer.request("session/prompt", {"sessionId": sid, "prompt": [link]})
         assert srv.requests[2]["input"][-1]["content"][0]["text"] == "/verify-fix this: file:///x"
+        literal = [{"type": "text", "text": "Example:"}, {"type": "text", "text": "/verify-fix"}]
+        peer.request("session/prompt", {"sessionId": sid, "prompt": literal})
+        assert srv.requests[3]["input"][-1]["content"][0]["text"] == "Example:\n\n/verify-fix"
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("attachment, prefix", [
+    ({"type": "resource_link", "name": "change", "uri": "file:///x"}, "change: file:///x"),
+    ({"type": "resource", "resource": {"uri": "file:///x", "text": "/echo now"}}, "file:///x:\n/echo now"),
+    ({"type": "resource", "resource": {"uri": "file:///x", "blob": "YWJj"}}, "file:///x:\nabc"),
+])
+def test_command_expands_in_place_after_an_attachment(peers, tmp_path, isolated_home, attachment, prefix):
+    commands = isolated_home / "commands"
+    commands.mkdir(parents=True)
+    (commands / "echo.md").write_text("Echo $ARGUMENTS, again $ARGUMENTS.")
+    srv = FakeResponses([[say("Done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        blocks = [attachment, {"type": "text", "text": "/echo now"},
+                  {"type": "resource_link", "name": "ref", "uri": "file:///y"}, {"type": "text", "text": "later"}]
+        peer.request("session/prompt", {"sessionId": sid, "prompt": blocks})
+        sent = srv.requests[0]["input"][0]["content"][0]["text"]
+        assert sent.endswith(f"{prefix}\n\nEcho now, again now.\n\nref: file:///y\n\nlater")
     finally:
         srv.close()
 

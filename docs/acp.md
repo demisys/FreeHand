@@ -92,8 +92,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `available_commands_update`: on `session/new` and `session/load`, Freehand lists `/compact`,
   [skills and Markdown commands](usage.md#skills), `/init` and `/review`. In `session/prompt` or
   `_session/steering`, start the first text block with `/name` and optional arguments, e.g. `/release check tags`.
-  Freehand expands the command into a message and keeps attachments. Unknown names and commands preceded by a
-  space are sent literally. Skills marked `disable-model-invocation: true` are still available by name.
+  Attachments can come before or after that block. Freehand expands the command in place. Only arguments in
+  that same text block fill `$ARGUMENTS`; attachments and later text blocks are kept once, outside the template.
+  Unknown names and commands preceded by a space are sent literally. Skills marked `disable-model-invocation: true`
+  are still available by name.
 - `/compact` is reserved. `initialize` advertises `_meta.compaction.supported: true`. Send a text-only
   `session/prompt` with `/compact` or `/compact keep the test results` between turns. The reply reports the size
   change, not the summary. `session/load` still replays the original messages.

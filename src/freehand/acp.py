@@ -51,11 +51,11 @@ def session_id(params: dict[str, Any]) -> str:
     return sid
 
 
-def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]], str]:
+def content(blocks: Any) -> tuple[list[str], list[tuple[str, bytes]], int | None]:
     if not isinstance(blocks, list) or not blocks:
         raise RpcError(-32602, "prompt must be a nonempty list of content blocks.")
     texts, images = [], []
-    command_block = ""
+    first_text = None
     for block in blocks:
         if not isinstance(block, dict):
             raise RpcError(-32602, "Content blocks must be objects.")
@@ -64,9 +64,9 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]], str]:
             text = block.get("text")
             if not isinstance(text, str):
                 raise RpcError(-32602, "Text content must be a string.")
-            # Only explicit leading text can invoke a command, never a resource name or URI.
-            if not texts and text.startswith("/"):
-                command_block = text
+            # Resource labels and contents also go into texts, but only an explicit text block can invoke a command.
+            if first_text is None:
+                first_text = len(texts)
             texts.append(text)
         elif kind == "resource_link":
             texts.append(f"{string(block, 'name')}: {string(block, 'uri')}")
@@ -97,10 +97,9 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]], str]:
                 raise RpcError(-32602, "Image content requires a supported image MIME type.")
         else:
             raise RpcError(-32602, "Unsupported prompt content type.")
-    text = "\n\n".join(texts)
-    if len(images) > control.IMAGES_MAX or not (text.strip() or images):
+    if len(images) > control.IMAGES_MAX or not (images or any(t.strip() for t in texts)):
         raise RpcError(-32602, "The prompt is empty or contains too many images (maximum 8).")
-    return text, images, command_block
+    return texts, images, first_text
 
 
 # Never send a provider response, an OS error or unexpected exception text as a protocol diagnostic.
@@ -140,12 +139,12 @@ class Conversation:
                              "input": {"hint": "Optional arguments"}})
         return commands
 
-    def expand(self, text: str, command_block: str) -> str:
-        if not command_block:
-            return text
-        # A template can repeat $ARGUMENTS; attachments must only be sent once.
-        expanded = usercommands.expand(self.ctl.cwd, command_block, self.trusted(), ACP_COMMANDS)
-        return expanded + text[len(command_block):] if expanded else text
+    def expand(self, texts: list[str], first_text: int | None) -> str:
+        if first_text is not None and texts[first_text].startswith("/"):
+            # A template can repeat $ARGUMENTS; attachments and later blocks must only be sent once.
+            command = texts[first_text]
+            texts[first_text] = usercommands.expand(self.ctl.cwd, command, self.trusted(), ACP_COMMANDS) or command
+        return "\n\n".join(texts)
 
     def config_options(self) -> dict:
         with self.ctl.lock:
@@ -244,8 +243,8 @@ class Conversation:
                     self.text("agent_message_chunk", event.get("summary", ""))
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
-        text, images, command_block = content(blocks)
-        compact = re.match(r"^/compact(?:\s|$)", text)
+        texts, images, first_text = content(blocks)
+        compact = re.match(r"^/compact(?:\s|$)", texts[0] if texts else "")
         if compact and any(block["type"] != "text" for block in blocks):
             raise RpcError(-32602, "/compact does not accept attachments.")
         with self.lock:
@@ -256,9 +255,9 @@ class Conversation:
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
         try:
             if compact:
-                self.ctl.send(text[compact.end():], compact=True)
+                self.ctl.send("\n\n".join(texts)[compact.end():], compact=True)
             else:
-                self.ctl.send(self.expand(text, command_block), images)
+                self.ctl.send(self.expand(texts, first_text), images)
         except Exception:
             self.active = False
             raise
@@ -302,8 +301,8 @@ class Conversation:
         self.finished.start()
 
     def steer(self, blocks: Any, receipt: Callable[[str], None]) -> None:
-        text, images, command_block = content(blocks)
-        text = self.expand(text, command_block)
+        texts, images, first_text = content(blocks)
+        text = self.expand(texts, first_text)
         # Controller.send starts a new worker when idle. Check and enqueue under the same lock, in event order.
         with self.ctl.lock, self.lock:
             if not self.active or self.cancelled or self.status != "running" or not self.ctl.busy:
