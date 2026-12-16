@@ -499,3 +499,75 @@ def test_manual_compaction_needs_space_for_the_request(tmp_path, measured):
     assert not a.compact()
     assert a.items == transcript(a.h) == original
     assert not a._compacting and not list(a.out_dir.glob("compaction-*.json"))
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("image", [False, True])
+def test_rejected_request_after_manual_compaction_keeps_follow_ups(tmp_path, resume, image):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    original = copy.deepcopy(a.items)
+    a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
+    assert a.compact()
+    if resume:
+        a = mod.Agent(a.h)
+        assert a.start()
+    a.add_user_context("new shared output")
+    a.queue_message("also check the tests")
+    requests = []
+
+    def respond():
+        requests.append(copy.deepcopy(a.items))
+        if len(requests) == 1:
+            raise mod.ModelError(400, "unsupported image input" if image else "invalid message history")
+        return {"status": "completed", "output": [say("recovered")]}
+
+    a.call_model = respond
+    images = [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}] if image else []
+    assert a.submit("resume the review", images) == ("replied", "recovered")
+    assert len(requests) == 2
+    for items in (requests[1], transcript(a.h)):
+        texts = [c.text(i["content"]) for i in items if i.get("role") == "user"]
+        assert [t for t in texts if not t.startswith((c.PREFIX, "old user", "recent request"))] == [
+            "new shared output", "resume the review" + (providers.IMAGE_REMOVED if image else ""),
+            "also check the tests"]
+        if image:
+            assert texts[0] == c.PREFIX + "checkpoint" + c.SUFFIX
+        else:
+            assert items[:len(original)] == original
+    assert not a.edited_pending
+
+
+@pytest.mark.parametrize("operation", ["compact", "submit"])
+def test_failed_plan_counts_against_another_open_agents_budget(tmp_path, operation):
+    a, mod = agent(tmp_path, compaction={"enabled": False}, max_cost_usd=0.05)
+    other = mod.Agent(a.h)
+    assert other.start()
+    a.call_model = lambda: {"status": "completed", "output": [say("not a plan")], "usage": {"input_tokens": 6000}}
+    assert not a.compact() and a.meta["cost_usd"] == 0.06
+    assert a.transcript_sha == other.transcript_sha
+    other.call_model = lambda: pytest.fail("the failed plan already exceeded the shared budget")
+    if operation == "compact":
+        assert not other.compact()
+    else:
+        assert other.submit("try again")[0] == "stopped_max_cost"
+    for state in (other.meta, json.loads((a.state_dir / "meta.json").read_text())):
+        assert state["model_calls"] == 1 and state["input_tokens"] == 6000 and state["cost_usd"] == 0.06
+
+
+def test_recompaction_before_next_reply_does_not_orphan_pending_inputs(tmp_path):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
+    assert a.compact()
+    a.add_user_context("intervening context " + "x" * 4000)
+    assert a.compact()
+    replies = iter([False, True])
+
+    def respond():
+        if not next(replies):
+            raise mod.ModelError(400, "invalid message history")
+        assert str(a.items).count("intervening context") == 1
+        assert str(a.items).count("next request") == 1
+        return {"status": "completed", "output": [say("done")]}
+
+    a.call_model = respond
+    assert a.submit("next request") == ("replied", "done")

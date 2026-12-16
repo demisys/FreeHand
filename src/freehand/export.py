@@ -107,6 +107,21 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
     yield from out
 
 
+def turn_messages(d: Path) -> list[dict[str, Any]]:
+    """The person's turn starts, with the first archive that predates a rewrite of each message."""
+    turns = []
+    archived = 0
+    for event in timeline(d):
+        if event["kind"] == "user" and not event.get("queued"):
+            turns.append(event)
+        elif event["kind"] == "compaction" and event.get("reason") == "manual":
+            # A manual summary at the front can include turns *after* a retained message.
+            for turn in turns[archived:]:
+                turn["archive"] = event.get("archive")
+            archived = len(turns)
+    return turns
+
+
 def _timeline(d: Path) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
     known = _known_calls(d)
@@ -154,7 +169,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                    "tokens_after_est": ev.get("tokens_after_est"), "images_before": ev.get("images_before"),
                    "images_after": ev.get("images_after"), "viewed": ev.get("viewed")}
         elif kind in ("compaction", "compaction_failed"):
-            yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error", "archive")}}
+            yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error",
+                                                           "archive", "reason")}}
         elif kind == "interrupt":
             yield {"kind": "interrupt", "ts": ev.get("ts")}
         elif kind == "reasoning":

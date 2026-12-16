@@ -301,6 +301,36 @@ def user_item_text(item: Any) -> str:
     return " ".join(str(b.get("text", "")) for b in content or [] if isinstance(b, dict))
 
 
+def rewind_prefix(agent: Agent, record: dict[str, Any] | None, shown: list[dict[str, Any]],
+                  n: int) -> list[dict[str, Any]] | None:
+    """The context before this message. Never search a later summary for a matching snippet."""
+    items, message = agent.items, shown[n]
+    if "archive" in message:
+        name = Path(message.get("archive") or "").name
+        if not record or not re.fullmatch(r"compaction-\d+-[0-9a-f]{8}\.json", name):
+            return None
+        try:
+            archived = json.loads((agent.out_dir / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(archived, dict) or archived.get("provider") != agent.provider.name:
+            return None
+        items = archived.get("items")
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            return None
+    snippet = message["text"].strip()[:200]
+    found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)]
+    if record is not None:
+        at = int(record.get("items") or 0)
+        if any(at <= i <= at + 2 for i in found):
+            return items[:at]
+    if "archive" in message or not found:
+        return None
+    firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
+    nth = firsts[:n].count(firsts[n])
+    return items[:found[min(nth, len(found) - 1)]]
+
+
 def short_path(p: Path) -> str:
     home = str(Path.home())
     s = str(p)
@@ -897,8 +927,11 @@ class Renderer:
         elif kind == "tool_end":
             self.tool_end(data["name"], data["args"], str(data["result"]))
         elif kind == "compaction_start":
+            # A hidden summary streams nothing to retract; the last call's reply is already final.
+            self.call_state = self.retrying = None
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
+            self.retrying = None
             self.notice(compaction_note(data), "warn" if data.get("error") else "dim")
             self.spinner.start("thinking")
         elif kind == "transcript_edit":
@@ -2169,22 +2202,11 @@ class Interactive:
     def save_messages(self, records: list[dict[str, Any]]) -> None:
         session._atomic_write_json(self.dir / "messages.json", records)
 
-    def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
-        """Where the transcript goes back to: before the message's item (and any notes sent with it). None when the
-        message is no longer in the transcript (a context edit took it out)."""
-        items, snippet = self.agent.items, text.strip()[:200]
-        found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)]
-        if record is not None:
-            at = int(record.get("items") or 0)
-            if any(at <= i <= at + 2 for i in found):
-                return at
-        return found[min(nth, len(found) - 1)] if found else None
-
     def rewind(self) -> None:
         """Esc Esc: rewind to before one of your messages, with the conversation, the files or
         both; the message goes back into the input."""
         self._wait_snapshot()
-        shown = [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
+        shown = export.turn_messages(self.dir)
         if not shown:
             self.say("Nothing to rewind yet.", "dim")
             return
@@ -2199,7 +2221,7 @@ class Interactive:
             return
         record = records[pick - offset] if 0 <= pick - offset < len(records) else None
         text = shown[pick]["text"]
-        cut = self.cut_point(record, text, sum(1 for f in firsts[:pick] if f == firsts[pick]))
+        prefix = rewind_prefix(self.agent, record, shown, pick)
         changes: list[tuple[str, str]] = []
         if record and record.get("commit") and not self.snaps.disabled:
             try:
@@ -2208,8 +2230,8 @@ class Interactive:
                 changes = []
         files = f"{len(changes)} file{'s' * (len(changes) != 1)}"
         options = ([("Restore code and conversation", f"{files} and everything from this message on")]
-                   if changes and cut is not None else [])
-        options += [("Restore conversation", "keep the files as they are")] if cut is not None else []
+                   if changes and prefix is not None else [])
+        options += [("Restore conversation", "keep the files as they are")] if prefix is not None else []
         options += [("Restore code", f"{files}; keep the conversation")] if changes else []
         if not options:
             self.say("Nothing to restore: the files have not changed since, and a context edit took this message "
@@ -2241,14 +2263,10 @@ class Interactive:
                     changes = self.snaps.changes_since(record["commit"])
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
         listing = ", ".join(p for _, p in changes[:20]) + more
-        if "conversation" in what and cut is not None:
-            session.rewind_state(self.agent.meta, record)
-            self.agent.items = self.agent.items[:cut]
-            self.agent.save_transcript()
-            self.agent.journal("rewind", users=pick)
-            self.agent.save_meta()
+        if "conversation" in what and prefix is not None:
+            session.rewind_conversation(self.agent, record, prefix, pick)
             self.save_messages(records[:max(pick - offset, 0)])
-            self.fresh = self.fresh or cut == 0
+            self.fresh = self.fresh or not prefix
             self.context_estimate = None
             if "code" not in what and changes:
                 self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "

@@ -740,7 +740,21 @@ def close_before_restore(agent: Agent, snaps: Snapshots) -> None:
                             "Review these changes before trying again.")
 
 
+def rewind_conversation(agent: Agent, record: dict[str, Any] | None, prefix: list[dict[str, Any]], users: int) -> None:
+    rewind_state(agent.meta, record)
+    agent.items = prefix
+    agent.request_ends = []
+    agent.context_est = agent.trim_model = None
+    # The next rejected request must not restore anything from the abandoned future.
+    agent.edited_pending = False
+    agent.save_transcript()
+    agent.journal("rewind", users=users)
+    agent.save_meta()
+
+
 def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None) -> None:
+    meta["transcript_edit_pending"] = False
+    meta.pop("compaction_usage", None)
     if "python_state" in meta:
         meta["python_state"] = bool(record and record.get("python_state"))
 

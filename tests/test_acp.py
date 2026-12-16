@@ -831,7 +831,90 @@ def test_manual_compaction_rejects_attachments_and_never_runs_tools(peers, tmp_p
         blocks = [{"type": "text", "text": "/compact"}, {"type": "resource_link", "name": "file", "uri": "file:/x"}]
         reply = peer.response(peer.send("session/prompt", {"sessionId": sid, "prompt": blocks}))
         assert reply["error"]["code"] == -32602
-        assert "error" in peer.response(peer.prompt(sid, "/compact"))
+        reply = peer.response(peer.prompt(sid, "/compact"))
+        assert "contained tool calls" in reply["error"]["message"]
         assert len(srv.requests) == 2 and not (tmp_path / "should-not-exist").exists()
     finally:
         srv.close()
+
+
+def test_leading_space_escapes_a_literal_compaction_prompt(peers, tmp_path):
+    srv = FakeResponses([[say("Understood.")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, " /compact is what I meant"))["result"]["stopReason"] == "end_turn"
+        assert srv.requests[0]["input"][0]["content"][0]["text"].endswith("/compact is what I meant")
+    finally:
+        srv.close()
+
+
+@pytest.fixture
+def compact_conversation(tmp_path, monkeypatch):
+    from freehand import acp, acp_mcp, control
+    monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
+    d = session.create(tmp_path, interactive=True)
+    ctl = control.Controller(d, tmp_path)
+    wire = []
+    conv = acp.Conversation(ctl, acp_mcp.Broker(d, {}), wire.append)
+    ctl.agent.add_user_context("before compaction " + "x" * 8000)
+    try:
+        yield conv, wire
+    finally:
+        conv.close()
+
+
+@pytest.mark.parametrize("provider", [True, False])
+def test_manual_compaction_redacts_errors_on_the_wire(compact_conversation, provider):
+    from freehand.runtime.agent import ModelError
+    conv, wire = compact_conversation
+
+    def fail():
+        if provider:
+            raise ModelError(400, "private-provider-detail")
+        raise RuntimeError("private-unexpected-detail")
+
+    conv.ctl.agent.call_model = fail
+    conv.prompt(1, [{"type": "text", "text": "/compact"}], lambda rid, reply: wire.append(reply))
+    conv.finished.join(5)
+    assert wire[-1]["error"]["code"] == -32603
+    assert "private-" not in json.dumps(wire)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_manual_compaction_cancel_matches_the_saved_transcript(compact_conversation, monkeypatch, committed):
+    from freehand.runtime import agent
+    from fakes import transcript
+    conv, wire = compact_conversation
+    a = conv.ctl.agent
+    original = transcript(a.h)
+    a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
+    paused, resume = threading.Event(), threading.Event()
+    write = agent.write_json
+
+    def pause():
+        paused.set()
+        resume.wait(5)
+
+    def archive(path, data):
+        raw = write(path, data)
+        if path.name.startswith("compaction-"):
+            pause()
+        return raw
+
+    if committed:
+        conv.ctl.listeners.append(lambda e: pause() if e["type"] == "compaction" else None)
+    else:
+        monkeypatch.setattr(agent, "write_json", archive)
+    conv.prompt(1, [{"type": "text", "text": "/compact"}], lambda rid, reply: wire.append(reply))
+    try:
+        assert paused.wait(5)
+        conv.cancel()
+    finally:
+        resume.set()
+    conv.finished.join(5)
+    assert (transcript(a.h) != original) == committed
+    assert ("Context compacted:" in json.dumps(wire)) == committed
+    assert wire[-1]["result"]["stopReason"] == ("end_turn" if committed else "cancelled")

@@ -14,7 +14,7 @@ import urllib.request
 import pytest
 
 from fake_providers import FakeChat
-from fakes import FakeResponses, call, say
+from fakes import FakeResponses, call, say, transcript
 from repl_driver import wait_until
 from freehand import server, session
 
@@ -1378,3 +1378,105 @@ def test_manual_compaction_is_not_a_message_or_automatic_summary(tmp_path, clien
         assert f"~{seen[-1]['state']['context_tokens']:,} tokens" in seen[-2]["note"]
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_manual_compaction_clears_retry_before_idle(project, monkeypatch, valid):
+    from freehand.runtime import providers
+    session.set_trust(project.hub.cwd, True)
+    sid = project.request("/api/sessions", {})[1]["id"]
+    c = project.hub.controller(sid)
+    c.agent.add_user_context("original " + "x" * 8000)
+    monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
+    monkeypatch.setattr(c.agent, "credentials", lambda refresh: (None, "none"))
+    reply = '{"keep":[],"summary":"checkpoint"}' if valid else "invalid"
+    responses = iter([providers.HTTPStatusError(503, "busy"), {"status": "completed", "output": [say(reply)]}])
+
+    def send(*args):
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(c.agent.provider, "send", send)
+    monkeypatch.setattr(c.agent, "_sleep", lambda seconds: None)
+    seen = []
+    project.events(sid, seen)
+    assert project.request(f"/api/sessions/{sid}/compact", {})[0] == 200
+    wait_until(lambda: seen[-1]["type"] == "idle")
+    assert any(e["type"] == "retry" and e["status"] == 503 for e in seen)
+    assert seen[-2]["type"] == "compaction" and seen[-2]["success"] is valid
+    assert seen[-1]["state"]["busy"] is False and seen[-1]["state"]["retry"] is None
+    assert seen[-3]["type"] == "retry_end" and seen[-2]["state"]["retry"] is None
+
+
+@pytest.fixture
+def compacted_session(project):
+    plan = json.dumps({"keep": [3], "summary": "The first and the final decision: later-only detail."})
+    srv = FakeResponses([[say("One.")], [say("Two.")], [say("Three.")], [say(plan)],
+                         [say("Four.")], [say('{"keep":[],"summary":"Another summary"}')]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(project.hub.cwd, True)
+        sid = project.request("/api/sessions", {})[1]["id"]
+        c = project.hub.controller(sid)
+
+        def send(text, *, compact=False):
+            c.send(text, compact=compact)
+            c.worker.join(5)
+            assert not c.busy
+
+        send("first decision " + "x" * 4000)
+        first = transcript(c.dir)
+        send("second decision")
+        send("third decision")
+        send("", compact=True)
+        compacted = transcript(c.dir)
+        assert "later-only detail" in str(compacted[0]) and "second decision" in str(compacted[1])
+        yield c, first, compacted
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("operation", ["rewind", "branch", "terminal"])
+def test_manual_compaction_rewind_excludes_later_summary_content(compacted_session, operation, monkeypatch):
+    from freehand import ui
+    c, first, compacted = compacted_session
+    target = c.dir
+    if operation == "branch":
+        target = c.branch(0)
+        assert transcript(c.dir) == compacted
+    elif operation == "rewind":
+        assert c.rewind(1, "conversation")["conversation"]
+    else:
+        app = ui.Interactive(c.dir, c.cwd)
+        picks = iter([1, 0])
+        monkeypatch.setattr(app, "select", lambda *args, **kwargs: next(picks))
+        app.rewind()
+        assert app.prefill == "second decision"
+    assert transcript(target) == first
+    assert not json.loads((target / ".state" / "meta.json").read_text())["transcript_edit_pending"]
+    assert json.loads((target / ".state" / "transcript.last_good.json").read_text())["items"] == first
+
+
+def test_manual_compaction_missing_archive_refuses_unsafe_cuts(compacted_session):
+    from freehand import control
+    c, _, compacted = compacted_session
+    next(c.agent.out_dir.glob("compaction-*.json")).unlink()
+    with pytest.raises(control.ControlError):
+        c.rewind(1, "conversation")
+    with pytest.raises(control.ControlError):
+        c.branch(0)
+    assert transcript(c.dir) == compacted
+
+
+def test_manual_compaction_rewind_uses_the_archive_for_each_turn(compacted_session):
+    c, first, compacted = compacted_session
+    c.send("fourth decision " + "z" * 4000)
+    c.worker.join(5)
+    c.send("", compact=True)
+    c.worker.join(5)
+    assert "Another summary" in str(transcript(c.dir)[0])
+    assert transcript(c.branch(2)) == compacted
+    assert c.rewind(1, "conversation")["conversation"]
+    assert transcript(c.dir) == first

@@ -95,6 +95,15 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
     return text, images
 
 
+# Never send a provider response, an OS error or unexpected exception text as a protocol diagnostic.
+COMPACTION_DIAGNOSTICS = {ui.compaction_note({"error": reason}) for reason in (
+    "no complete messages to compact", "not enough context space to generate a summary",
+    "the summary was empty, incomplete, refused, or contained tool calls",
+    "the model did not return a compaction plan", "invalid summary or group numbers",
+    "the summary would not reduce the context", "the transcript changed while summarizing; kept the edit",
+)}
+
+
 class Conversation:
     def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
         self.ctl, self.broker, self.write = ctl, broker, write
@@ -181,7 +190,9 @@ class Conversation:
                 if event["success"]:
                     self.text("agent_message_chunk", event["note"])
                 else:
-                    self.compaction_error = event["note"]
+                    note = event["note"]
+                    self.compaction_error = (note if note in COMPACTION_DIAGNOSTICS else
+                                             "Freehand could not compact the context.")
             elif kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind == "block_end" and self.thought_state == "streaming":
@@ -241,6 +252,9 @@ class Conversation:
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
                     if self.not_sent:
                         reply = {"error": {"code": SESSION_IN_USE, "message": PROMPT_NOT_SENT}}
+                    elif compact and self.status == "replied":
+                        # The transcript is already committed, even if a late cancel crossed its receipt.
+                        reply = {"result": {"stopReason": "end_turn"}}
                     elif self.cancelled or self.status == "interrupted":
                         reply = {"result": {"stopReason": "cancelled"}}
                     elif self.status == "compaction_failed":

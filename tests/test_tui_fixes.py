@@ -204,6 +204,20 @@ def test_a_retry_counts_down_and_says_what_the_service_said():
     assert r.doing() == "Thinking"                                        # it answered: the model thinks
 
 
+def test_manual_compaction_retry_keeps_the_previous_reply_and_receipt():
+    r, log, _ = screen()
+    r("model_call", {"turn": 1})
+    r("stream", {"event": "response.output_text.delta", "data": {"delta": "Finished the review."}})
+    r.close_turn(Text("Turn receipt"))
+    before = list(log.lines)
+    assert "Finished the review." in "\n".join(before) and "Turn receipt" in "\n".join(before)
+    r("compaction_start", {"reason": "manual"})
+    r("retry", {"status": 503, "wait_s": 1})
+    r("compaction", {"tokens_before": 5000, "estimated_tokens_after": 100})
+    assert log.lines[:len(before)] == before
+    assert r.retrying is None
+
+
 def test_transport_fallback_is_shown_once_without_a_retry_count():
     output = io.StringIO()
     r = ui.Renderer(Console(file=output, width=160), live=False, draw_spinner=False)

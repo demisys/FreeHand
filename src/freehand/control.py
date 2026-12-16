@@ -504,6 +504,9 @@ class Controller:
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
+            # Summary output is hidden, so there is no stream event to end the retry.
+            if self.retry:
+                self.emit({"type": "retry_end"})
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state(),
                        "manual": self.compacting, "success": kind == "compaction"})
         elif kind == "transcript_edit":
@@ -667,7 +670,7 @@ class Controller:
 
     def asked(self) -> list[dict[str, Any]]:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
-        return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
+        return export.turn_messages(self.dir)
 
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
         try:
@@ -988,16 +991,6 @@ class Controller:
                                     f"“{last['label']}”; these files are back to their earlier state: {files}.")
         return {"label": last["label"], "files": [{"status": s, "path": p} for s, p in done]}
 
-    def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
-        """Where the transcript goes back to: before the message's item. None when a context edit took it out."""
-        items, snippet = self.agent.items, text.strip()[:200]
-        found = [i for i, item in enumerate(items) if snippet and snippet in ui.user_item_text(item)]
-        if record is not None:
-            at = int(record.get("items") or 0)
-            if any(at <= i <= at + 2 for i in found):
-                return at
-        return found[min(nth, len(found) - 1)] if found else None
-
     def rewind_preview(self, n: int) -> dict[str, Any]:
         self.idle()
         shown, records = self.asked(), self.messages()
@@ -1028,9 +1021,9 @@ class Controller:
         record = records[n - offset] if 0 <= n - offset < len(records) else None
         firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
         text = shown[n]["text"]
-        cut = self.cut_point(record, text, sum(1 for f in firsts[:n] if f == firsts[n]))
         code, talk = what in ("code", "both"), what in ("conversation", "both")
-        if talk and cut is None:
+        prefix = ui.rewind_prefix(self.agent, record, shown, n) if talk else None
+        if talk and prefix is None:
             raise ControlError("A context edit took this message out of the transcript; only the files can go back.")
         saved = record and record.get("commit") and not self.snaps.disabled
         if code and not talk and not saved:
@@ -1059,16 +1052,12 @@ class Controller:
                 listing = ", ".join(p for _, p in changes[:20]) + more
             except SnapshotError as exc:
                 raise ControlError(f"The files could not be restored: {exc}") from None
-        if talk and cut is not None:
+        if prefix is not None:
             with self.lock:
-                session.rewind_state(self.agent.meta, record)
-                self.agent.items = self.agent.items[:cut]
-                self.agent.save_transcript()
-                self.agent.journal("rewind", users=n)
-                self.agent.save_meta()
+                session.rewind_conversation(self.agent, record, prefix, n)
                 self.mine()
             self.save_messages(records[:max(n - offset, 0)])
-            self.fresh = self.fresh or cut == 0
+            self.fresh = self.fresh or not prefix
             if not code and changes:
                 self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "
                                         f"the files kept the changes made after it: {listing}.")
@@ -1111,12 +1100,11 @@ class Controller:
         if n + 1 < len(shown):                             # a reply before the last: cut before the next message
             nxt = n + 1
             record = records[nxt - offset] if 0 <= nxt - offset < len(records) else None
-            firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
-            cut = self.cut_point(record, shown[nxt]["text"], sum(1 for f in firsts[:nxt] if f == firsts[nxt]))
-            if cut is None:
+            prefix = ui.rewind_prefix(self.agent, record, shown, nxt)
+            if prefix is None:
                 raise ControlError("A context edit took the next message out of the transcript, so the conversation "
                                    "cannot be cut after this reply.")
-            items = items[:cut]
+            items = prefix
         d = session.create(self.cwd, interactive=True, project=session.project_path(session.info(self.dir)) is not None)
         for name in ("config.json", "prompt.md", "snapshots.json"):
             if (self.dir / name).exists():

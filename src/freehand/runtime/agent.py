@@ -1072,6 +1072,8 @@ class Agent:
 
     def save_transcript(self, good: bool = True) -> None:
         self.meta["transcript_edit_pending"] = self.edited_pending
+        if not self.edited_pending:
+            self.meta.pop("pending_compaction_items", None)
         self.meta["transcript_edit_tokens"] = self.context_est if self.edited_pending else None
         raw = write_json(self.h / "transcript.json", {"items": self.items})
         self.saved_bytes = len(raw)
@@ -1081,6 +1083,14 @@ class Agent:
         # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good and not self.edited_pending:
             shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
+
+    def rollback_items(self, last_good: Path) -> list[dict[str, Any]]:
+        # Only the compacted prefix was unverified. Input added since then isn't in last_good.
+        items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+        boundary = self.meta.get("pending_compaction_items")
+        if boundary is not None:
+            items.extend(self.items[boundary:])
+        return items
 
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
@@ -1107,6 +1117,7 @@ class Agent:
         self.trace.edit(self.meta["turn"], when, old, items)
         self.items = items + tail
         self.transcript_sha = sha(raw)
+        self.meta.pop("pending_compaction_items", None)
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail else ""
@@ -1134,7 +1145,17 @@ class Agent:
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
         disk = read_json(self.state_dir / "meta.json", None)
-        theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
+        if not isinstance(disk, dict):
+            return False
+        # A billed summary can fail validation without changing a byte of the transcript. Don't reload
+        # the transcript (or discard live Python) just to pick up a newer accounting checkpoint.
+        if disk.get("model_calls", 0) > self.meta["model_calls"]:
+            for key in ("model_calls", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
+                        "reasoning_tokens", "cost_usd", "cost_known", "model_latency_s", "throttle_waits",
+                        "throttle_wait_s"):
+                if key in disk:
+                    self.meta[key] = disk[key]
+        theirs = disk.get("transcript_sha")
         if not theirs or theirs == self.transcript_sha:
             return False
         try:
@@ -1155,6 +1176,7 @@ class Agent:
         meta = read_json(self.state_dir / "meta.json", None)
         if not meta:
             return False
+        self.meta.pop("pending_compaction_items", None)
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         self.context_est = meta.get("transcript_edit_tokens") if self.edited_pending else None
@@ -1598,16 +1620,29 @@ class Agent:
             self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
             return False
         archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
-        write_json(archive, {"items": original})
-        self.trace.edit(self.meta["turn"], "compaction", original, replacement)
-        self.items = replacement
-        self.request_ends = []
-        self.meta.pop("compaction_usage", None)
-        self.context_est = _compaction.context_tokens(self)
-        self.edited_pending = True
-        self.trim_model = None               # the summary replaced the edit
-        self.save_transcript()
-        self.save_meta()
+        write_json(archive, {"items": original, "provider": self.provider.name})
+        # Archiving can take time. A cancellation before the commit wins; never notify listeners under
+        # the cancellation lock, as a listener can itself interrupt the agent.
+        with self._cancel_lock:
+            if self._cancel.is_set():
+                archive.unlink(missing_ok=True)
+                raise Cancelled()
+            # A second compaction will replace the boundary before a normal request validates the first.
+            boundary = self.meta.get("pending_compaction_items")
+            if boundary is not None and boundary < len(original):
+                last_good = self.state_dir / "transcript.last_good.json"
+                if last_good.is_file():
+                    write_json(last_good, {"items": self.rollback_items(last_good)})
+            self.trace.edit(self.meta["turn"], "compaction", original, replacement)
+            self.items = replacement
+            self.request_ends = []
+            self.meta.pop("compaction_usage", None)
+            self.context_est = _compaction.context_tokens(self)
+            self.edited_pending = True
+            self.meta["pending_compaction_items"] = len(replacement)
+            self.trim_model = None               # the summary replaced the edit
+            self.save_transcript()
+            self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
                               reason=reason, fallback=not manual and not opts["enabled"])
@@ -1860,6 +1895,7 @@ class Agent:
             self.items.append(self.provider.user([{"type": "input_text", "text": text}]))
             self.journal("user", text=text, context_only=True)
             self.save_transcript()
+            self.save_meta()
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None) -> tuple[str, str]:
@@ -1952,24 +1988,15 @@ class Agent:
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 last_good = self.state_dir / "transcript.last_good.json"
-                if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
-                    reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
-                    self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
-                                     f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
-                    self.journal("transcript_revert", error=exc.body[:1500])
-                    self.edited_pending = False
-                    self.trim_model = None
-                    self.save_transcript()
-                    self.save_meta()
-                    continue
-                if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
-                    continue
+                revert = self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file()
                 image_rejected = ((exc.status in (400, 422)
                                    and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
                                         or image_input_error(exc.body)))
                                   or (exc.status == 200 and image_input_error(exc.body)))
-                if image_rejected and self.provider.strip_images(self.items):
+                # A user attachment can fail independently of /compact. For arbitrary transcript edits,
+                # keep reverting first: the edit itself might have injected the invalid image.
+                if (image_rejected and (not revert or "pending_compaction_items" in m)
+                        and self.provider.strip_images(self.items)):
                     # A rejected image part poisons every later request, including crash resumes: drop the attachments
                     # and keep going rather than losing the run.
                     # strip_images already leaves the existing rejection marker in place of each image.
@@ -1980,6 +2007,20 @@ class Agent:
                     self.journal("image_strip", error=exc.body[:1000])
                     self.save_transcript()
                     self.save_meta()
+                    continue
+                if revert:
+                    self.items = self.rollback_items(last_good)
+                    self.context_est = None
+                    reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
+                    self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
+                                     f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
+                    self.journal("transcript_revert", error=exc.body[:1500])
+                    self.edited_pending = False
+                    self.trim_model = None
+                    self.save_transcript()
+                    self.save_meta()
+                    continue
+                if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
                     continue
                 if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
                         and self.provider.strip_reasoning(self.items)):
