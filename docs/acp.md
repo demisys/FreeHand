@@ -132,6 +132,37 @@ permission-request mechanism. Bash and the optional [Python tool](config.md#expe
 and both produce `execute` events. A client must retain the returned ID to load a session; `freehand sessions --all`
 also lists the locally saved IDs.
 
+### Command sources (Freehand extension)
+
+Each `AvailableCommand` in `available_commands_update` includes `_meta["freehand/command"]`. Clients can ignore
+`_meta`: the standard `name`, `description` and `input` are unchanged. Older Freehand versions omit this extension.
+Use `kind`, not the name or description, to identify the command. For example, this `/review` is a skill, even
+though its description matches the built-in command:
+
+```json
+{
+  "name": "review",
+  "description": "review the uncommitted changes",
+  "input": {"hint": "Optional arguments"},
+  "_meta": {
+    "freehand/command": {"kind": "skill", "scope": "project", "path": "/work/app/.agents/skills/review/SKILL.md"}
+  }
+}
+```
+
+- `{"kind":"builtin"}` identifies Freehand's own commands, including the reserved `/compact`.
+- `{"kind":"file"}` identifies a Markdown command, even when its description is empty.
+- Only `kind: "skill"` includes `scope` and `path`. The absolute `path` names the winning `SKILL.md` on the
+  **agent host**, preserving any symlinks in the discovered path. It is omitted if the filename cannot be represented
+  in UTF-8. `scope` describes where Freehand found it, not the link target: `personal` for `$FREEHAND_HOME/skills`
+  (by default `~/.freehand/skills`), `project` for `.agents/skills` or `.freehand/skills` in a trusted repository
+  or working directory.
+
+Only the winner is reported. Skills can replace built-ins other than `/compact`, a trusted project's skill can
+replace a personal skill, and Markdown commands take precedence over skills. The extension adds no command bodies,
+Markdown file paths or hidden alternatives. Each new or loaded session reports a snapshot using the session's trust
+choice. Sending a command still looks it up again, so edits after the report can change what runs.
+
 ## Session MCP
 
 Clients may supply **stdio** servers (`name`, `command`, `args`, `env`) and **Streamable HTTP** servers (`type: "http"`,

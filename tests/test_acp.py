@@ -804,18 +804,94 @@ def test_python_cells_use_execute_events_and_keep_state_across_prompts(peers, tm
         srv.close()
 
 
-def test_skill_commands_are_advertised_on_new_and_load(peers, tmp_path, manual_skill):
+def test_skill_commands_are_advertised_on_new_and_load(peers, tmp_path, isolated_home, manual_skill, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FREEHAND_HOME", isolated_home.name)  # Relative to the agent process, not the project.
     peer = peers()
     peer.initialize()
-    sid = peer.new(tmp_path)
-    peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+    sid = peer.new(project)
+    peer.request("session/load", {"sessionId": sid, "cwd": str(project), "mcpServers": []})
     opened, loaded = updates(peer, "available_commands_update")
     assert opened == loaded
     commands = {c["name"]: c for c in opened["availableCommands"]}
-    assert {"compact", "init", "review", "verify-fix"} <= commands.keys()
-    assert commands["verify-fix"]["description"] == "Verify a fix"
-    assert commands["verify-fix"]["input"]["hint"]
-    assert str(manual_skill) not in json.dumps(opened)
+    assert commands["verify-fix"] == {
+        "name": "verify-fix", "description": "Verify a fix", "input": {"hint": "Optional arguments"},
+        "_meta": {"freehand/command": {"kind": "skill", "scope": "personal", "path": str(manual_skill)}},
+    }
+    for name in ("compact", "init", "review"):
+        assert commands[name]["_meta"] == {"freehand/command": {"kind": "builtin"}}
+    assert "Steps" not in json.dumps(opened)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires support for non-UTF-8 file names")
+def test_undecodable_skill_path_does_not_break_the_menu(peers, tmp_path, isolated_home):
+    skill = isolated_home / "skills" / os.fsdecode(b"copy-\xff") / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: check\ndescription: Check the project\n---\nSteps")
+    peer = peers()
+    peer.initialize()
+    peer.new(tmp_path)
+    menu, = updates(peer, "available_commands_update")
+    check, = [c for c in menu["availableCommands"] if c["name"] == "check"]
+    assert check["_meta"] == {"freehand/command": {"kind": "skill", "scope": "personal"}}
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_skill_metadata_and_expansion_use_the_winning_installation(peers, tmp_path, isolated_home, trusted):
+    personal = isolated_home / "skills" / "mine" / "SKILL.md"
+    personal.parent.mkdir(parents=True)
+    personal.write_text("---\nname: review\ndescription: review the uncommitted changes\n---\nPrivate steps")
+    project = tmp_path / ".agents" / "skills" / "linked copy" / "SKILL.md"
+    project.parent.parent.mkdir(parents=True)
+    project.parent.symlink_to(personal.parent, target_is_directory=True)
+    winner, hidden = (project, personal) if trusted else (personal, project)
+    srv = FakeResponses([[say("Checked")]])
+    configure(srv)
+    try:
+        session.set_trust(tmp_path, trusted)
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        session.set_trust(tmp_path, not trusted)
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        opened, loaded = updates(peer, "available_commands_update")
+        assert opened == loaded
+        review, = [c for c in opened["availableCommands"] if c["name"] == "review"]
+        assert review["description"] == "review the uncommitted changes"
+        assert review["_meta"] == {"freehand/command": {
+            "kind": "skill", "scope": "project" if trusted else "personal", "path": str(winner),
+        }}
+        assert str(hidden) not in json.dumps(opened) and "Private steps" not in json.dumps(opened)
+        assert peer.response(peer.prompt(sid, "/review staged"))["result"]["stopReason"] == "end_turn"
+        sent = srv.requests[0]["input"][0]["content"][0]["text"]
+        assert sent.endswith(f"Use the `review` skill: read {winner} first and follow it.\n\nstaged")
+    finally:
+        srv.close()
+
+
+def test_markdown_overrides_replace_skill_metadata_on_load(peers, tmp_path, isolated_home):
+    for name in ("review", "help"):
+        skill = isolated_home / "skills" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\ndescription: review the uncommitted changes\n---\nPrivate steps")
+    peer = peers()
+    peer.initialize()
+    sid = peer.new(tmp_path)
+    commands = isolated_home / "commands"
+    commands.mkdir()
+    (commands / "review.md").write_text("---\ndescription: review the uncommitted changes\n---\nPrivate template")
+    (commands / "help.md").write_text("")
+    peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+    opened, loaded = updates(peer, "available_commands_update")
+    for name, description in (("review", "review the uncommitted changes"), ("help", "")):
+        before, = [c for c in opened["availableCommands"] if c["name"] == name]
+        after, = [c for c in loaded["availableCommands"] if c["name"] == name]
+        assert before["_meta"]["freehand/command"]["kind"] == "skill"
+        assert after == {"name": name, "description": description, "input": {"hint": "Optional arguments"},
+                         "_meta": {"freehand/command": {"kind": "file"}}}
+    assert str(isolated_home) not in json.dumps(loaded) and "Private" not in json.dumps(loaded)
 
 
 def test_explicit_skill_prompt_keeps_arguments_and_attachments(peers, tmp_path, manual_skill):
@@ -960,6 +1036,7 @@ def test_manual_compaction_is_a_command_not_a_conversation_turn(peers, tmp_path,
         menu = updates(peer, "available_commands_update")[-1]["availableCommands"]
         assert menu[0]["name"] == "compact" and sum(c["name"] == "compact" for c in menu) == 1
         assert menu[0]["input"]["hint"] == "Optional instructions about what to keep"
+        assert menu[0]["_meta"] == {"freehand/command": {"kind": "builtin"}}
         assert peer.response(peer.prompt(sid, "review " + "x" * 8000))["result"]["stopReason"] == "end_turn"
         peer.seen.clear()
         result = peer.response(peer.prompt(sid, "/compact keep the review decisions"))

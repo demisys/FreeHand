@@ -40,15 +40,16 @@ def command_dirs(cwd: Path, project: bool = True) -> list[Path]:
 
 def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str, str]]:
     """Each command: name (without the /), description, kind ("builtin", "file" or "skill") and, for a file or a
-    skill, its path. Names in *taken* (Freehand's own commands) are left out: those keep their meaning."""
+    skill, its path. Skills also carry their installation scope ("personal" or "project"). Names in *taken*
+    (Freehand's own commands) are left out: those keep their meaning."""
     found: dict[str, dict[str, str]] = {}
     for name, (about, _) in BUILTIN.items():
         found[name] = {"name": name, "description": about, "kind": "builtin", "path": ""}
-    for skill in session.skills(cwd, project):
+    for skill in session.skills(cwd, project, include_scope=True):
         name = skill["name"].lower()
         if NAME.fullmatch(name):
             found[name] = {"name": name, "description": skill["description"][:200] or "a skill",
-                           "kind": "skill", "path": skill["path"]}
+                           "kind": "skill", "path": skill["path"], "scope": skill["scope"]}
     for root in command_dirs(cwd, project):
         for f in sorted(root.glob("*.md")) if root.is_dir() else []:
             name = f.stem.lower()

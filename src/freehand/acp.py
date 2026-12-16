@@ -26,7 +26,8 @@ EFFORT_SETTING = "reasoning_effort"
 MAX_BYTES = 16 * 1024 * 1024
 ACP_COMMANDS = {
     "compact": {"description": "Ask the model to trim its context for the next turn",
-                "input": {"hint": "Optional instructions about what to keep"}},
+                "input": {"hint": "Optional instructions about what to keep"},
+                "_meta": {"freehand/command": {"kind": "builtin"}}},
 }
 
 
@@ -136,8 +137,16 @@ class Conversation:
     def available_commands(self) -> list[dict]:
         commands = [{"name": name, **spec} for name, spec in ACP_COMMANDS.items()]
         for cmd in usercommands.available(self.ctl.cwd, self.trusted(), ACP_COMMANDS):
+            source = {"kind": cmd["kind"]}
+            if cmd["kind"] == "skill":
+                source["scope"] = cmd["scope"]
+                path = str(Path(cmd["path"]).absolute())
+                # Undecodable file names must not break the UTF-8 stream or point the client to a different file.
+                with contextlib.suppress(UnicodeEncodeError):
+                    path.encode("utf-8")
+                    source["path"] = path
             commands.append({"name": cmd["name"], "description": cmd["description"],
-                             "input": {"hint": "Optional arguments"}})
+                             "input": {"hint": "Optional arguments"}, "_meta": {"freehand/command": source}})
         return commands
 
     def expand(self, texts: list[str], first_text: int | None) -> str:

@@ -1110,11 +1110,11 @@ def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
     return dirs
 
 
-def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
+def skills(cwd: Path, project: bool = True, *, include_scope: bool = False) -> list[dict[str, str]]:
     """Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a
     description. One entry per name; a later directory (the project's) replaces an earlier one (the person's)."""
     found: dict[str, dict[str, str]] = {}
-    for root in skill_dirs(cwd, project):
+    for index, root in enumerate(skill_dirs(cwd, project)):
         for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
             text = read_command_file(f, limit=8000)
             if text is None:
@@ -1123,6 +1123,9 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
             name = meta.get("name") or f.parent.name
             found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
                            "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}
+            if include_scope:
+                # Scope follows the search directory, not the target of a symlink.
+                found[name]["scope"] = "personal" if index == 0 else "project"
     return list(found.values())
 
 
