@@ -17,13 +17,17 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from freehand import __version__, acp_mcp, control, mcp, session, ui
+from freehand import __version__, acp_mcp, control, mcp, session, ui, usercommands
 from freehand.runtime.agent import image_part
 
 SESSION_IN_USE = 1001  # Application errors live outside the JSON-RPC and ACP reserved ranges.
 PROMPT_NOT_SENT = "Session is running in another Freehand process; the prompt was not sent."
 EFFORT_SETTING = "reasoning_effort"
 MAX_BYTES = 16 * 1024 * 1024
+ACP_COMMANDS = {
+    "compact": {"description": "Ask the model to trim its context for the next turn",
+                "input": {"hint": "Optional instructions about what to keep"}},
+}
 
 
 class RpcError(Exception):
@@ -47,10 +51,11 @@ def session_id(params: dict[str, Any]) -> str:
     return sid
 
 
-def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
+def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]], str]:
     if not isinstance(blocks, list) or not blocks:
         raise RpcError(-32602, "prompt must be a nonempty list of content blocks.")
     texts, images = [], []
+    command_block = ""
     for block in blocks:
         if not isinstance(block, dict):
             raise RpcError(-32602, "Content blocks must be objects.")
@@ -59,6 +64,9 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
             text = block.get("text")
             if not isinstance(text, str):
                 raise RpcError(-32602, "Text content must be a string.")
+            # Only explicit leading text can invoke a command, never a resource name or URI.
+            if not texts and text.startswith("/"):
+                command_block = text
             texts.append(text)
         elif kind == "resource_link":
             texts.append(f"{string(block, 'name')}: {string(block, 'uri')}")
@@ -92,7 +100,7 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
     text = "\n\n".join(texts)
     if len(images) > control.IMAGES_MAX or not (text.strip() or images):
         raise RpcError(-32602, "The prompt is empty or contains too many images (maximum 8).")
-    return text, images
+    return text, images, command_block
 
 
 # Never send a provider response, an OS error or unexpected exception text as a protocol diagnostic.
@@ -121,6 +129,23 @@ class Conversation:
         self.steers: dict[str, Callable[[str], None]] = {}
         self.finished: threading.Thread | None = None
         ctl.listeners.append(self.event)
+
+    def trusted(self) -> bool:
+        return self.ctl.agent.cfg.get("project_instructions", True) is not False
+
+    def available_commands(self) -> list[dict]:
+        commands = [{"name": name, **spec} for name, spec in ACP_COMMANDS.items()]
+        for cmd in usercommands.available(self.ctl.cwd, self.trusted(), ACP_COMMANDS):
+            commands.append({"name": cmd["name"], "description": cmd["description"],
+                             "input": {"hint": "Optional arguments"}})
+        return commands
+
+    def expand(self, text: str, command_block: str) -> str:
+        if not command_block:
+            return text
+        # A template can repeat $ARGUMENTS; attachments must only be sent once.
+        expanded = usercommands.expand(self.ctl.cwd, command_block, self.trusted(), ACP_COMMANDS)
+        return expanded + text[len(command_block):] if expanded else text
 
     def config_options(self) -> dict:
         with self.ctl.lock:
@@ -219,7 +244,7 @@ class Conversation:
                     self.text("agent_message_chunk", event.get("summary", ""))
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
-        text, images = content(blocks)
+        text, images, command_block = content(blocks)
         compact = re.match(r"^/compact(?:\s|$)", text)
         if compact and any(block["type"] != "text" for block in blocks):
             raise RpcError(-32602, "/compact does not accept attachments.")
@@ -233,7 +258,7 @@ class Conversation:
             if compact:
                 self.ctl.send(text[compact.end():], compact=True)
             else:
-                self.ctl.send(text, images)
+                self.ctl.send(self.expand(text, command_block), images)
         except Exception:
             self.active = False
             raise
@@ -277,7 +302,8 @@ class Conversation:
         self.finished.start()
 
     def steer(self, blocks: Any, receipt: Callable[[str], None]) -> None:
-        text, images = content(blocks)
+        text, images, command_block = content(blocks)
+        text = self.expand(text, command_block)
         # Controller.send starts a new worker when idle. Check and enqueue under the same lock, in event order.
         with self.ctl.lock, self.lock:
             if not self.active or self.cancelled or self.status != "running" or not self.ctl.busy:
@@ -470,9 +496,7 @@ class Server:
             conv = Conversation(ctl, broker, self.write)
             if load:
                 conv.replay()
-            conv.update(sessionUpdate="available_commands_update", availableCommands=[{
-                "name": "compact", "description": "Ask the model to trim its context for the next turn",
-                "input": {"hint": "Optional instructions about what to keep"}}])
+            conv.update(sessionUpdate="available_commands_update", availableCommands=conv.available_commands())
             result = conv.config_options()
             self.sessions[directory.name] = conv
         except Exception:

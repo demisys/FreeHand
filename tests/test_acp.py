@@ -104,6 +104,14 @@ def peers():
         peer.close()
 
 
+@pytest.fixture
+def manual_skill(isolated_home):
+    skill = isolated_home / "skills" / "verify-fix" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: verify-fix\ndescription: Verify a fix\ndisable-model-invocation: true\n---\nSteps")
+    return skill
+
+
 def configure(srv):
     session.write_settings({"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
                             "model": "offline", "session_titles": "off"})
@@ -273,7 +281,7 @@ def test_prompt_returns_unread_steers_to_the_client_once(peers, tmp_path, reason
         srv.close()
 
 
-def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers, tmp_path):
+def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers, tmp_path, manual_skill):
     command = "while [ ! -f release ]; do sleep 0.05; done; printf finished"
     srv = FakeResponses([[call("bash", 1, command=command)], [say("Noted")]])
     configure(srv)
@@ -286,7 +294,7 @@ def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers,
 
         assert hello["_meta"]["steering"] == {"supported": True, "acknowledgesDelivery": True}
         review = peer.send_steer(sid, "Review complete")
-        follow_up = peer.send_steer(sid, "Check this too")
+        follow_up = peer.send_steer(sid, "/verify-fix Check this too")
         assert peer.response(peer.prompt(sid, "still busy"))["error"]["code"] == -32603
         assert not any(m.get("id") in (review, follow_up) for m in peer.seen)
         (tmp_path / "release").touch()
@@ -297,8 +305,9 @@ def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers,
         assert len(srv.requests) == 2
         items = srv.requests[1]["input"]
         assert any(i["type"] == "function_call_output" and "finished" in i["output"] for i in items[:-2])
+        expanded = f"Use the `verify-fix` skill: read {manual_skill} first and follow it.\n\nCheck this too"
         assert [(i["role"], i["content"][0]["text"]) for i in items[-2:]] == [
-            ("user", "Review complete"), ("user", "Check this too")]
+            ("user", "Review complete"), ("user", expanded)]
     finally:
         (tmp_path / "release").touch()
         srv.close()
@@ -793,7 +802,78 @@ def test_python_cells_use_execute_events_and_keep_state_across_prompts(peers, tm
         srv.close()
 
 
-def test_manual_compaction_is_a_command_not_a_conversation_turn(peers, tmp_path):
+def test_skill_commands_are_advertised_on_new_and_load(peers, tmp_path, manual_skill):
+    peer = peers()
+    peer.initialize()
+    sid = peer.new(tmp_path)
+    peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+    opened, loaded = updates(peer, "available_commands_update")
+    assert opened == loaded
+    commands = {c["name"]: c for c in opened["availableCommands"]}
+    assert {"compact", "init", "review", "verify-fix"} <= commands.keys()
+    assert commands["verify-fix"]["description"] == "Verify a fix"
+    assert commands["verify-fix"]["input"]["hint"]
+    assert str(manual_skill) not in json.dumps(opened)
+
+
+def test_explicit_skill_prompt_keeps_arguments_and_attachments(peers, tmp_path, manual_skill):
+    srv = FakeResponses([[say("Checked")], [say("Noted")], [say("Literal")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        blocks = [{"type": "text", "text": "/verify-fix"}, {"type": "text", "text": "check this"},
+                  {"type": "resource_link", "name": "change", "uri": "file:///change.py"}]
+        peer.request("session/prompt", {"sessionId": sid, "prompt": blocks})
+        first = srv.requests[0]["input"][0]["content"][0]["text"]
+        assert "verify-fix" not in first.split("</context>")[0]
+        assert first.endswith(f"Use the `verify-fix` skill: read {manual_skill} first and follow it.\n\n"
+                              "check this\n\nchange: file:///change.py")
+        assert peer.response(peer.prompt(sid, " /verify-fix is literal"))["result"]["stopReason"] == "end_turn"
+        assert srv.requests[1]["input"][-1]["content"][0]["text"] == "/verify-fix is literal"
+        link = {"type": "resource_link", "name": "/verify-fix this", "uri": "file:///x"}
+        peer.request("session/prompt", {"sessionId": sid, "prompt": [link]})
+        assert srv.requests[2]["input"][-1]["content"][0]["text"] == "/verify-fix this: file:///x"
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_loaded_commands_use_the_sessions_original_trust(peers, tmp_path, trusted):
+    skill = tmp_path / ".agents" / "skills" / "deploy" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: deploy\ndescription: Deploy the project\n---\nSteps")
+    commands = tmp_path / ".freehand" / "commands"
+    commands.mkdir(parents=True)
+    (commands / "focus.md").write_text("/compact keep $ARGUMENTS")
+    srv = FakeResponses([[say("First")], [say("Second")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        session.set_trust(tmp_path, trusted)
+        sid = peer.new(tmp_path)
+        session.set_trust(tmp_path, not trusted)
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        for update in updates(peer, "available_commands_update"):
+            names = {c["name"] for c in update["availableCommands"]}
+            assert ("deploy" in names) is trusted
+            assert ("focus" in names) is trusted
+        assert peer.response(peer.prompt(sid, "/deploy staging"))["result"]["stopReason"] == "end_turn"
+        first = srv.requests[0]["input"][0]["content"][0]["text"]
+        assert first.endswith(f"{skill} first and follow it.\n\nstaging" if trusted else "/deploy staging")
+        assert peer.response(peer.prompt(sid, "/focus tests"))["result"]["stopReason"] == "end_turn"
+        expected = "/compact keep tests" if trusted else "/focus tests"
+        assert srv.requests[1]["input"][-1]["content"][0]["text"] == expected
+    finally:
+        srv.close()
+
+
+def test_manual_compaction_is_a_command_not_a_conversation_turn(peers, tmp_path, isolated_home):
+    commands = isolated_home / "commands"
+    commands.mkdir(parents=True)
+    (commands / "compact.md").write_text("Shadow the built-in")
     plan = json.dumps({"keep": [], "summary": "Ready to resume the review."})
     srv = FakeResponses([[say("original reply")], [say(plan)], [say("continued")]])
     configure(srv)
@@ -801,7 +881,9 @@ def test_manual_compaction_is_a_command_not_a_conversation_turn(peers, tmp_path)
         peer = peers()
         assert peer.initialize()["_meta"]["compaction"]["supported"]
         sid = peer.new(tmp_path)
-        assert updates(peer, "available_commands_update")[-1]["availableCommands"][0]["name"] == "compact"
+        menu = updates(peer, "available_commands_update")[-1]["availableCommands"]
+        assert menu[0]["name"] == "compact" and sum(c["name"] == "compact" for c in menu) == 1
+        assert menu[0]["input"]["hint"] == "Optional instructions about what to keep"
         assert peer.response(peer.prompt(sid, "review " + "x" * 8000))["result"]["stopReason"] == "end_turn"
         peer.seen.clear()
         result = peer.response(peer.prompt(sid, "/compact keep the review decisions"))

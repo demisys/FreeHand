@@ -152,9 +152,9 @@ it was. `/NAME` (a skill's name) asks the model to use that skill.
 ### Your own commands
 
 A Markdown file in `~/.freehand/commands/` (and, in a folder you trust, in `.freehand/commands/` of the repository)
-is a command named after it, in the terminal and the browser: `/fix-issue 42` sends the text of `fix-issue.md`,
+defines a command in the terminal, browser and [ACP](acp.md): `/fix-issue 42` sends the text of `fix-issue.md`,
 with `42` put in at `$ARGUMENTS` (or after the text). A `description:` between `---` lines at the top is shown in
-the `/` menu. It sends a message as you would type it; Freehand's own commands keep their names.
+the `/` menu. A command file or skill cannot replace a reserved command such as `/compact`.
 
 ## MCP servers
 
