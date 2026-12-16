@@ -357,11 +357,11 @@ class Responses:
             except ws.HandshakeError as exc:
                 if exc.status in (401, 429) or exc.status >= 500:
                     raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
-                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).")
+                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", exc)
             except (ws.Closed, OSError, TimeoutError) as exc:
                 agent._check_cancel()
                 # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
-                agent.fallback_http(f"WebSocket connection failed ({exc}).")
+                agent.fallback_http(f"WebSocket connection failed ({exc}).", exc)
         agent._last_transport = "http"
         agent._response_started = False
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
@@ -396,6 +396,7 @@ class Responses:
         ws_mod = _wsclient()
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
+            agent._network_trace = {"transport": "websocket", "phase": "connect"}
             ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
                                   timeout=response_timeout(agent), on_socket=tracker.track)
             agent._response_started = True
@@ -430,7 +431,9 @@ class Responses:
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
                 agent.set_steering(steer)
+                agent._network_trace["phase"] = "send"
                 ws.send_json(request)
+                agent._network_trace["phase"] = "response"
                 watch.start()
                 while True:
                     try:
@@ -632,22 +635,39 @@ class _StallWatch:
             raise self.error() from None
 
 
-def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
+def _abortable_opener(tracker: _SocketTracker, network: dict[str, Any]) -> urllib.request.OpenerDirector:
     def wrap_create(orig: Any) -> Any:
         def create(*args: Any, **kwargs: Any) -> Any:
-            return tracker.track(orig(*args, **kwargs))
+            sock = tracker.track(orig(*args, **kwargs))
+            if network["transport"] == "https":
+                network["phase"] = "handshake"
+            return sock
         return create
 
-    class _HTTPConn(http.client.HTTPConnection):
+    # urllib wraps both connect and send failures in URLError. Record progress at the HTTP boundary instead.
+    class _Progress:
         def connect(self) -> None:
+            https = isinstance(self, http.client.HTTPSConnection)
+            network.clear()  # a redirect may open another connection or switch protocols
+            network.update(transport="https" if https else "http", phase="connect")
             self._create_connection = wrap_create(self._create_connection)
             super().connect()
+            if https:
+                tracker.track(self.sock)
+                network["tls_version"] = self.sock.version()
+            network["phase"] = "send"
 
-    class _HTTPSConn(http.client.HTTPSConnection):
-        def connect(self) -> None:
-            self._create_connection = wrap_create(self._create_connection)
-            super().connect()
-            tracker.track(self.sock)
+        def getresponse(self) -> Any:
+            network["phase"] = "headers"
+            response = super().getresponse()
+            network["phase"] = "response"
+            return response
+
+    class _HTTPConn(_Progress, http.client.HTTPConnection):
+        pass
+
+    class _HTTPSConn(_Progress, http.client.HTTPSConnection):
+        pass
 
     class _HTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req: urllib.request.Request) -> Any:
@@ -709,7 +729,9 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
         req.add_header("User-Agent", agent.user_agent)
     try:
         with _SocketTracker(agent) as tracker:
-            with _abortable_opener(tracker).open(req, timeout=response_timeout(agent)) as resp:
+            agent._network_trace = {}
+            opener = _abortable_opener(tracker, agent._network_trace)
+            with opener.open(req, timeout=response_timeout(agent)) as resp:
                 agent._response_started = True
                 agent._resp = resp
                 try:

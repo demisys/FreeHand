@@ -1,8 +1,15 @@
 """The call trace: every request rebuilt byte for byte, every attempt's outcome, and what each context edit cut."""
 from __future__ import annotations
 
+import errno
+import io
 import json
+import socket
+import ssl
 from http.server import BaseHTTPRequestHandler
+from unittest.mock import Mock
+
+import pytest
 
 from fakes import load_runtime, make_session, say, send_json, send_sse, stream_events
 from freehand.runtime import calltrace
@@ -84,6 +91,113 @@ def test_the_trace_command_lists_rebuilds_and_verifies(tmp_path, monkeypatch, ca
     assert cli.main(["trace", d.name, "--verify"]) == 0 and "2 of 2 requests rebuild exactly" in capsys.readouterr().out
     assert cli.main(["trace", d.name, "--request", "2"]) == 0
     assert json.loads(capsys.readouterr().out) == srv.requests[1]
+
+
+def test_trace_explains_legacy_network_failures_without_echoing_private_errors(tmp_path, capsys):
+    from freehand import cli, session
+    d = session.create(tmp_path, interactive=True)
+    trace = calltrace.Trace(calltrace.trace_dir(d))
+    for kind, status, error in [
+        ("URLError", None, "<urlopen error [Errno 104] Connection reset by peer>"),
+        ("SSLError", None, "[SSL: SSLV3_ALERT_BAD_RECORD_MAC] sslv3 alert bad record mac (_ssl.c:1234)"),
+        ("URLError", None, "<urlopen error [Errno -2] fixture-private>"),
+        ("URLError", None, "<urlopen error https://fixture-private.invalid/>"),
+        ("HTTPStatusError", 503, "fixture-private response body"),
+    ]:
+        n = trace.request({"input": ["x" * 1024]}, "input", 1)
+        trace.response(n, False, error_type=kind, status=status, error=error, latency_s=0.125)
+    assert cli.main(["trace", d.name]) == 0
+    out = capsys.readouterr().out
+    assert "failed: URLError" in out and "[Errno 104] Connection reset by peer" in out
+    assert "failed: SSLError" in out and "SSLV3_ALERT_BAD_RECORD_MAC" in out
+    assert "0.125s" in out and "1 KiB" in out and "[Errno -2]" in out
+    assert all(row.endswith("Z") for row in out.splitlines() if "failed:" in row)
+    assert "failed: 503" in out and "fixture-private" not in out
+
+
+def test_trace_distinguishes_connect_upload_headers_and_stream_then_recovers(tmp_path, monkeypatch, capsys):
+    from freehand import cli, session
+    from freehand.runtime.agent import Agent
+    # Keep urllib and http.client in the loop: only errors up to and including send are wrapped in URLError.
+    session.save_setting("api_base", "https://example.invalid/v1")
+    d = session.create(tmp_path, interactive=True)
+    agent = Agent(d)
+    agent.start()
+    agent._sleep = lambda seconds: None
+    monkeypatch.setenv("no_proxy", "*")
+    send, headers, stream, ok = Mock(), Mock(), Mock(), Mock()
+    send.sendall.side_effect = [None, ConnectionResetError(errno.ECONNRESET, "fixture-private")]
+    alert = ssl.SSLError(ssl.SSL_ERROR_SSL, "fixture-private")
+    alert.reason = "SSLV3_ALERT_BAD_RECORD_MAC"
+    headers.makefile.side_effect = alert
+    stream.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+    body = json.dumps(reply(1, [say("ok")])).encode()
+    ok.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
+    for sock in (send, headers, stream, ok):
+        sock.version.return_value = "TLSv1.3"
+    dns = socket.gaierror(socket.EAI_AGAIN, "fixture-private")
+    monkeypatch.setattr(socket, "create_connection", Mock(side_effect=[dns, send, headers, stream, ok]))
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", lambda ctx, sock, **kw: sock)
+    assert agent.call_model()["status"] == "completed"
+    r = calltrace.Reader(calltrace.trace_dir(d))
+    first, second, third, fourth, last = [r.responses[n][0] for n in range(1, 6)]
+    assert first["error_type"] == second["error_type"] == "URLError" and third["error_type"] == "SSLError"
+    assert fourth["error_type"] == "StreamInterrupted" and last["ok"] and "network" not in last
+    assert first["network"]["cause"] == "gaierror" and first["network"]["phase"] == "connect"
+    assert second["network"]["phase"] == "send" and second["network"]["errno"] == errno.ECONNRESET
+    assert third["network"]["phase"] == "headers" and third["network"]["ssl_reason"] == alert.reason
+    assert "errno" not in third["network"] and fourth["network"]["phase"] == "response"
+    assert all(r.check(n) for n in r.requests) and len({q["sha"] for q in r.requests.values()}) == 1
+    assert cli.main(["trace", d.name]) == 0
+    out = capsys.readouterr().out
+    assert "gaierror (DNS)" in out and "ConnectionResetError" in out and "sending request" in out
+    assert "HTTPS" in out and "TLSv1.3" in out and "waiting for headers" in out
+    assert alert.reason in out and "fixture-private" not in out
+
+
+def test_trace_keeps_certificate_verification_code_without_retrying(tmp_path, monkeypatch):
+    h = make_session(tmp_path, "https://example.invalid/v1", auth="none")
+    mod = load_runtime(h)
+    agent = mod.Agent(h)
+    agent.start()
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(socket, "create_connection", Mock())
+    error = ssl.SSLCertVerificationError(ssl.SSL_ERROR_SSL, "certificate verify failed")
+    error.reason = "CERTIFICATE_VERIFY_FAILED"
+    error.verify_code = 20
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", Mock(side_effect=error))
+    agent._sleep = Mock(side_effect=AssertionError("certificate failure retried"))
+    with pytest.raises(mod.ModelError, match="certificate verify failed"):
+        agent.call_model()
+    r = calltrace.Reader(calltrace.trace_dir(h))
+    assert len(r.requests) == 1
+    assert r.responses[1][0]["network"] == {"transport": "https", "phase": "handshake",
+                                           "cause": "SSLCertVerificationError", "ssl_reason": error.reason,
+                                           "verify_code": 20}
+
+
+def test_trace_shows_websocket_fallback_even_if_the_http_attempt_succeeds(tmp_path, monkeypatch, capsys):
+    from fakes import FakeResponses
+    from freehand import cli, session
+    from freehand.runtime import wsclient
+    from freehand.runtime.agent import Agent
+    srv = FakeResponses([[say("ok")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True)
+        agent = Agent(d)
+        agent.start()
+        agent.cfg["mid_turn_steering"] = True
+        agent.steerable = True
+        reset = ConnectionResetError(errno.ECONNRESET, "fixture-private")
+        monkeypatch.setattr(wsclient, "WebSocket", Mock(side_effect=reset))
+        assert agent.submit("hello") == ("replied", "ok")
+    finally:
+        srv.close()
+    assert cli.main(["trace", d.name]) == 0
+    out = capsys.readouterr().out
+    assert "1 requests (0 failed)" in out and "WebSocket fallback" in out
+    assert "ConnectionResetError" in out and "fixture-private" not in out
 
 
 def test_removing_a_session_removes_its_trace(tmp_path):

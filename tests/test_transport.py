@@ -254,7 +254,9 @@ def test_an_https_request_reaches_the_network_on_every_python():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    opener = providers._abortable_opener(providers._SocketTracker(None))
+    network = {}
+    opener = providers._abortable_opener(providers._SocketTracker(None), network)
     with pytest.raises(urllib.error.URLError) as failed:
         opener.open(f"https://127.0.0.1:{port}/v1/responses", timeout=5)
     assert isinstance(failed.value.reason, ConnectionRefusedError)
+    assert network == {"transport": "https", "phase": "connect"}

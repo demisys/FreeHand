@@ -22,6 +22,7 @@ freehand acp              # ACP v1 over stdio for editors and other clients (see
 freehand web              # the same sessions in a browser window (see below)
 freehand mcp              # MCP servers: list, add (--persistent for long-lived stdio), remove (see below)
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
+freehand trace <id>       # model calls, failed attempts and context edits (default: latest session here)
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
 freehand doctor           # offline environment and security self-check (no API calls)
 freehand gc               # reclaim disk space under ~/.freehand (--days 30, --dry-run)
@@ -352,9 +353,22 @@ is off when the working directory is your home directory.
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
 | `~/.freehand/skills/` | your skills |
-| `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
+| `~/.freehand/sessions/` | one directory per session: transcript, journal, its list of snapshots |
+| `~/.freehand/trace/` | model requests and outcomes, one directory per session |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
+
+### Diagnosing retries
+
+`freehand trace <id>` lists each attempt, so a failure followed by a successful retry counts as one failed
+attempt, not a failed turn. Failed rows show the request size, elapsed time and UTC timestamp. For network
+errors, look for a socket error or TLS alert alongside `URLError` or `SSLError`. New traces also show where
+an HTTP request failed (connecting, handshake, sending, waiting for headers or reading the response), the TLS
+version if negotiated, and WebSocket fallbacks even when the HTTP retry succeeded. Older traces can show the
+error code but not the phase. A reset or TLS alert alone does not say which machine caused the failure.
+
+The raw trace and `freehand trace <id> --request N` can contain private prompts, files and tool output.
+Share the relevant summary rows instead.
 
 ## Prices
 

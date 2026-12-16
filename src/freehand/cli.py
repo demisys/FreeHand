@@ -750,8 +750,58 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     return 0
 
 
+def _trace_network(outcome: dict) -> str:
+    """A short diagnosis, never a dump of an exception, URL or service error body."""
+    import re
+    network = outcome.get("network") or {}
+    kind = outcome.get("error_type") or ""
+    if not network:
+        # Old traces have only the exception string. Extract known prefixes, not the text following them.
+        if kind != "URLError" and not kind.startswith("SSL"):
+            return ""
+        error = (outcome.get("error") or "").removeprefix("<urlopen error ")
+        ssl = re.match(r"\[SSL: ([A-Z0-9_]{1,80})\]", error)
+        if ssl:
+            return ssl[1]
+        code = re.match(r"\[(?:Errno|WinError) -?\d{1,6}\](?: Connection reset by peer)?", error)
+        if code:
+            return code[0]
+        return "timed out" if error.startswith("timed out") else ""
+
+    parts = []
+    if network.get("status"):
+        parts.append(f"HTTP {network['status']}")
+    elif network.get("cause") and network["cause"] != kind:
+        parts.append("gaierror (DNS)" if network["cause"] == "gaierror" else network["cause"])
+    if "errno" in network:
+        parts.append(f"[Errno {network['errno']}]")
+    if network.get("ssl_reason"):
+        parts.append(network["ssl_reason"])
+    if "verify_code" in network:
+        parts.append(f"verify code {network['verify_code']}")
+    transports = {"http": "HTTP", "https": "HTTPS", "websocket": "WebSocket"}
+    transport = transports.get(network.get("transport")) if kind else None
+    phase = {"connect": "connecting", "handshake": "handshake", "send": "sending request",
+             "headers": "waiting for headers", "response": "reading response"}.get(network.get("phase"))
+    return " · ".join(filter(None, (" ".join(parts), transport, network.get("tls_version"), phase)))
+
+
+def _trace_failure(request: dict, outcome: dict) -> str:
+    parts = [f"failed: {outcome.get('status') or outcome.get('error_type') or 'no answer'}"]
+    detail = _trace_network(outcome)
+    if detail:
+        parts.append(detail)
+    if "bytes" in request:
+        parts.append(f"{request['bytes'] / 1024:,.0f} KiB")
+    if "latency_s" in outcome:
+        parts.append(f"{outcome['latency_s']:.3f}s")
+    if "ts" in outcome:
+        parts.append(time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(outcome["ts"])))
+    return " · ".join(parts)
+
+
 def cmd_trace(args: argparse.Namespace) -> int:
-    """What every model call of a session was sent and got back, from its log/trace (see runtime/calltrace.py)."""
+    """What every model call of a session was sent and got back (see runtime/calltrace.py)."""
     import json
     from freehand import session
     from freehand.runtime import calltrace
@@ -785,6 +835,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
         print(f"{len(r.requests) - len(bad)} of {len(r.requests)} requests rebuild exactly as sent"
               + (f"; these do not: {', '.join(map(str, bad))}" if bad else ""))
         return 1 if bad else 0
+    fallbacks = {note["n"]: note for note in r.notes if note.get("kind") == "transport_fallback"}
     edits: dict[int, list[dict]] = {}
     for ev in r.edits:
         edits.setdefault(ev["turn"], []).append(ev)
@@ -801,7 +852,11 @@ def cmd_trace(args: argparse.Namespace) -> int:
         o = outs[-1]
         u = o.get("usage") or {}
         what = (f"ok · {u.get('input_tokens', 0):,} in, {u.get('output_tokens', 0):,} out" if o.get("ok")
-                else f"failed: {o.get('status') or o.get('error_type') or 'no answer'}" if o else "no outcome (cut short)")
+                else _trace_failure(rec, o) if o else "no outcome (cut short)")
+        if n in fallbacks:
+            what += " · WebSocket fallback"
+            if detail := _trace_network(fallbacks[n]):
+                what += f" ({detail})"
         print(f"{n:>4}  {rec['turn']:>4}  {rec['items']:>5}  {len(rec['add']):>4}  {what}")
     print("freehand trace ID --request N prints a request exactly as sent; --verify checks them all.")
     return 0

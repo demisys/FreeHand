@@ -627,6 +627,26 @@ def image_input_error(body: str) -> bool:
                           r"\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b", body, re.I))
 
 
+def _network_details(exc: BaseException, progress: dict[str, Any]) -> dict[str, Any]:
+    """Keep machine-readable causes separate from free-form error text, which can include private data."""
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException) else exc
+    if isinstance(exc, StreamInterrupted) and isinstance(exc.__context__, OSError):
+        cause = exc.__context__
+    details = {**progress, "cause": type(cause).__name__}
+    if isinstance(cause, ssl.SSLError):
+        # SSL error numbers belong to OpenSSL, not the system errno table.
+        reason = getattr(cause, "reason", None)
+        if isinstance(reason, str) and re.fullmatch(r"[A-Z0-9_]{1,80}", reason):
+            details["ssl_reason"] = reason
+        if isinstance(getattr(cause, "verify_code", None), int):
+            details["verify_code"] = cause.verify_code
+    elif isinstance(cause, OSError) and isinstance(cause.errno, int):
+        details["errno"] = cause.errno
+    if isinstance(getattr(exc, "status", None), int):
+        details["status"] = exc.status
+    return details
+
+
 def _connection_problem(exc: BaseException | None) -> str:
     """What went wrong with a connection, in words rather than an exception's repr."""
     if isinstance(exc, StreamInterrupted):
@@ -1236,8 +1256,12 @@ class Agent:
             self.meta["throttle_wait_s"] += wait
         return True
 
-    def fallback_http(self, detail: str) -> None:
+    def fallback_http(self, detail: str, exc: Exception | None = None) -> None:
         self._ws_off = True
+        # A failed upgrade and the HTTP retry can share one request number and a successful outcome.
+        if self._req is not None:
+            network = _network_details(exc, self._network_trace) if exc else self._network_trace
+            self.trace.note(self._req, "transport_fallback", network=network)
         message = "Falling back from WebSockets to HTTPS transport."
         self.log(f"{message} {detail}")
         self.observe("transport_fallback", message=message, detail=detail[:2000])
@@ -1248,12 +1272,15 @@ class Agent:
         self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"
+        self._network_trace: dict[str, Any] = {}
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
+            network = isinstance(exc, StreamInterrupted) or (isinstance(exc, NETWORK_ERRORS) and network_error(exc))
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
-                          error=str(getattr(exc, "body", None) or exc))
+                          error=str(getattr(exc, "body", None) or exc),
+                          **({"network": _network_details(exc, self._network_trace)} if network else {}))
             raise
         out["_latency_s"] = now() - t1
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),

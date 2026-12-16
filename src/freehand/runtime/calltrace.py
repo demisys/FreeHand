@@ -9,6 +9,11 @@ removed, so the model must not be able to look it up there. Two files:
          "items": 43, "sha": ..., "bytes": ...}
         {"n": 7, "kind": "response", "ts": ..., "ok": true, "latency_s": ..., "output": [h, ...], "usage": {...}}
         {"n": 8, "kind": "response", "ts": ..., "ok": false, "status": 429, "error": "<the whole error body>"}
+                     network failures may also carry structured details, separate from the exception text:
+        {"n": 9, "kind": "response", "ts": ..., "ok": false, "error_type": "URLError", "error": ...,
+         "network": {"transport": "https", "phase": "send", "cause": "ConnectionResetError", "errno": 104}}
+                     a WebSocket fallback can precede a successful HTTP response for the same request:
+        {"n": 10, "kind": "transport_fallback", "ts": ..., "network": {"transport": "websocket", ...}}
                      per context edit, the hashes it removed, added (what the model wrote) and the list after it:
         {"kind": "edit", "ts": ..., "turn": 9, "when": "mid-turn", "removed": [h, ...], "added": [h, ...], "after": [...]}
                      and notes about a request, such as a streamed reasoning summary:
