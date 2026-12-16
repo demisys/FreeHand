@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import time
 import uuid
@@ -1082,6 +1083,23 @@ def front_matter(text: str) -> dict[str, str]:
     return out
 
 
+def read_command_file(path: Path, limit: int = -1) -> str | None:
+    """Read a skill or Markdown command only from a regular file."""
+    def nonblocking(name: str, flags: int) -> int:
+        return os.open(name, flags | os.O_NONBLOCK)
+
+    try:
+        if not path.is_file():
+            return None
+        # The path can change after is_file(). Never wait for a FIFO writer, and check the file we actually opened.
+        with open(path, encoding="utf-8", errors="replace", opener=nonblocking) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            return f.read(limit)
+    except OSError:
+        return None
+
+
 def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
     """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
     dirs = [auth.home() / "skills"]
@@ -1098,10 +1116,10 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     found: dict[str, dict[str, str]] = {}
     for root in skill_dirs(cwd, project):
         for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
-            try:
-                meta = front_matter(f.read_text(encoding="utf-8", errors="replace")[:8000])
-            except OSError:
+            text = read_command_file(f, limit=8000)
+            if text is None:
                 continue
+            meta = front_matter(text)
             name = meta.get("name") or f.parent.name
             found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
                            "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}

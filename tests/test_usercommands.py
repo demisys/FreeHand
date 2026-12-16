@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import io
+import os
+
 from rich.console import Console
 
 from freehand import hooks, session, ui, usercommands
@@ -31,6 +33,26 @@ def test_commands_come_from_files_skills_and_freehand_and_expand_with_their_argu
     assert usercommands.expand(project, "/init", project=False).startswith("Look through this repository")
     assert "Do not change any file." in usercommands.expand(project, "/review", project=False)
     assert usercommands.expand(project, "/nothing here", project=False) is None
+
+
+def test_expansion_skips_a_command_replaced_by_a_nonregular_file(tmp_path, isolated_home, monkeypatch):
+    commands = isolated_home / "commands"
+    commands.mkdir(parents=True)
+    template = tmp_path / "template.md"
+    template.write_text("Check $ARGUMENTS")
+    command = commands / "check.md"
+    command.symlink_to(template)
+    assert usercommands.expand(tmp_path, "/check this") == "Check this"
+    available = usercommands.available
+
+    def replace_after_discovery(*args):
+        menu = available(*args)
+        command.unlink()
+        command.symlink_to(os.devnull)
+        return menu
+
+    monkeypatch.setattr(usercommands, "available", replace_after_discovery)
+    assert usercommands.expand(tmp_path, "/check this") is None
 
 
 def test_run_headless_uses_session_workdir_for_hooks_renderer_and_commands(tmp_path, isolated_home, monkeypatch):

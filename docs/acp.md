@@ -94,8 +94,11 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   `_session/steering`, start the first text block with `/name` and optional arguments, e.g. `/release check tags`.
   Attachments can come before or after that block. Freehand expands the command in place. Only arguments in
   that same text block fill `$ARGUMENTS`; attachments and later text blocks are kept once, outside the template.
-  Unknown names and commands preceded by a space are sent literally. Skills marked `disable-model-invocation: true`
-  are still available by name.
+  Unknown names and commands preceded by a space are sent literally.
+  Freehand reads skills and commands from regular files only. Skill names and command filenames (without `.md`)
+  must match `[a-z0-9][a-z0-9_-]{0,39}` after lowercasing. Skills marked `disable-model-invocation: true` are
+  still available by name under the same rules: `/verify-fix` is valid, but a skill named `verify.fix` or one
+  with more than 40 characters won't appear in the command menu.
 - `/compact` is reserved. `initialize` advertises `_meta.compaction.supported: true`. Send a text-only
   `session/prompt` with `/compact` or `/compact keep the test results` between turns. The reply reports the size
   change, not the summary. `session/load` still replays the original messages.
@@ -164,7 +167,9 @@ Session isolation prevents accidental configuration crossover, not access by ano
 
 Opening an ACP session does not automatically trust its project. Freehand includes project instructions, skills
 and Markdown commands only if the project was trusted when the session was created. Loading a session keeps that
-choice. Run Freehand interactively in the project to make that trust decision. See [security.md](security.md).
+choice. Without an explicit trust decision in the loaded configuration, ACP only lists and expands built-in and
+personal commands and skills. Run Freehand interactively in the project to make that trust decision.
+See [security.md](security.md).
 
 Freehand supports macOS and Linux, and Windows through WSL. In WSL the agent, `cwd`, command paths and loopback MCP
 endpoint must be reachable from the same environment; a Windows host's `127.0.0.1` is not necessarily the agent's.

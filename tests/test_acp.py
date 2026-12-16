@@ -868,6 +868,53 @@ def test_command_expands_in_place_after_an_attachment(peers, tmp_path, isolated_
         srv.close()
 
 
+@pytest.mark.parametrize("relative", ["commands/pipe.md", "skills/pipe/SKILL.md"])
+def test_command_discovery_skips_named_pipes(peers, tmp_path, isolated_home, manual_skill, relative):
+    pipe = isolated_home / relative
+    pipe.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(pipe)
+    peer = peers()
+    peer.initialize()
+    rid = peer.send("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+    try:
+        response = peer.until(lambda m: m.get("id") == rid, timeout=5)
+    except queue.Empty:
+        peer.proc.terminate()  # Interrupt the blocked open so the peer can shut down.
+        pytest.fail(f"session/new waited for a writer on {relative}")
+    assert response["result"]["sessionId"]
+    menu, = updates(peer, "available_commands_update")
+    names = {c["name"] for c in menu["availableCommands"]}
+    assert "pipe" not in names and "verify-fix" in names
+
+
+@pytest.mark.parametrize("load", [False, True])
+def test_invalid_config_never_grants_project_commands(tmp_path, manual_skill, load):
+    from freehand import acp
+    commands = tmp_path / ".freehand" / "commands"
+    commands.mkdir(parents=True)
+    (commands / "local.md").write_text("Project instructions")
+    session.set_trust(tmp_path, False)
+    session.save_setting("progress_updates", "false")  # Not a boolean: the runtime falls back to defaults.
+    params = {"cwd": str(tmp_path), "mcpServers": []}
+    if load:
+        params["sessionId"] = session.create(tmp_path, interactive=True).name
+    wire = []
+    server = acp.Server(wire.append)
+    try:
+        server.open(params, load=load)
+        conv, = server.sessions.values()
+        saved = json.loads((conv.ctl.dir / "config.json").read_text())
+        assert saved["project_instructions"] is False
+        menu = wire[-1]["params"]["update"]["availableCommands"]
+        names = {c["name"] for c in menu}
+        assert {"verify-fix", "compact", "review"} <= names
+        assert "local" not in names
+        assert conv.expand(["/local"], 0) == "/local"
+        assert str(manual_skill) in conv.expand(["/verify-fix"], 0)
+    finally:
+        server.close()
+
+
 @pytest.mark.parametrize("trusted", [False, True])
 def test_loaded_commands_use_the_sessions_original_trust(peers, tmp_path, trusted):
     skill = tmp_path / ".agents" / "skills" / "deploy" / "SKILL.md"

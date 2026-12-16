@@ -54,9 +54,8 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
             name = f.stem.lower()
             if not NAME.fullmatch(name):
                 continue
-            try:
-                text = f.read_text(encoding="utf-8", errors="replace")[:20000]
-            except OSError:
+            text = session.read_command_file(f, limit=20000)
+            if text is None:
                 continue
             about = session.front_matter(text).get("description") or _first_line(text)
             found[name] = {"name": name, "description": " ".join(about.split())[:200], "kind": "file",
@@ -79,10 +78,10 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str |
     elif command["kind"] == "skill":
         body = f"Use the `{name}` skill: read {command['path']} first and follow it.\n\n$ARGUMENTS"
     else:
-        try:
-            body = _without_front_matter(Path(command["path"]).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+        template = session.read_command_file(Path(command["path"]))
+        if template is None:
             return None
+        body = _without_front_matter(template)
     if "$ARGUMENTS" in body:
         body = body.replace("$ARGUMENTS", args)
     elif args:

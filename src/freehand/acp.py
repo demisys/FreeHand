@@ -130,7 +130,8 @@ class Conversation:
         ctl.listeners.append(self.event)
 
     def trusted(self) -> bool:
-        return self.ctl.agent.cfg.get("project_instructions", True) is not False
+        # A rejected session config leaves the runtime defaults without a project trust decision.
+        return self.ctl.agent.cfg.get("project_instructions") is True
 
     def available_commands(self) -> list[dict]:
         commands = [{"name": name, **spec} for name, spec in ACP_COMMANDS.items()]
