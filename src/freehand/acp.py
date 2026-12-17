@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from freehand import __version__, acp_mcp, control, mcp, session, ui
+from freehand import __version__, acp_mcp, control, mcp, session, ui, usercommands
 from freehand.runtime import osutil
 from freehand.runtime.agent import image_part
 
@@ -25,6 +25,11 @@ SESSION_IN_USE = 1001  # Application errors live outside the JSON-RPC and ACP re
 PROMPT_NOT_SENT = "Session is running in another Freehand process; the prompt was not sent."
 EFFORT_SETTING = "reasoning_effort"
 MAX_BYTES = 16 * 1024 * 1024
+ACP_COMMANDS = {
+    "compact": {"description": "Ask the model to trim its context for the next turn",
+                "input": {"hint": "Optional instructions about what to keep"},
+                "_meta": {"freehand/command": {"kind": "builtin"}}},
+}
 
 
 class RpcError(Exception):
@@ -48,10 +53,11 @@ def session_id(params: dict[str, Any]) -> str:
     return sid
 
 
-def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
+def content(blocks: Any) -> tuple[list[str], list[tuple[str, bytes]], int | None]:
     if not isinstance(blocks, list) or not blocks:
         raise RpcError(-32602, "prompt must be a nonempty list of content blocks.")
     texts, images = [], []
+    first_text = None
     for block in blocks:
         if not isinstance(block, dict):
             raise RpcError(-32602, "Content blocks must be objects.")
@@ -60,6 +66,9 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
             text = block.get("text")
             if not isinstance(text, str):
                 raise RpcError(-32602, "Text content must be a string.")
+            # Resource labels and contents also go into texts, but only an explicit text block can invoke a command.
+            if first_text is None:
+                first_text = len(texts)
             texts.append(text)
         elif kind == "resource_link":
             texts.append(f"{string(block, 'name')}: {string(block, 'uri')}")
@@ -90,10 +99,18 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
                 raise RpcError(-32602, "Image content requires a supported image MIME type.")
         else:
             raise RpcError(-32602, "Unsupported prompt content type.")
-    text = "\n\n".join(texts)
-    if len(images) > control.IMAGES_MAX or not (text.strip() or images):
+    if len(images) > control.IMAGES_MAX or not (images or any(t.strip() for t in texts)):
         raise RpcError(-32602, "The prompt is empty or contains too many images (maximum 8).")
-    return text, images
+    return texts, images, first_text
+
+
+# Never send a provider response, an OS error or unexpected exception text as a protocol diagnostic.
+COMPACTION_DIAGNOSTICS = {ui.compaction_note({"error": reason}) for reason in (
+    "no complete messages to compact", "not enough context space to generate a summary",
+    "the summary was empty, incomplete, refused, or contained tool calls",
+    "the model did not return a compaction plan", "invalid summary or group numbers",
+    "the summary would not reduce the context", "the transcript changed while summarizing; kept the edit",
+)}
 
 
 class Conversation:
@@ -105,12 +122,40 @@ class Conversation:
         self.cancel_done = threading.Event()
         self.cancel_done.set()
         self.status = "error"
+        self.compaction_error = ""
         self.not_sent = False               # the turn ended before the prompt was recorded
         self.thought_state: Literal["streaming", "ended"] | None = None
         self.tool: str | None = None
         self.output = ""
+        self.steers: dict[str, Callable[[str], None]] = {}
         self.finished: threading.Thread | None = None
         ctl.listeners.append(self.event)
+
+    def trusted(self) -> bool:
+        # A rejected session config leaves the runtime defaults without a project trust decision.
+        return self.ctl.agent.cfg.get("project_instructions") is True
+
+    def available_commands(self) -> list[dict]:
+        commands = [{"name": name, **spec} for name, spec in ACP_COMMANDS.items()]
+        for cmd in usercommands.available(self.ctl.cwd, self.trusted(), ACP_COMMANDS):
+            source = {"kind": cmd["kind"]}
+            if cmd["kind"] == "skill":
+                source["scope"] = cmd["scope"]
+                path = str(Path(cmd["path"]).absolute())
+                # Undecodable file names must not break the UTF-8 stream or point the client to a different file.
+                with contextlib.suppress(UnicodeEncodeError):
+                    path.encode("utf-8")
+                    source["path"] = path
+            commands.append({"name": cmd["name"], "description": cmd["description"],
+                             "input": {"hint": "Optional arguments"}, "_meta": {"freehand/command": source}})
+        return commands
+
+    def expand(self, texts: list[str], first_text: int | None) -> str:
+        if first_text is not None and texts[first_text].startswith("/"):
+            # A template can repeat $ARGUMENTS; attachments and later blocks must only be sent once.
+            command = texts[first_text]
+            texts[first_text] = usercommands.expand(self.ctl.cwd, command, self.trusted(), ACP_COMMANDS) or command
+        return "\n\n".join(texts)
 
     def config_options(self) -> dict:
         with self.ctl.lock:
@@ -141,6 +186,18 @@ class Conversation:
         self.write({"jsonrpc": "2.0", "method": "session/update",
                     "params": {"sessionId": self.ctl.dir.name, "update": update}})
 
+    def usage(self, kind: str, used: int | None, **counts: int | None) -> None:
+        agent = self.ctl.agent
+        size = agent.cfg.get("context_window")
+        if type(size) is not int or size <= 0 or type(used) is not int or used < 0:
+            return
+        meta = {"kind": kind, "turn": agent.meta["turn"], "capturedAt": time.time_ns() // 1_000_000}
+        model = agent.cfg.get("model")
+        if isinstance(model, str) and model:
+            meta["model"] = model
+        meta.update({key: value for key, value in counts.items() if type(value) is int and value >= 0})
+        self.update(sessionUpdate="usage_update", used=used, size=size, _meta={"freehand/usage": meta})
+
     def text(self, kind: str, text: str, *, complete: bool = False) -> None:
         if not text:
             return
@@ -170,7 +227,31 @@ class Conversation:
             if not self.active:
                 return
             kind = event["type"]
-            if kind in ("text", "reasoning"):
+            if kind == "user":
+                self.status = "running"
+                receipt = self.steers.pop(event.get("queue_id"), None)
+                if receipt:
+                    receipt("injected")
+            elif kind == "model_usage":
+                self.usage("model_call", event["input_tokens"], requestedAt=event["requested_at_ms"],
+                           cachedTokens=event["cached_tokens"], cacheWriteTokens=event["cache_write_tokens"])
+            elif kind == "context_edit":
+                before, after = event.get("tokens_before"), event.get("tokens_after")
+                if before is not None and after is not None and after < before:
+                    self.usage("transcript_edit", after, tokensBefore=before)
+            elif kind == "compaction":
+                if event["success"]:
+                    self.usage("compaction", event["tokens_after"], tokensBefore=event["tokens_before"])
+                if not event.get("manual"):
+                    return
+                self.status = "replied" if event["success"] else "compaction_failed"
+                if event["success"]:
+                    self.text("agent_message_chunk", event["note"])
+                else:
+                    note = event["note"]
+                    self.compaction_error = (note if note in COMPACTION_DIAGNOSTICS else
+                                             "Freehand could not compact the context.")
+            elif kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind == "block_end" and self.thought_state == "streaming":
                 self.thought_state = "ended"
@@ -187,13 +268,19 @@ class Conversation:
                 self.tool = None
             elif kind == "turn_end":
                 self.status = event["status"]
+                # Only the ACP client may start the next prompt with unread input, not Controller.work.
+                if self.steers and self.status in ("replied", "done"):
+                    self.ctl.agent.take_pending()
                 # only a session another process took first ends in an error with the message handed back
                 self.not_sent = self.status == "error" and bool(event.get("not_sent"))
                 if self.status not in ("replied", "interrupted", "error"):
                     self.text("agent_message_chunk", event.get("summary", ""))
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
-        text, images = content(blocks)
+        texts, images, first_text = content(blocks)
+        compact = re.match(r"^/compact(?:\s|$)", texts[0] if texts else "")
+        if compact and any(block["type"] != "text" for block in blocks):
+            raise RpcError(-32602, "/compact does not accept attachments.")
         with self.lock:
             if self.active:
                 raise RpcError(SESSION_IN_USE, "A prompt is already running in this session.")
@@ -201,7 +288,10 @@ class Conversation:
             self.thought_state = None
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
         try:
-            self.ctl.send(text, images)
+            if compact:
+                self.ctl.send("\n\n".join(texts)[compact.end():], compact=True)
+            else:
+                self.ctl.send(self.expand(texts, first_text), images)
         except Exception:
             self.active = False
             raise
@@ -220,19 +310,40 @@ class Conversation:
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
                     if self.not_sent:
                         reply = {"error": {"code": SESSION_IN_USE, "message": PROMPT_NOT_SENT}}
+                    elif compact and self.status == "replied":
+                        # The transcript is already committed, even if a late cancel crossed its receipt.
+                        reply = {"result": {"stopReason": "end_turn"}}
                     elif self.cancelled or self.status == "interrupted":
                         reply = {"result": {"stopReason": "cancelled"}}
+                    elif self.status == "compaction_failed":
+                        reply = {"error": {"code": -32603, "message": self.compaction_error}}
                     elif self.status in reasons:
                         reply = {"result": {"stopReason": reasons[self.status]}}
                     else:
                         reply = {"error": {"code": -32603,
                                            "message": "The Freehand turn failed or reached a usage limit."}}
+                    # Return unread messages to the client before it closes the turn or retries them.
+                    self.ctl.agent.take_pending()
+                    for receipt in self.steers.values():
+                        receipt("promptRequired")
+                    self.steers.clear()
                     self.active = False
                     finish(rid, reply)
                     return
 
         self.finished = threading.Thread(target=wait, name="freehand-acp-prompt", daemon=True)
         self.finished.start()
+
+    def steer(self, blocks: Any, receipt: Callable[[str], None]) -> None:
+        texts, images, first_text = content(blocks)
+        text = self.expand(texts, first_text)
+        # Controller.send starts a new worker when idle. Check and enqueue under the same lock, in event order.
+        with self.ctl.lock, self.lock:
+            if not self.active or self.cancelled or self.status != "running" or not self.ctl.busy:
+                receipt("promptRequired")
+                return
+            self.ctl.send(text, images, mode="steer")
+            self.steers[self.ctl.waiting[-1]["id"]] = receipt
 
     def cancel(self) -> None:
         with self.lock:
@@ -317,7 +428,7 @@ class Server:
             if not isinstance(params, dict):
                 raise RpcError(-32602, "params must be an object.")
             result = self.dispatch(method, params, rid)
-            if method == "session/prompt":
+            if method in ("session/prompt", "_session/steering"):
                 return
             reply = {"result": result}
         except RpcError as exc:
@@ -349,6 +460,8 @@ class Server:
             self.is_orca = isinstance(client, dict) and client.get("name") == "orca"
             self.initialized = True
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
+                    "_meta": {"steering": {"supported": True, "acknowledgesDelivery": True},
+                              "compaction": {"supported": True}},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
                                           "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
@@ -356,7 +469,7 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/set_config_option", "session/prompt", "session/cancel"):
+        if method not in ("session/set_config_option", "session/prompt", "session/cancel", "_session/steering"):
             raise RpcError(-32601, "Method not found")
         sid = session_id(params)
         conv = self.sessions.get(sid)
@@ -364,7 +477,9 @@ class Server:
             raise RpcError(-32002, "Unknown sessionId; create or load the session first.", sessionId=sid)
         if method == "session/set_config_option":
             return conv.set_config_option(string(params, "configId"), string(params, "value"))
-        if method == "session/cancel":
+        if method == "_session/steering":
+            conv.steer(params.get("prompt"), lambda outcome: self.finish(rid, {"result": {"outcome": outcome}}))
+        elif method == "session/cancel":
             conv.cancel()
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
@@ -406,7 +521,7 @@ class Server:
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names
-            if load and not ctl.fresh:
+            if load and ctl.agent.has_user_turn:
                 ctl.mcp_refresh = ("<context>\nMCP connections have been refreshed for this session. "
                                    "The current server list replaces the earlier list.\n"
                                    + (mcp.note(names, session.own_command() + " mcp") if names else "No MCP servers.")
@@ -414,6 +529,7 @@ class Server:
             conv = Conversation(ctl, broker, self.write)
             if load:
                 conv.replay()
+            conv.update(sessionUpdate="available_commands_update", availableCommands=conv.available_commands())
             result = conv.config_options()
             self.sessions[directory.name] = conv
         except Exception:

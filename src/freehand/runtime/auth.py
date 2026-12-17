@@ -118,23 +118,42 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def api_opener(*, track: Callable[[Any], Any] | None = None,
-               check_cancel: Callable[[], None] | None = None) -> urllib.request.OpenerDirector:
-    """Only the configured endpoint may receive an API request, including its headers and body."""
+               check_cancel: Callable[[], None] | None = None,
+               progress: dict[str, Any] | None = None) -> urllib.request.OpenerDirector:
+    """Only the configured endpoint may receive an API request, including its headers and body.
+    *progress* is kept up to date with the transport, phase and TLS version, to tell where a request failed."""
+    progress = {} if progress is None else progress
+
     def create(*args: Any, **kwargs: Any) -> Any:
         sock = connect_tcp(*args, **kwargs, check_cancel=check_cancel)
+        if progress["transport"] == "https":
+            progress["phase"] = "handshake"
         return track(sock) if track else sock
 
-    class _HTTPConn(http.client.HTTPConnection):
+    # urllib wraps both connect and send failures in URLError. Record progress at the HTTP boundary instead.
+    class _Progress:
         def connect(self) -> None:
+            https = isinstance(self, http.client.HTTPSConnection)
+            progress.update(transport="https" if https else "http", phase="connect")
             self._create_connection = create
             super().connect()
+            if https:
+                if track:
+                    track(self.sock)
+                progress["tls_version"] = self.sock.version()
+            progress["phase"] = "send"
 
-    class _HTTPSConn(http.client.HTTPSConnection):
-        def connect(self) -> None:
-            self._create_connection = create
-            super().connect()
-            if track:
-                track(self.sock)
+        def getresponse(self) -> Any:
+            progress["phase"] = "headers"
+            response = super().getresponse()
+            progress["phase"] = "response"
+            return response
+
+    class _HTTPConn(_Progress, http.client.HTTPConnection):
+        pass
+
+    class _HTTPSConn(_Progress, http.client.HTTPSConnection):
+        pass
 
     class _HTTPHandler(urllib.request.HTTPHandler):
         def http_open(self, req: urllib.request.Request) -> Any:

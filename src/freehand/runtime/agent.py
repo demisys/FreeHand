@@ -43,7 +43,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator, NamedTuple
+from typing import Any, Callable, Collection, Iterator, NamedTuple
 
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
@@ -98,8 +98,10 @@ def _per_million(inp: float, cached: float, write: float, out: float) -> dict[st
 # output. A request with more than LONG_CONTEXT_ABOVE input tokens is billed entirely at its "long" rates.
 # Prices change: pricing_per_token in a session's config.json overrides this table.
 LONG_CONTEXT_ABOVE = 272_000
+_ASTRA_6_2_RATES = {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)}
 PRICING: dict[str, dict[str, Any]] = {
-    "gpt-6.2-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
+    "gpt-6.3-astra": _ASTRA_6_2_RATES,
+    "gpt-6.2-astra": _ASTRA_6_2_RATES,
     "gpt-6.2-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
     "gpt-6.1-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
     "gpt-6.1-terra": {**_per_million(1, 0.05, 1.25, 5), "long": _per_million(2, 0.10, 2.50, 7.50)},
@@ -648,6 +650,26 @@ def image_input_error(body: str) -> bool:
                           r"\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b", body, re.I))
 
 
+def _network_details(exc: BaseException, progress: dict[str, Any]) -> dict[str, Any]:
+    """Keep machine-readable causes separate from free-form error text, which can include private data."""
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, BaseException) else exc
+    if isinstance(exc, StreamInterrupted) and isinstance(exc.__context__, OSError):
+        cause = exc.__context__
+    details = {**progress, "cause": type(cause).__name__}
+    if isinstance(cause, ssl.SSLError):
+        # SSL error numbers belong to OpenSSL, not the system errno table.
+        reason = getattr(cause, "reason", None)
+        if isinstance(reason, str) and re.fullmatch(r"[A-Z0-9_]{1,80}", reason):
+            details["ssl_reason"] = reason
+        if isinstance(getattr(cause, "verify_code", None), int):
+            details["verify_code"] = cause.verify_code
+    elif isinstance(cause, OSError) and isinstance(cause.errno, int):
+        details["errno"] = cause.errno
+    if isinstance(getattr(exc, "status", None), int):
+        details["status"] = exc.status
+    return details
+
+
 def _connection_problem(exc: BaseException | None) -> str:
     """What went wrong with a connection, in words rather than an exception's repr."""
     if isinstance(exc, StreamInterrupted):
@@ -937,6 +959,16 @@ class Agent:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
+    def set_steering(self, steer: Callable[[str], bool] | None) -> None:
+        with self._inbox_lock:
+            self._steer = steer
+            if steer is not None:
+                # Before response.create, seed the socket's early queue with messages from the handshake.
+                for text, images in self._inbox:
+                    if images:
+                        break
+                    steer(text)
+
     def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         with self._inbox_lock:
@@ -1053,7 +1085,8 @@ class Agent:
     def switch_api(self, model: str, provider: str, **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
-        reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
+        reasoning is left out (it only verifies for the model that wrote it), and the model is told.
+        Call it within between_turns(): another process may have the session open."""
         self.load_transcript_if_edited(when="between turns")
         old = self.provider.name
         items = _providers.convert(_images.capture(self), old, provider)
@@ -1137,6 +1170,9 @@ class Agent:
             self.meta["transcript_edit_tail"] = self._edit_tail.copy()
         else:
             self.meta.pop("transcript_edit_tail", None)
+        if not self.edited_pending:
+            self.meta.pop("pending_compaction_items", None)
+        self.meta["transcript_edit_tokens"] = self.context_est if self.edited_pending else None
         raw = write_json(self.h / "transcript.json", {"items": self.items})
         self.saved_bytes = len(raw)
         self.transcript_sha = sha(raw)
@@ -1145,6 +1181,13 @@ class Agent:
         # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good and not self.edited_pending:
             shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
+
+    def rollback_items(self, last_good: Path) -> list[dict[str, Any]]:
+        """What a rejected edit goes back to: the last accepted transcript and the input added since the edit."""
+        # A compaction knows where that input begins, notes included. After a hand edit only the input is known.
+        boundary = self.meta.get("pending_compaction_items")
+        added = self._edit_tail if boundary is None else self.items[boundary:]
+        return json.loads(_osutil.read_text(last_good))["items"] + added
 
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json and keep the current turn's unsaved output. An append-only image edit
@@ -1177,6 +1220,7 @@ class Agent:
         if not append_view:
             # What the file now holds, so that a second edit before the next save takes only the items added after it.
             self.saved_len, self.saved_bytes = len(items), len(raw)
+        self.meta.pop("pending_compaction_items", None)
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail and not append_view else ""
@@ -1202,7 +1246,17 @@ class Agent:
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
         disk = read_json(self.state_dir / "meta.json", None)
-        theirs = disk.get("transcript_sha") if isinstance(disk, dict) else None
+        if not isinstance(disk, dict):
+            return False
+        # A billed summary can fail validation without changing a byte of the transcript. Don't reload
+        # the transcript (or discard live Python) just to pick up a newer accounting checkpoint.
+        if disk.get("model_calls", 0) > self.meta["model_calls"]:
+            for key in ("model_calls", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
+                        "reasoning_tokens", "cost_usd", "cost_known", "model_latency_s", "throttle_waits",
+                        "throttle_wait_s"):
+                if key in disk:
+                    self.meta[key] = disk[key]
+        theirs = disk.get("transcript_sha")
         if not theirs or theirs == self.transcript_sha:
             return False
         try:
@@ -1211,7 +1265,6 @@ class Agent:
         except FileNotFoundError:
             return False
         self.load_state()
-        self.context_est = None
         return True
 
     def save_meta(self) -> None:
@@ -1251,11 +1304,13 @@ class Agent:
         meta = read_json(self.state_dir / "meta.json", None)
         if not isinstance(meta, dict):
             meta = {}
+        self.meta.pop("pending_compaction_items", None)
         self.meta.update(meta)
         if type(meta.get("turn")) is not int or meta["turn"] < 0:
             self.meta["turn"] = self._recover_turn()
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         self._edit_tail = list(meta.get("transcript_edit_tail", ())) if self.edited_pending else []
+        self.context_est = meta.get("transcript_edit_tokens") if self.edited_pending else None
         self.trim_model = None
         p = self.h / "transcript.json"
         if not p.exists():
@@ -1312,26 +1367,39 @@ class Agent:
             self.meta["throttle_wait_s"] += wait
         return True
 
-    def fallback_http(self, detail: str) -> None:
+    def fallback_http(self, detail: str, exc: Exception | None = None) -> None:
         self._ws_off = True
+        # A failed upgrade and the HTTP retry can share one request number and a successful outcome.
+        if self._req is not None:
+            network = _network_details(exc, self._network_trace) if exc else self._network_trace
+            self.trace.note(self._req, "transport_fallback", network=network)
         message = "Falling back from WebSockets to HTTPS transport."
         self.log(f"{message} {detail}")
         self.observe("transport_fallback", message=message, detail=detail[:2000])
+        self._requested_at_ms = int(now() * 1000)  # The HTTP retry can reuse the WebSocket trace without sending().
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
         self._req, self._summary = None, ""
+        self._requested_at_ms: int | None = None
         self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"
+        self._network_trace: dict[str, Any] = {}
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
+            network = isinstance(exc, StreamInterrupted) or (isinstance(exc, NETWORK_ERRORS) and network_error(exc))
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
-                          error=str(getattr(exc, "body", None) or exc))
+                          error=str(getattr(exc, "body", None) or exc),
+                          **({"network": _network_details(exc, self._network_trace)} if network else {}))
             raise
         out["_latency_s"] = now() - t1
+        if self._last_transport != "websocket":  # A steered chain reports each response as it finishes.
+            usage = out.get("usage") or {}
+            missing = usage.pop("_unreported", ())
+            self.observe_usage(usage, self._requested_at_ms, missing)
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
@@ -1536,10 +1604,20 @@ class Agent:
         """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
+        self._requested_at_ms = int(now() * 1000)
 
     def _outcome(self, ok: bool, **fields: Any) -> None:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
+
+    def observe_usage(self, usage: dict[str, Any], requested_at_ms: int | None, missing: Collection[str] = ()) -> None:
+        # A summary request counts toward billing, but doesn't measure the conversation's context.
+        if self._compacting or usage.get("input_tokens") is None or "input_tokens" in missing:
+            return
+        details = usage.get("input_tokens_details") or {}
+        self.observe("model_usage", input_tokens=usage["input_tokens"], requested_at_ms=requested_at_ms,
+                     cached_tokens=None if "cached_tokens" in missing else details.get("cached_tokens"),
+                     cache_write_tokens=None if "cache_write_tokens" in missing else details.get("cache_write_tokens"))
 
     def _rates(self, inp: int) -> dict[str, Any]:
         model = str(self.cfg.get("model"))
@@ -1623,49 +1701,69 @@ class Agent:
         self.journal(kind, **fields)
         self.observe(kind, **fields)
 
-    def compact_context(self, *, force: bool = False) -> bool:
+    def compact(self, focus: str = "", *, clear_cancel: bool = True) -> bool:
+        """An explicit, between-turn edit, not a user message or a continuation of the task."""
+        with self.between_turns():
+            if clear_cancel:
+                self.reset_cancel()
+            self._check_cancel()
+            self.load_transcript_if_edited(when="between turns")
+            return self.compact_context(focus=focus)
+
+    def compact_context(self, *, force: bool = False, focus: str | None = None) -> bool:
         opts = _compaction.settings(self.cfg)
         before = _compaction.context_tokens(self)
-        # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
-        # model that keeps its own context short never gets there. The person's start point is for opting in.
-        limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
-        if not force and (limit is None or before <= limit):
-            return False
-        prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
-        if prepared is None:
-            return False
+        manual = focus is not None
+        if focus is not None:
+            starts = _compaction.boundaries(self.items)
+            if not starts:
+                self.compaction_event("compaction_failed", error="no complete messages to compact")
+                return False
+            # Without rolling summaries there may be no usage checkpoint; don't ignore measured input.
+            before = max(before, self.context_est or self.meta["last_context_tokens"])
+            reason, summary_key = "manual", None
+            tasks = [(_compaction.manual_prompt(self.items, starts, self.provider, focus), False)]
+        else:
+            # With rolling summaries off, only the last-resort window edge applies.
+            limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
+            if not force and (limit is None or before <= limit):
+                return False
+            prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
+            if prepared is None:
+                return False
+            reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
+            # A follow-up may change the retained tail without changing the paid summary request at all.
+            summary_key = _compaction.fingerprint([self.provider.name, self.cfg.get("model"), self.cfg.get("api_base"),
+                                                   prepared["previous"], prepared["history"], prepared["prefix"]])
+            if summary_key == self.meta.get("rejected_compaction"):
+                return False
+            kept = prepared["kept"]
+            tasks = []
+            if prepared["history"] or prepared["previous"]:
+                tasks.append((_compaction.prompt(prepared["history"], self.provider, prepared["previous"]), False))
+            if prepared["prefix"]:
+                tasks.append((_compaction.prompt(prepared["prefix"], self.provider, split=True), True))
         self._check_cancel()
-        # A follow-up may change the retained tail without changing the paid summary request at all.
-        summary_key = _compaction.fingerprint([self.provider.name, self.cfg.get("model"), self.cfg.get("api_base"),
-                                               prepared["previous"], prepared["history"], prepared["prefix"]])
-        if summary_key == self.meta.get("rejected_compaction"):
-            return False
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
-        reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
         self.observe("compaction_start", tokens_before=before, reason=reason)
         summary = ""
         try:
             self._compacting = True
-            request = self._summary_request = _compaction.SummaryRequest(self)
+            request = self._summary_request = _compaction.SummaryRequest(self, manual=manual)
             parts = []
-            tasks = [(prepared["history"], prepared["previous"], False)]
-            if prepared["prefix"]:
-                tasks.append((prepared["prefix"], "", True))
-            for messages, previous, split in tasks:
-                if not messages and not previous:
-                    continue
+            for content, split in tasks:
                 # A split summary can have spent the budget on its first part.
                 if stop := self._budget_stop():
                     raise ValueError(stop)
-                content = _compaction.prompt(messages, self.provider, previous, split)
-                request.items = [self.provider.user([{"type": "input_text", "text": content}])]
+                question = self.provider.user([{"type": "input_text", "text": content}])
+                request.items = [*original, question] if manual else [question]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
                 window = original_cfg.get("context_window")
                 if window:
-                    cap = min(cap, int(window) - _compaction.estimate(request.items)
-                              - _compaction.estimate(request.prompt) - 1024)
+                    prefix = before if manual else _compaction.estimate(request.prompt)
+                    cap = min(cap, int(window) - prefix - _compaction.estimate(question) - 1024)
                 if cap < 256:
                     raise ValueError("not enough context space to generate a summary")
                 extra = dict(original_cfg.get("request_extra") or {})
@@ -1673,8 +1771,11 @@ class Agent:
                             "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens",
                             "response_format", "text"):
                     extra.pop(key, None)
-                request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
-                               "parallel_tool_calls": True, "request_extra": extra}
+                request.cfg = {**original_cfg, "mid_turn_steering": "off", "request_extra": extra}
+                if self.provider.name != _providers.COPILOT:
+                    request.cfg["max_output_tokens"] = cap
+                if not manual:
+                    request.cfg["parallel_tool_calls"] = True
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
@@ -1687,6 +1788,8 @@ class Agent:
                     raise ValueError("the summary was empty, incomplete, refused, or contained tool calls")
                 parts.append(("## Current Task (Early Messages)\n" if split else "") + reply.strip())
             summary = "\n\n".join(parts)
+            if manual:
+                summary, kept = _compaction.manual_edit(original, starts, summary)
         except Cancelled:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
@@ -1701,7 +1804,7 @@ class Agent:
             self.save_meta()
         self._check_cancel()
         # A recovery can replace content or remove fields in place. Keep the rollback history untouched.
-        kept = [item.copy() for item in prepared["kept"]]
+        kept = [item.copy() for item in kept]
         if self.provider.name in (_providers.ANTHROPIC, _providers.RESPONSES):
             # Signed thinking and encrypted reasoning belong to the prefix the summary replaced.
             self.provider.strip_reasoning(kept)
@@ -1720,20 +1823,32 @@ class Agent:
             self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
             return False
         archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
-        write_json(archive, {"items": original})
-        self.trace.edit(self.meta["turn"], "compaction", original, replacement)
-        self._summary_key = summary_key
-        self.items = replacement
-        self.request_ends = []
-        self.meta.pop("compaction_usage", None)
-        self.context_est = _compaction.context_tokens(self)
-        self.edited_pending = True
-        self.trim_model = None               # the summary replaced the edit
-        self.save_transcript()
-        self.save_meta()
+        write_json(archive, {"items": original, "provider": self.provider.name})
+        # Archiving can take time. A cancellation before the commit wins; never notify listeners under
+        # the cancellation lock, as a listener can itself interrupt the agent.
+        with self._cancel_lock:
+            if self._cancel.is_set():
+                archive.unlink(missing_ok=True)
+                raise Cancelled()
+            last_good = self.state_dir / "transcript.last_good.json"
+            if self.edited_pending and last_good.is_file():
+                # This replaces an edit the API has not accepted yet. Input sent since that edit must survive a revert.
+                write_json(last_good, {"items": self.rollback_items(last_good)})
+                self._edit_tail = []
+            self.trace.edit(self.meta["turn"], "compaction", original, replacement)
+            self._summary_key = summary_key
+            self.items = replacement
+            self.request_ends = []
+            self.meta.pop("compaction_usage", None)
+            self.context_est = _compaction.context_tokens(self)
+            self.edited_pending = True
+            self.meta["pending_compaction_items"] = len(replacement)
+            self.trim_model = None               # the summary replaced the edit
+            self.save_transcript()
+            self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
+                              reason=reason, fallback=not manual and not opts["enabled"])
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
@@ -1968,6 +2083,13 @@ class Agent:
         self.account({"usage": usage}, keepalive=True)
 
     @contextlib.contextmanager
+    def between_turns(self) -> Iterator[None]:
+        """Refresh under the same lock as the write: even a failed compaction can change usage."""
+        with self._session_lock():
+            self.sync()
+            yield
+
+    @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
         if not _osutil.can_lock():
@@ -2056,24 +2178,34 @@ class Agent:
         return item
 
     def cut_items(self, cut: int) -> None:
-        """Drop the items from *cut* on, also from what a rejected edit would put back."""
-        for item in reversed(self.items[cut:]):
+        """Drop the items from *cut* on. A pending edit stays revertible only if they were all added after it:
+        otherwise the last accepted transcript would bring them back."""
+        removed, self.items = self.items[cut:], self.items[:cut]
+        boundary = self.meta.get("pending_compaction_items")
+        if boundary is not None:
+            self.edited_pending = self.edited_pending and cut >= boundary
+            return
+        for item in reversed(removed):
             if self._edit_tail and self._edit_tail[-1] == item:
                 self._edit_tail.pop()
-        self.items = self.items[:cut]
+            elif _compaction.user_start(item):
+                self.edited_pending = False
+
+    @property
+    def has_user_turn(self) -> bool:
+        # Shared shell output alone is not a turn. Older sessions only recorded the loop counter.
+        return bool(self.items and self.meta.get("has_user_turn", self.meta["turn"]))
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
         Raises SessionBusy while another Freehand process runs a turn of this session."""
         # Unlocked, this save could land inside another process's turn and replace what that turn had written.
-        with self._session_lock():
-            self.sync()
+        with self.between_turns():
             self.load_transcript_if_edited(when="between turns")
             self._append_user(text)
             self.journal("user", text=text, context_only=True)
             self.save_transcript()
-            if self.edited_pending:
-                self.save_meta()
+            self.save_meta()
 
     def can_resume(self, turn: int) -> bool:
         return bool(self.items) and self.meta.get("status") == "error" and self.meta["turn"] == turn
@@ -2101,6 +2233,7 @@ class Agent:
                 else:
                     self._append_user(text, images)
                     self.journal("user", text=text, images=len(images or []))
+                    self.meta["has_user_turn"] = True
                 self.meta["status"] = "running"
                 self.save_transcript()
                 if self.edited_pending:
@@ -2217,27 +2350,17 @@ class Agent:
                     return "context_full", (f"the context no longer fits the model's window{window} tokens "
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 last_good = self.state_dir / "transcript.last_good.json"
-                # Only a manual edit should revert immediately. A compacted tail may just need the same
-                # image, tool-pair or reasoning repair as an ordinary request, without paying for a new summary.
-                if rollback is None and self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(_osutil.read_text(last_good))["items"] + self._edit_tail
-                    self._edit_tail = []
-                    reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
-                    self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
-                                     f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
-                    self.journal("transcript_revert", error=exc.body[:1500])
-                    self.edited_pending = False
-                    self.trim_model = None
-                    self.save_transcript()
-                    self.save_meta()
-                    continue
-                if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
-                    continue
+                # What this run compacted itself is settled last, once the usual repairs have failed.
+                revert = (rollback is None and self.edited_pending and exc.rejects_transcript_edit()
+                          and last_good.is_file())
                 image_rejected = ((exc.status in (400, 422)
                                    and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
                                         or image_input_error(exc.body)))
                                   or (exc.status == 200 and image_input_error(exc.body)))
-                if image_rejected and self.provider.strip_images(self.items):
+                # A user attachment can fail independently of /compact. For arbitrary transcript edits,
+                # keep reverting first: the edit itself might have injected the invalid image.
+                if (image_rejected and (not revert or "pending_compaction_items" in m)
+                        and self.provider.strip_images(self.items)):
                     # A rejected image part poisons every later request, including crash resumes: drop the attachments
                     # and keep going rather than losing the run.
                     # strip_images already leaves the existing rejection marker in place of each image.
@@ -2248,6 +2371,23 @@ class Agent:
                     self.journal("image_strip", error=exc.body[:1000])
                     self.save_transcript()
                     self.save_meta()
+                    continue
+                if revert:
+                    rejected_len = len(self.items)
+                    self.items = self.rollback_items(last_good)
+                    shift = len(self.items) - rejected_len if "pending_compaction_items" in m else 0
+                    self._edit_tail = []
+                    self.context_est = None
+                    reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
+                    self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
+                                     f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
+                    self.journal("transcript_revert", error=exc.body[:1500], checkpoint_shift=shift)
+                    self.edited_pending = False
+                    self.trim_model = None
+                    self.save_transcript()
+                    self.save_meta()
+                    continue
+                if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
                     continue
                 if (exc.status == 400 and re.search(r"reasoning|encrypted|thinking|signature|thought", exc.body, re.I)
                         and self.provider.strip_reasoning(self.items)):
@@ -2262,6 +2402,7 @@ class Agent:
                     # Retrying the restored, over-threshold history would pay for the same summary again.
                     self.meta["rejected_compaction"] = self._summary_key
                     self.items, self.edited_pending = rollback
+                    self.meta.pop("pending_compaction_items", None)   # the position in the summary, now gone
                     if not self.edited_pending:
                         self._edit_tail.clear()
                     self.context_est = _compaction.context_tokens(self)

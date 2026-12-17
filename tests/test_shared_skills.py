@@ -29,7 +29,7 @@ class TestSharedSkills(unittest.TestCase):
         for content in (b"name: " + b"x" * 100_000, "# café\n".encode() * 12_000):
             with self.subTest(prefix=content[:10]):
                 source = BytesIO(b"---\ndescription: Notes\n" + content + b"\nname: late\n")
-                with patch.object(Path, "open", return_value=nullcontext(source)):
+                with patch.object(session, "open_command_file", return_value=nullcontext(source)):
                     result = session.skills(self.home, project=False)
                 self.assertEqual(64 * 1024, source.tell())
                 self.assertEqual("notes", result[0]["name"])
@@ -41,7 +41,7 @@ class TestSharedSkills(unittest.TestCase):
         skill.touch()
         header = "---\r\nname: digest\r\n---\r\n".encode("utf-8-sig")
         source = BytesIO(header + b"x" * 100_000)
-        with patch.object(Path, "open", return_value=nullcontext(source)):
+        with patch.object(session, "open_command_file", return_value=nullcontext(source)):
             result = session.skills(self.home, project=False)
         self.assertEqual(len(header), source.tell())
         self.assertEqual("digest", result[0]["name"])

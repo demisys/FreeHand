@@ -187,6 +187,23 @@ def _retry_after(headers: Any) -> float | None:
     return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
+def token_usage(input_tokens: Any, output_tokens: Any, cached: Any, written: Any,
+                *, separate_cache: bool = False) -> dict[str, Any]:
+    """Traces and accounting need numeric counts; live observations must distinguish missing counts from zero."""
+    counts = {"input_tokens": input_tokens, "cached_tokens": cached, "cache_write_tokens": written}
+    read, write = int(cached or 0), int(written or 0)
+    usage: dict[str, Any] = {
+        "input_tokens": int(input_tokens or 0) + (read + write if separate_cache else 0),
+        "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": write},
+        "output_tokens": int(output_tokens or 0),
+    }
+    missing = [name for name, count in counts.items()
+               if type(count) is not int and not (isinstance(count, str) and count.strip().isdecimal())]
+    if missing:
+        usage["_unreported"] = missing
+    return usage
+
+
 def response_timeout(agent: Any) -> float:
     value = agent.cfg.get("stream_idle_timeout_ms")
     return max(0.001, float(300000 if value is None else value) / 1000)
@@ -361,9 +378,10 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        separate_summary = getattr(agent, "_compacting", False) and not getattr(agent, "extends_conversation", False)
         # Astra renders top-level instructions after the last cacheable message. Keep the prefix off the transcript.
         if (cfg.get("cache_instructions") is True and body["model"] == "gpt-6.3-astra" and agent.prompt
-                and not persistent and not getattr(agent, "_compacting", False)):
+                and not persistent and not separate_summary):
             items.insert(0, self.note(agent.prompt))
             body["instructions"] = ""
         if persistent:
@@ -402,11 +420,11 @@ class Responses:
             except ws.HandshakeError as exc:
                 if exc.status in (401, 429) or exc.status >= 500:
                     raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
-                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).")
+                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", exc)
             except (ws.Closed, OSError, TimeoutError) as exc:
                 agent._check_cancel()
                 # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
-                agent.fallback_http(f"WebSocket connection failed ({exc}).")
+                agent.fallback_http(f"WebSocket connection failed ({exc}).", exc)
         agent._last_transport = "http"
         agent._response_started = False
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
@@ -441,6 +459,7 @@ class Responses:
         ws_mod = _wsclient()
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
+            agent._network_trace = {"transport": "websocket", "phase": "connect"}
             ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
                                   timeout=response_timeout(agent), on_socket=tracker.track,
                                   check_cancel=getattr(agent, "_check_cancel", None))
@@ -449,13 +468,15 @@ class Responses:
             request["type"] = "response.create"
             lock = threading.Lock()
             state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
+            requested_at_ms = agent._requested_at_ms
 
             def send_steer(text: str) -> bool:        # with the lock held
+                sent_at_ms = int(time.time() * 1000)
                 try:
                     ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": text})
                 except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
                     return False
-                state["pending"].append(text)
+                state["pending"].append((text, sent_at_ms))
                 return True
 
             def steer(text: str) -> bool:
@@ -475,8 +496,10 @@ class Responses:
             agent._resp = ws
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
-                agent._steer = steer                          # before the request: a message typed at once is not lost
+                agent.set_steering(steer)
+                agent._network_trace["phase"] = "send"
                 ws.send_json(request)
+                agent._network_trace["phase"] = "response"
                 watch.start()
                 while True:
                     try:
@@ -502,10 +525,12 @@ class Responses:
                         if kind == "response.created":
                             with lock:
                                 if state["current"] is not None:      # a continuation: it carries what was steered in
-                                    output.extend(self.user([{"type": "input_text", "text": t}])
-                                                  for t in state["accepted"])
-                                    consumed.extend(state["accepted"])
-                                    state["accepted"] = []
+                                    accepted, state["accepted"] = state["accepted"], []
+                                    # Only a uniquely matched steer establishes a continuation's request time.
+                                    requested_at_ms = accepted[0][1] if len(accepted) == 1 else None
+                                    for text, _ in accepted:
+                                        output.append(self.user([{"type": "input_text", "text": text}]))
+                                        consumed.append(text)
                                 state["current"] = (d.get("response") or {}).get("id")
                                 early, state["early"] = state["early"], []
                                 for text in early:
@@ -516,6 +541,7 @@ class Responses:
                             items.add(d)
                         elif kind in ("response.completed", "response.incomplete"):
                             final = items.finish(d)
+                            agent.observe_usage(final.get("usage") or {}, requested_at_ms)
                             output.extend(final.get("output") or [])
                             if last is not None:
                                 agent.account(last)               # an earlier response of the chain
@@ -537,7 +563,7 @@ class Responses:
                 watch.stop()
                 with lock:
                     state["open"] = False
-                agent._steer = None
+                agent.set_steering(None)
                 agent._resp = None
                 ws.close()
         result = dict(last or {})
@@ -668,8 +694,9 @@ class _StallWatch:
             raise self.error() from None
 
 
-def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
-    return _auth.api_opener(track=tracker.track, check_cancel=getattr(tracker.agent, "_check_cancel", None))
+def _abortable_opener(tracker: _SocketTracker, network: dict[str, Any]) -> urllib.request.OpenerDirector:
+    return _auth.api_opener(track=tracker.track, check_cancel=getattr(tracker.agent, "_check_cancel", None),
+                            progress=network)
 
 
 class _TrackedNetStream:
@@ -719,7 +746,9 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
         req.add_header("User-Agent", agent.user_agent)
     try:
         with _SocketTracker(agent) as tracker:
-            with _abortable_opener(tracker).open(req, timeout=response_timeout(agent)) as resp:
+            agent._network_trace = {}
+            opener = _abortable_opener(tracker, agent._network_trace)
+            with opener.open(req, timeout=response_timeout(agent)) as resp:
                 agent._response_started = True
                 agent._resp = resp
                 try:
@@ -1107,15 +1136,12 @@ class Chat:
     @staticmethod
     def usage(u: dict[str, Any]) -> dict[str, Any]:
         details = u.get("prompt_tokens_details") or {}
-        cached = int(details.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0)
-        written = int(details.get("cache_write_tokens") or 0)
-        out: dict[str, Any] = {
-            "input_tokens": int(u.get("prompt_tokens") or 0),
-            "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written},
-            "output_tokens": int(u.get("completion_tokens") or 0),
-            "output_tokens_details": {"reasoning_tokens": int(
-                (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
-        }
+        cached = details.get("cached_tokens")
+        if cached is None:
+            cached = u.get("prompt_cache_hit_tokens")
+        out = token_usage(u.get("prompt_tokens"), u.get("completion_tokens"), cached, details.get("cache_write_tokens"))
+        out["output_tokens_details"] = {"reasoning_tokens": int(
+            (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)}
         if isinstance(u.get("cost"), (int, float)):
             out["cost_usd"] = float(u["cost"])
         return out
@@ -1599,11 +1625,11 @@ class Anthropic:
             agent._check_cancel()
             raise StreamInterrupted("the stream ended before message_stop (no stop_reason)")
         agent.request_ends = (agent.request_ends + [len(params["messages"])])[-3:]
-        u = self.usage(data)
+        usage = self.usage(data)
         stop = data.get("stop_reason")
         agent._last_wire = None
         if stop == "tool_use" and agent.cfg.get("cache_keepalive_s") and not agent._keepalive_off:
-            tokens = u["input_tokens_details"]
+            tokens = usage["input_tokens_details"]
             agent._last_cache_tokens = tokens["cached_tokens"] + tokens["cache_write_tokens"]
             if agent._last_cache_tokens:
                 # The transcript can change after the call. A different prefix would pay for a new write.
@@ -1615,15 +1641,15 @@ class Anthropic:
                 "incomplete_details": details if stop in ("max_tokens", "refusal", "model_context_window_exceeded")
                 else None,
                 "refusal": (data.get("stop_details") or {"type": "refusal"}) if stop == "refusal" else None,
-                "input_transformations": data.get("input_transformations"), "usage": u}
+                "input_transformations": data.get("input_transformations"), "usage": usage}
 
     @staticmethod
     def usage(data: dict[str, Any]) -> dict[str, Any]:
         u = data.get("usage") or {}
-        read, written = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
-        return {"input_tokens": int(u.get("input_tokens") or 0) + read + written,
-                "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                "output_tokens": int(u.get("output_tokens") or 0), "output_tokens_details": {"reasoning_tokens": 0}}
+        usage = token_usage(u.get("input_tokens"), u.get("output_tokens"), u.get("cache_read_input_tokens"),
+                            u.get("cache_creation_input_tokens"), separate_cache=True)
+        usage["output_tokens_details"] = {"reasoning_tokens": 0}
+        return usage
 
     def keepalive(self, agent: Any, token: str, wire: dict[str, Any], tracker: _SocketTracker) -> dict[str, Any]:
         # The zero-output Messages API is non-streaming. Never fall back to generating a reply.

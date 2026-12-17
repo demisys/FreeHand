@@ -57,6 +57,7 @@ COMMAND_GROUPS = [
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
         "/fork": "copy this conversation into a new session and go on there (also /branch)",
+        "/compact": "ask the model to trim its context, optionally saying what to keep",
         "/context": "open the model's editable transcript in $EDITOR",
         "/thinking": "show the model's reasoning summaries (full) or leave them out",
         "/export": "save this session as a web page (or Markdown: /export notes.md)",
@@ -201,15 +202,19 @@ def status_text(agent: Agent) -> str:
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
     cost = f" · {cost_text(agent)}" if cost_text(agent) else ""
     window = cfg.get("context_window")
-    used = (f"{kfmt(m['last_context_tokens'])}/{kfmt(window)} ({100 * m['last_context_tokens'] / window:.0f}%)"
-            if window else kfmt(m["last_context_tokens"]))
+    tokens = context_tokens(agent)
+    used = f"{kfmt(tokens)}/{kfmt(window)} ({100 * tokens / window:.0f}%)" if window else kfmt(tokens)
     return (f"{cfg['model']} · {cfg.get('reasoning_effort')} · context {used} · "
             f"session in {kfmt(m['input_tokens'])}{cached} out {kfmt(m['output_tokens'])}{cost}")
 
 
+def context_tokens(agent: Agent) -> int:
+    """After a transcript edit the last request's usage describes the old context."""
+    return agent.context_est or agent.meta.get("last_context_tokens") or 0
+
+
 def context_share(agent: Agent) -> float | None:
-    """The share of the context window the last request used, or None before the first one."""
-    window, used = agent.cfg.get("context_window"), agent.meta.get("last_context_tokens") or 0
+    window, used = agent.cfg.get("context_window"), context_tokens(agent)
     return min(1.0, used / window) if window and used else None
 
 
@@ -298,6 +303,36 @@ def user_item_text(item: Any) -> str:
     if isinstance(content, str):
         return content
     return " ".join(str(b.get("text", "")) for b in content or [] if isinstance(b, dict))
+
+
+def rewind_prefix(agent: Agent, record: dict[str, Any] | None, shown: list[dict[str, Any]],
+                  n: int) -> list[dict[str, Any]] | None:
+    """The context before this message. Never search a later summary for a matching snippet."""
+    items, message = agent.items, shown[n]
+    if "archive" in message:
+        name = Path(message.get("archive") or "").name
+        if not record or not re.fullmatch(r"compaction-\d+-[0-9a-f]{8}\.json", name):
+            return None
+        try:
+            archived = json.loads((agent.out_dir / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(archived, dict) or archived.get("provider") != agent.provider.name:
+            return None
+        items = archived.get("items")
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            return None
+    snippet = message["text"].strip()[:200]
+    found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)]
+    if record is not None:
+        at = int(record.get("items") or 0) + message.get("checkpoint_shift", 0)
+        if any(at <= i <= at + 2 for i in found):
+            return items[:at]
+    if "archive" in message or not found:
+        return None
+    firsts = [(e["text"].strip().splitlines() or [""])[0] for e in shown]
+    nth = firsts[:n].count(firsts[n])
+    return items[:found[min(nth, len(found) - 1)]]
 
 
 def short_path(p: Path) -> str:
@@ -977,8 +1012,11 @@ class Renderer:
         elif kind == "tool_end":
             self.tool_end(data["name"], data["args"], str(data["result"]))
         elif kind == "compaction_start":
+            # A hidden summary streams nothing to retract; the last call's reply is already final.
+            self.call_state = self.retrying = None
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
+            self.retrying = None
             self.notice(compaction_note(data), "warn" if data.get("error") else "dim")
             self.spinner.start("thinking")
         elif kind == "transcript_edit":
@@ -1502,11 +1540,10 @@ class Interactive:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
-        self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
-        if self.fresh and self.trusted():
+        if not self.agent.has_user_turn and self.trusted():
             warm_async(self.snaps.workdir)
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
@@ -1524,6 +1561,8 @@ class Interactive:
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
             self._said = ""                               # the call streams the whole reply again
         with self.hold_lock:
+            if kind == "compaction":
+                self.context_estimate = None
             if kind == "transcript_edit" and self.held is None and self.context_edited(data):
                 return
             if kind == "transcript_edit":                 # one stage at a time: a second edit just moves the bar
@@ -1538,10 +1577,11 @@ class Interactive:
         context (not its byte size: an image is hundreds of KB of base64 but only a couple thousand tokens). When the
         move is big enough to see it plays on the stage, and the stage's last line goes to the scrollback when it
         closes, with whatever the model printed meanwhile after it (True)."""
-        before, window, t1 = self.context_level(), self.agent.cfg.get("context_window"), data.get("tokens_after_est")
-        if before is None or not window or t1 is None:
+        window = self.agent.cfg.get("context_window")
+        t0, t1 = data.get("tokens_before"), data.get("tokens_after_est")
+        if not t0 or not window or t1 is None:
             return False
-        after = min(1.0, t1 / window)
+        before, after = min(1.0, t0 / window), min(1.0, t1 / window)
         self.context_estimate = (after, self.agent.meta.get("last_context_tokens"))
         if not play or not self.prompt or data.get("viewed") or abs(after - before) <= 0.005:
             return False
@@ -2119,7 +2159,7 @@ class Interactive:
             self.renderer.user(text)
             self.start_turn(text)
 
-    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
+    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None, *, compact: bool = False) -> None:
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
         self.turns_started += 1
@@ -2135,6 +2175,14 @@ class Interactive:
         def work() -> None:
             finished = False
             try:
+                if compact:
+                    try:
+                        self.agent.compact(text, clear_cancel=False)
+                    except (Cancelled, KeyboardInterrupt):
+                        self.renderer.interrupted()
+                    except Exception as exc:  # noqa: BLE001
+                        self.renderer.notice(str(exc), "err")
+                    return
                 message: str | None = text
                 attached = images or []
                 while message:
@@ -2240,9 +2288,8 @@ class Interactive:
         for _, data in images or []:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
-        if self.fresh:
+        if not self.agent.has_user_turn:
             text = session.context_block(self.cwd, project=self.trusted()) + text
-            self.fresh = False
         t0 = time.time()
         self.renderer.waited = 0.0
 
@@ -2382,22 +2429,18 @@ class Interactive:
     def save_messages(self, records: list[dict[str, Any]]) -> None:
         session._atomic_write_json(self.dir / "messages.json", records)
 
-    def cut_point(self, record: dict[str, Any] | None, text: str, nth: int) -> int | None:
-        """Where the transcript goes back to: before the message's item (and any notes sent with it). None when the
-        message is no longer in the transcript (a context edit took it out)."""
-        items, snippet = self.agent.items, text.strip()[:200]
-        found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)]
-        if record is not None:
-            at = int(record.get("items") or 0)
-            if any(at <= i <= at + 2 for i in found):
-                return at
-        return found[min(nth, len(found) - 1)] if found else None
-
     def rewind(self) -> None:
         """Esc Esc: rewind to before one of your messages, with the conversation, the files or
         both; the message goes back into the input."""
         self._wait_snapshot()
-        shown = [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
+        try:
+            with self.agent.between_turns():
+                self._rewind()
+        except SessionBusy as exc:
+            self.say(str(exc), "err")
+
+    def _rewind(self) -> None:
+        shown = export.turn_messages(self.dir)
         if not shown:
             self.say("Nothing to rewind yet.", "dim")
             return
@@ -2412,7 +2455,7 @@ class Interactive:
             return
         record = records[pick - offset] if 0 <= pick - offset < len(records) else None
         text = shown[pick]["text"]
-        cut = self.cut_point(record, text, sum(1 for f in firsts[:pick] if f == firsts[pick]))
+        prefix = rewind_prefix(self.agent, record, shown, pick)
         changes: list[tuple[str, str]] = []
         if (record and record.get("commit") and not self.snaps.disabled
                 and self.snaps.has_checkpoint(record["commit"])):
@@ -2422,8 +2465,8 @@ class Interactive:
                 changes = []
         files = f"{len(changes)} file{'s' * (len(changes) != 1)}"
         options = ([("Restore code and conversation", f"{files} and everything from this message on")]
-                   if changes and cut is not None else [])
-        options += [("Restore conversation", "keep the files as they are")] if cut is not None else []
+                   if changes and prefix is not None else [])
+        options += [("Restore conversation", "keep the files as they are")] if prefix is not None else []
         options += [("Restore code", f"{files}; keep the conversation")] if changes else []
         if not options:
             self.say("Nothing to restore: the files have not changed since, and a context edit took this message "
@@ -2455,15 +2498,10 @@ class Interactive:
                     changes = self.snaps.changes_since(record["commit"])
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
         listing = ", ".join(p for _, p in changes[:20]) + more
-        if "conversation" in what and cut is not None:
-            session.rewind_state(self.agent.meta, record)
-            self.agent.cut_items(cut)
-            self.agent.save_transcript()
+        if "conversation" in what and prefix is not None:
+            session.rewind_conversation(self.agent, record, prefix, pick)
             self.questions.clear()
-            self.agent.journal("rewind", users=pick)
-            self.agent.save_meta()
             self.save_messages(records[:max(pick - offset, 0)])
-            self.fresh = self.fresh or cut == 0
             self.context_estimate = None
             if "code" not in what and changes:
                 self.agent.notes.append("[harness] the user rewound the conversation to before one of their messages; "
@@ -2640,7 +2678,7 @@ class Interactive:
         grid.add_column(style="dim", no_wrap=True)
         grid.add_column()
         window = cfg.get("context_window")
-        used = m["last_context_tokens"]
+        used = context_tokens(self.agent)
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
         grid.add_row("Model", f"{cfg['model']} · {cfg.get('reasoning_effort')} · {cfg.get('provider') or 'openai-responses'}")
         grid.add_row("Account", plan_text(self.agent))
@@ -2691,6 +2729,12 @@ class Interactive:
             return "quit"
         if cmd == "/undo":
             self.undo()
+        elif cmd == "/compact":
+            if session.credentials_problem(self.agent.cfg):
+                self.prefill = text
+                self.login()
+            else:
+                self.start_turn(arg, compact=True)
         elif cmd == "/help":
             self.help()
         elif cmd in ("/add-dir", "/remove-dir"):
@@ -2762,8 +2806,9 @@ class Interactive:
             if route and route["provider"] != self.agent.provider.name:
                 had_items = bool(self.agent.items)
                 try:                                     # e.g. GPT -> Claude: the transcript changes format
-                    self.agent.switch_api(arg, **route)
-                except ValueError as exc:
+                    with self.agent.between_turns():
+                        self.agent.switch_api(arg, **route)
+                except (ValueError, SessionBusy) as exc:
                     self.say(str(exc), "err")
                     arg = ""
                 else:
@@ -3432,7 +3477,7 @@ class Interactive:
         had, effort = self.agent.provider.name, self.agent.cfg.get("reasoning_effort")
         try:
             changes, removed = connections.session_route(cid, model, self.cwd, effort)
-            with self.agent._session_lock():
+            with self.agent.between_turns():
                 converted = connections.move_session(self.agent, changes, removed)
                 connections.write_session_route(self.dir / "config.json", changes, removed)
         except (SessionBusy, ValueError) as exc:

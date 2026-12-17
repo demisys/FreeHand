@@ -89,6 +89,25 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
+- `available_commands_update`: on `session/new` and `session/load`, Freehand lists `/compact`,
+  [skills and Markdown commands](usage.md#skills), `/init` and `/review`. In `session/prompt` or
+  `_session/steering`, start the first text block with `/name` and optional arguments, e.g. `/release check tags`.
+  Attachments can come before or after that block. Freehand expands the command in place. Only arguments in
+  that same text block fill `$ARGUMENTS`; attachments and later text blocks are kept once, outside the template.
+  Unknown names and commands preceded by a space are sent literally.
+  Freehand reads skills and commands from regular files only. Skill names and command filenames (without `.md`)
+  must match `[a-z0-9][a-z0-9_-]{0,39}` after lowercasing. Skills marked `disable-model-invocation: true` are
+  still available by name under the same rules: `/verify-fix` is valid, but a skill named `verify.fix` or one
+  with more than 40 characters won't appear in the command menu.
+- `/compact` is reserved. `initialize` advertises `_meta.compaction.supported: true`. Send a text-only
+  `session/prompt` with `/compact` or `/compact keep the test results` between turns. The reply reports the size
+  change, not the summary. `session/load` still replays the original messages.
+  See [manual compaction](config.md#optional-context-compaction).
+- `_session/steering` (extension): when `initialize` returns `_meta.steering.supported: true`, send `sessionId`
+  and the same `prompt` blocks to add input without interrupting a running tool. With `acknowledgesDelivery: true`,
+  the request stays open until the input joins the conversation (`outcome: "injected"`) or the prompt ends without
+  taking it (`outcome: "promptRequired"`). An idle session also returns `"promptRequired"`. Only retry the latter
+  as a normal prompt once idle, unless the person cancelled. Keep reading updates while waiting for the receipt.
 - `session/cancel`: stops the model request and running command, including an active session MCP request. The original
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
@@ -112,6 +131,68 @@ There is no session-list/fork API, remote transport, v2 preview, client filesyst
 permission-request mechanism. Bash and the optional [Python tool](config.md#experimental-python-tool) run locally
 and both produce `execute` events. A client must retain the returned ID to load a session; `freehand sessions --all`
 also lists the locally saved IDs.
+
+### Live context usage
+
+`session/update` sends a `usage_update` after each ordinary model response, including each step of a tool loop,
+before `session/prompt` returns. For example, `params.update` can be:
+
+```json
+{
+  "sessionUpdate": "usage_update", "used": 213000, "size": 272000,
+  "_meta": {"freehand/usage": {
+    "kind": "model_call", "turn": 5, "model": "gpt-6.3-astra",
+    "capturedAt": 1790000080000, "requestedAt": 1790000060000,
+    "cachedTokens": 196000, "cacheWriteTokens": 16000
+  }}
+}
+```
+
+`size` is the context window in tokens. `used` is that request's total input, **including** cache reads and writes,
+not a session total. Missing input usage or a missing/nonpositive window suppresses the update. In the optional
+`_meta["freehand/usage"]` extension, `turn` is the journal turn and `model` the configured request model, not the
+provider's returned alias. `capturedAt` is the observation time and `requestedAt` the successful request's start,
+both in Unix milliseconds. For a WebSocket continuation, `requestedAt` is when the accepted steering message was
+sent. It is omitted if the continuation cannot be matched to a single accepted message. No expiry is inferred.
+
+Unreported cache counts are omitted; a reported zero stays zero. If Anthropic reports cache counts but omits its
+separate uncached input count, those tokens still count toward accounting, but there is no complete context
+measurement to send over ACP.
+
+After a successful `/compact` or rolling compaction, `kind` is `compaction`; a transcript edit that reduces the
+context is `transcript_edit`. For both, `used` is the post-edit estimate. `tokensBefore` replaces the request and
+cache fields. Summary calls, failed compactions and `session/load` replay do not generate usage updates.
+
+### Command sources (Freehand extension)
+
+Each `AvailableCommand` in `available_commands_update` includes `_meta["freehand/command"]`. Clients can ignore
+`_meta`: the standard `name`, `description` and `input` are unchanged. Older Freehand versions omit this extension.
+Use `kind`, not the name or description, to identify the command. For example, this `/review` is a skill, even
+though its description matches the built-in command:
+
+```json
+{
+  "name": "review",
+  "description": "review the uncommitted changes",
+  "input": {"hint": "Optional arguments"},
+  "_meta": {
+    "freehand/command": {"kind": "skill", "scope": "project", "path": "/work/app/.agents/skills/review/SKILL.md"}
+  }
+}
+```
+
+- `{"kind":"builtin"}` identifies Freehand's own commands, including the reserved `/compact`.
+- `{"kind":"file"}` identifies a Markdown command, even when its description is empty.
+- Only `kind: "skill"` includes `scope` and `path`. The absolute `path` names the winning `SKILL.md` on the
+  **agent host**, preserving any symlinks in the discovered path. It is omitted if the filename cannot be represented
+  in UTF-8. `scope` describes where Freehand found it, not the link target: `personal` for `$FREEHAND_HOME/skills`
+  (by default `~/.freehand/skills`), `project` for `.agents/skills` or `.freehand/skills` in a trusted repository
+  or working directory.
+
+Only the winner is reported. Skills can replace built-ins other than `/compact`, a trusted project's skill can
+replace a personal skill, and Markdown commands take precedence over skills. The extension adds no command bodies,
+Markdown file paths or hidden alternatives. Each new or loaded session reports a snapshot using the session's trust
+choice. Sending a command still looks it up again, so edits after the report can change what runs.
 
 ## Session MCP
 
@@ -146,9 +227,11 @@ network and credential access, without asking for ACP permission. Do not assume 
 these commands. Client-supplied stdio MCP servers execute code as the same user; use only trusted clients and servers.
 Session isolation prevents accidental configuration crossover, not access by another process running as you.
 
-Opening an ACP session does not automatically trust its project. Existing Freehand project-trust decisions determine
-whether project instructions and skills are included, exactly as with other session entry points. Run Freehand
-interactively in the project if you want to make that trust decision. See [security.md](security.md).
+Opening an ACP session does not automatically trust its project. Freehand includes project instructions, skills
+and Markdown commands only if the project was trusted when the session was created. Loading a session keeps that
+choice. Without an explicit trust decision in the loaded configuration, ACP only lists and expands built-in and
+personal commands and skills. Run Freehand interactively in the project to make that trust decision.
+See [security.md](security.md).
 
 Freehand supports macOS and Linux, and Windows through WSL. In WSL the agent, `cwd`, command paths and loopback MCP
 endpoint must be reachable from the same environment; a Windows host's `127.0.0.1` is not necessarily the agent's.
@@ -160,6 +243,28 @@ Offline subprocess tests run the actual `freehand acp` entry point against fake 
 file writes, cancellation during model wait/stream/commands, restart/load, session MCP isolation, HTTP authentication
 and SSE responses, endpoint replacement, malformed input, slow clients and resource cleanup. No real model API or
 personal Freehand home is used.
+
+To try usage updates from a checkout with the development environment set up, use this as the client's stdio
+command from the repository root. It runs a loopback fake provider and a temporary Freehand home. Start a new
+session, send an ordinary prompt, then `/compact`, then another prompt:
+
+```bash
+PYTHONPATH=src:tests uv run --offline --no-sync python -c '
+import json, os, tempfile
+from fakes import FakeResponses, say
+with tempfile.TemporaryDirectory() as home:
+    os.environ["FREEHAND_HOME"] = home
+    from freehand import acp, session
+    session.write_settings({"session_titles": "off"})
+    plan = json.dumps({"keep": [], "summary": "Checkpoint."})
+    srv = FakeResponses([[say("Hello")], [say(plan)], [say("Continued")]])
+    try:
+        acp.run({"provider": "openai-responses", "api_base": srv.url, "auth": "none",
+                 "model": "gpt-6.3-astra", "context_window": 272000})
+    finally:
+        srv.close()
+'
+```
 
 For an independent check with the official Python SDK (optional, pinned, not a production dependency):
 

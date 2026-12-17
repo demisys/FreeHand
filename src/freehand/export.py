@@ -136,10 +136,27 @@ def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int
     entries = _timeline(d, journal(d) if events is None else events)
     if image_offset is not None:
         entries = _with_pictures(d, entries, image_offset)
-    for e in after_rewinds(entries, first):
+    for e in after_rewinds(_shift_checkpoints(entries), first):
         if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
             # Requests blocked by a hook, validation or interruption did not confirm a reset.
             e["args"].pop("reset", None)
+        yield e
+
+
+def _shift_checkpoints(entries: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Mark the messages whose transcript position moved when a rejected compaction was reverted."""
+    follow_ups: list[dict[str, Any]] = []
+    for e in entries:
+        if e["kind"] == "transcript_revert":
+            # The restored prefix moved every follow-up since compaction. Their file checkpoints were
+            # taken against the short prefix, and a repeated message can also match at the old offset.
+            for message in follow_ups:
+                message["checkpoint_shift"] = e["checkpoint_shift"]
+            continue
+        if e["kind"] == "compaction":
+            follow_ups.clear()
+        elif e["kind"] == "user" and not e.get("queued"):
+            follow_ups.append(e)
         yield e
 
 
@@ -159,6 +176,21 @@ def after_rewinds(entries: Iterable[dict[str, Any]], first: int = 0) -> Iterator
             starts.append(len(out))
         out.append(e)
     yield from out
+
+
+def turn_messages(d: Path) -> list[dict[str, Any]]:
+    """The person's turn starts, with the first archive that predates a rewrite of each message."""
+    turns = []
+    archived = 0
+    for event in timeline(d):
+        if event["kind"] == "user" and not event.get("queued"):
+            turns.append(event)
+        elif event["kind"] == "compaction" and event.get("reason") == "manual":
+            # A manual summary at the front can include turns *after* a retained message.
+            for turn in turns[archived:]:
+                turn["archive"] = event.get("archive")
+            archived = len(turns)
+    return turns
 
 
 def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
@@ -209,13 +241,16 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
                 pending["result"] = ev
                 yield pending
                 pending = None
+        elif kind == "transcript_revert" and ev.get("checkpoint_shift"):
+            yield {"kind": kind, "checkpoint_shift": ev["checkpoint_shift"]}
         elif kind == "transcript_edit":
             yield {"kind": "edit", "you": ev.get("when") == "between turns", "before": ev.get("items_before"),
                    "after": ev.get("items_after"), "tokens_before": ev.get("tokens_before"),
                    "tokens_after_est": ev.get("tokens_after_est"), "images_before": ev.get("images_before"),
                    "images_after": ev.get("images_after"), "viewed": ev.get("viewed")}
         elif kind in ("compaction", "compaction_failed"):
-            yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error", "archive")}}
+            yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error",
+                                                           "archive", "reason")}}
         elif kind == "interrupt":
             yield {"kind": "interrupt", "ts": ev.get("ts")}
         elif kind == "reasoning":

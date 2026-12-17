@@ -6,10 +6,12 @@ config.json, transcript.json, log/, .state/) plus session.json (cwd, created, mo
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -56,8 +58,9 @@ ORCA_NOTE = """
 
 When starting or managing other agents, prefer `orca orchestration` through bash over running agent CLIs
 directly (e.g. `claude -p`). Run `orca skills get orchestration` for the current workflow. For independent
-reviews, use `orca orchestration worker-start` with `--keep-open` so the user can follow the review in
-Orca and inspect the session afterwards.
+reviews in the current workspace, use `orca orchestration worker-start` with `--inline` when the
+installed orchestration guide lists it. This keeps the review in the parent chat until the user opens
+it. On older versions, launch the worker normally. Use `--keep-open` only when the user asks.
 """
 # Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. They may want to discuss, explore, or understand "
@@ -1032,13 +1035,30 @@ def close_before_restore(agent: Agent, snaps: Snapshots) -> None:
                             "Review these changes before trying again.")
 
 
-def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None) -> None:
+def rewind_conversation(agent: Agent, record: dict[str, Any] | None, prefix: list[dict[str, Any]], users: int) -> None:
+    rewind_state(agent.meta, record, users)
+    if prefix == agent.items[:len(prefix)]:
+        agent.cut_items(len(prefix))
+    else:                                           # taken from an archive, before a compaction
+        agent.items, agent.edited_pending = prefix, False
+    agent.request_ends = []
+    agent.context_est = agent.trim_model = None
+    agent.meta.update(status="idle", finish_summary=None)
+    agent.save_transcript()
+    agent.journal("rewind", users=users)
+    agent.save_meta()
+
+
+def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None, users: int) -> None:
+    meta["has_user_turn"] = users > 0
+    meta["transcript_edit_pending"] = False
+    meta.pop("compaction_usage", None)
     if "python_state" in meta:
         meta["python_state"] = bool(record and record.get("python_state"))
 
 
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
-         rewind_users: int | None = None) -> Path:
+         rewind_users: int | None = None, rewind_record: dict[str, Any] | None = None) -> Path:
     """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
     the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
     records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
@@ -1058,12 +1078,9 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
     copy_journal(d, new)
-    meta = {}
-    try:
-        meta = json.loads(osutil.read_text((d / ".state" / "meta.json")))
-    except (FileNotFoundError, ValueError):
-        pass
+    meta = src.get("meta", {})
     if rewind_users is not None:                    # what came after, taken back as a rewind takes it back
+        rewind_state(meta, rewind_record, rewind_users)
         with open(new / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": round(time.time(), 3), "turn": meta.get("turn", 0), "kind": "rewind",
                                 "users": rewind_users}) + "\n")
@@ -1080,6 +1097,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     copy.log_to_stderr = False
     copy.start()
     copy.items = list(items)
+    # An unverified edit cannot serve as its own rollback copy. A cut instead starts at a new, safe prefix.
+    last_good = d / ".state" / "transcript.last_good.json"
+    if copy.edited_pending and last_good.is_file():
+        shutil.copyfile(last_good, copy.state_dir / last_good.name)
     copy.save_transcript()
     copy.save_meta()
     title = src.get("title") or "Untitled"
@@ -1415,6 +1436,35 @@ def _parse_header(lines: Iterator[str]) -> tuple[dict[str, str], bool]:
     return out, False
 
 
+def open_command_file(path: Path) -> BinaryIO | None:
+    """Open a skill or Markdown command only if it is a regular file."""
+    def nonblocking(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
+    try:
+        if not path.is_file():
+            return None
+        # The path can change after is_file(). Never wait for a FIFO writer, and check the file we actually opened.
+        f = open(path, "rb", opener=nonblocking)
+    except OSError:
+        return None
+    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        f.close()
+        return None
+    return f
+
+
+def read_command_file(path: Path, limit: int = -1) -> str | None:
+    f = open_command_file(path)
+    if f is None:
+        return None
+    try:
+        with io.TextIOWrapper(f, encoding="utf-8", errors="replace") as text:
+            return text.read(limit)
+    except OSError:
+        return None
+
+
 def skill_dirs(cwd: Path, project: bool = True) -> dict[Path, str]:
     """Skill roots in increasing order of precedence, with their source for Settings."""
     home = Path.home()
@@ -1460,10 +1510,11 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, Any]]:
             continue
         for entry in entries:
             f = entry / "SKILL.md"
+            opened = open_command_file(f)
+            if opened is None:
+                continue
             try:
-                if not f.is_file():
-                    continue
-                with f.open("rb") as stream:
+                with opened as stream:
                     meta, complete = _parse_header(_skill_lines(stream))
             except OSError:
                 continue

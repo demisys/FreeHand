@@ -22,6 +22,7 @@ freehand acp              # ACP v1 over stdio for editors and other clients (see
 freehand web              # the same sessions in a browser window (see below)
 freehand mcp              # MCP servers: list, add (--persistent for long-lived stdio), remove (see below)
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
+freehand trace <id>       # model calls, failed attempts and context edits (default: latest session here)
 freehand stats            # token use over the last 7 days, next to Codex and Claude Code from their local logs
 freehand doctor           # offline environment and security self-check (no API calls)
 freehand gc               # reclaim disk space under ~/.freehand (--days 30, --dry-run)
@@ -33,6 +34,10 @@ Without a ChatGPT sign-in, the OpenAI API key is used: `OPENAI_API_KEY`, or the 
 ChatGPT, paste an OpenAI or an Anthropic API key, or how to set up a gateway or a local server) and sends nothing
 until one is there; a pasted key is typed unseen and kept in `~/.freehand/auth.json` only. `/login` brings the same
 list back at any time.
+
+To compare estimated API costs by tool and model, run `freehand stats --by-model --days 7`. The report counts
+whole sessions and log files updated in that period. It uses recorded Freehand costs when available and otherwise
+estimates costs from token totals at standard rates. `+ unpriced` means some usage has no known price.
 
 ## Providers
 
@@ -94,6 +99,7 @@ sharing.
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
+| `/compact [focus]` | ask the model to shorten its context for the next turn, optionally saying what to keep |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/skills` | the skills this folder's sessions are told about |
 | `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
@@ -159,9 +165,9 @@ Freehand also keeps the skill manual-only.
 ### Your own commands
 
 A Markdown file in `~/.freehand/commands/` (and, in a folder you trust, in `.freehand/commands/` of the repository)
-is a command named after it, in the terminal and the browser: `/fix-issue 42` sends the text of `fix-issue.md`,
+defines a command in the terminal, browser and [ACP](acp.md): `/fix-issue 42` sends the text of `fix-issue.md`,
 with `42` put in at `$ARGUMENTS` (or after the text). A `description:` between `---` lines at the top is shown in
-the `/` menu. It sends a message as you would type it; Freehand's own commands keep their names.
+the `/` menu. A command file or skill cannot replace a reserved command such as `/compact`.
 
 ## MCP servers
 
@@ -390,9 +396,22 @@ is off when the working directory is your home directory.
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
 | `~/.agents/skills/`, `~/.freehand/skills/` | your skills |
-| `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
+| `~/.freehand/sessions/` | one directory per session: transcript, journal, its list of snapshots |
+| `~/.freehand/trace/` | model requests and outcomes, one directory per session |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
+
+### Diagnosing retries
+
+`freehand trace <id>` lists each attempt, so a failure followed by a successful retry counts as one failed
+attempt, not a failed turn. Failed rows show the request size, elapsed time and UTC timestamp. For network
+errors, look for a socket error or TLS alert alongside `URLError` or `SSLError`. New traces also show where
+an HTTP request failed (connecting, handshake, sending, waiting for headers or reading the response), the TLS
+version if negotiated, and WebSocket fallbacks even when the HTTP retry succeeded. Older traces can show the
+error code but not the phase. A reset or TLS alert alone does not say which machine caused the failure.
+
+The raw trace and `freehand trace <id> --request N` can contain private prompts, files and tool output.
+Share the relevant summary rows instead.
 
 ## Updates
 

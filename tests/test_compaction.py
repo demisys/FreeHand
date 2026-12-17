@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from test_anthropic_images import PNG
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, thinking, tool_use
 from freehand.runtime import compaction as c, providers
@@ -662,3 +663,207 @@ def test_zero_budget_prevents_even_the_first_summary(tmp_path):
         assert not server.requests
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+def test_manual_compaction_retains_model_selected_groups_and_prompt_prefix(tmp_path, provider):
+    plan = json.dumps({"summary": "The build failed. Retry after fixing imports.", "keep": [2, 4]})
+    if provider == providers.RESPONSES:
+        server = FakeResponses([[say(plan)], [say("resumed")]])
+    elif provider == providers.CHAT:
+        server = FakeChat([{"content": plan}, {"content": "resumed"}])
+    else:
+        server = FakeAnthropic([[anthropic_text(plan)], [anthropic_text("resumed")]])
+    try:
+        a, _ = agent(tmp_path, server.url, provider, compaction={"enabled": False}, parallel_tool_calls=False)
+        items = [user("build " + "x" * 12000), call("bash", 1, command="make"),
+                 {"type": "function_call_output", "call_id": "call_bash_1", "output": "missing import"},
+                 user("details " + "y" * 6000), say("I have a fix.")]
+        original = providers.convert(items, providers.RESPONSES, provider)
+        a.items = copy.deepcopy(original)
+        a.save_transcript()
+        events = []
+        a.observer = lambda kind, data: events.append((kind, data))
+        assert a.compact("keep the diagnostic")
+        assert len(server.requests) == 1
+        body = server.requests[0]
+        messages = body.get("input", body.get("messages"))
+        assert "keep the diagnostic" in str(messages[-1])
+        assert "missing import" in str(messages[:-1]) and body["tools"]
+        assert "x" * 1000 not in str(messages[-1])
+        assert not [d for k, d in events if k == "stream"]
+        assert [d["reason"] for k, d in events if k == "compaction"] == ["manual"]
+        assert a.meta["model_calls"] == 1 and not a.meta["tool_calls"]
+        assert c.text(a.items[0]["content"]) == c.PREFIX + "The build failed. Retry after fixing imports." + c.SUFFIX
+        assert a.items[1:] == [*original[1:3], original[-1]]
+        assert transcript(a.h) == a.items and not a.provider.open_calls(a.items)
+        assert json.loads(next(a.out_dir.glob("compaction-*.json")).read_text())["items"] == original
+        estimate, a.context_est = a.context_est, None
+        assert a.load_state() and estimate and a.context_est == estimate
+        assert a.submit("resume") == ("replied", "resumed")
+        follow_up = server.requests[1]
+        for key in ("tools", "instructions", "system", "parallel_tool_calls", "tool_choice"):
+            assert body.get(key) == follow_up.get(key)
+        assert "keep the diagnostic" not in str(follow_up) and "missing import" in str(follow_up)
+    finally:
+        server.close()
+
+
+def test_manual_compaction_reuses_the_prefix_of_cached_instructions(tmp_path):
+    plan = json.dumps({"summary": "Greeted the person.", "keep": []})
+    server = FakeResponses([[say("hello " * 2000)], [say(plan)]])
+    try:
+        a, _ = agent(tmp_path, server.url, model="gpt-6.3-astra", cache_instructions=True,
+                     compaction={"enabled": False})
+        assert a.submit("hi")[0] == "replied"
+        assert a.compact("")
+        turn, summary = server.requests
+        assert turn["instructions"] == summary["instructions"] == ""
+        assert turn["input"][0] == a.provider.note(a.prompt)
+        assert summary["input"][:len(turn["input"])] == turn["input"]
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("reply", ["not a plan", '{"summary":"", "keep":[]}', '{"summary":"ok", "keep":[true]}',
+                                   '{"summary":"ok", "keep":[99]}', '{"summary":"ok", "keep":[1,2,3]}', None])
+def test_manual_compaction_fails_closed(tmp_path, reply):
+    a, _ = agent(tmp_path)
+    original = copy.deepcopy(a.items)
+    output = say(reply) if reply else call("bash", 1, command="false")
+    a.call_model = lambda: {"status": "completed", "output": [output]}
+    assert not a.compact()
+    assert transcript(a.h) == a.items == original
+    assert not a.meta["tool_calls"] and not list(a.out_dir.glob("compaction-*.json"))
+
+
+def test_manual_compaction_skips_empty_and_over_budget_sessions(tmp_path):
+    a, _ = agent(tmp_path, max_cost_usd=1)
+    a.call_model = lambda: pytest.fail("unexpected model call")
+    a.meta["cost_usd"] = 1
+    assert not a.compact()
+    a.items = []
+    a.save_transcript()
+    a.meta["cost_usd"] = 0
+    assert not a.compact()
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_manual_compaction_needs_space_for_the_request(tmp_path, measured):
+    a, _ = agent(tmp_path, compaction={"enabled": False})
+    original = copy.deepcopy(a.items)
+    a.call_model = lambda: pytest.fail("unexpected model call")
+    if measured:
+        a.meta["last_context_tokens"] = 100_000
+    a.cfg["context_window"] = (a.meta["last_context_tokens"] or c.context_tokens(a)) + 1000
+    assert not a.compact()
+    assert a.items == transcript(a.h) == original
+    assert not a._compacting and not list(a.out_dir.glob("compaction-*.json"))
+
+
+@pytest.mark.parametrize("sender", ["same", "resumed", "other_window"])
+@pytest.mark.parametrize("image", [False, True])
+def test_rejected_request_after_manual_compaction_keeps_follow_ups(tmp_path, sender, image):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    original = copy.deepcopy(a.items)
+    a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
+    assert a.compact()
+    original_window = a
+    if sender != "same":
+        a = mod.Agent(a.h)
+        assert a.start()
+    (original_window if sender == "other_window" else a).add_user_context("new shared output")
+    a.queue_message("also check the tests")
+    requests = []
+
+    def respond():
+        requests.append(copy.deepcopy(a.items))
+        if len(requests) == 1:
+            raise mod.ModelError(400, "unsupported image input" if image else "invalid message history")
+        return {"status": "completed", "output": [say("recovered")]}
+
+    a.call_model = respond
+    images = [mod.image_part(PNG)] if image else []
+    assert a.submit("resume the review", images) == ("replied", "recovered")
+    assert len(requests) == 2
+    for items in (requests[1], transcript(a.h)):
+        texts = [c.text(i["content"]) for i in items if i.get("role") == "user"]
+        assert [t for t in texts if not t.startswith((c.PREFIX, "old user", "recent request"))] == [
+            "new shared output", "resume the review" + (providers.IMAGE_REMOVED if image else ""),
+            "also check the tests"]
+        if image:
+            assert texts[0] == c.PREFIX + "checkpoint" + c.SUFFIX
+        else:
+            assert items[:len(original)] == original
+    assert not a.edited_pending
+
+
+@pytest.mark.parametrize("operation", ["compact", "submit"])
+def test_failed_plan_counts_against_another_open_agents_budget(tmp_path, operation):
+    a, mod = agent(tmp_path, compaction={"enabled": False}, max_cost_usd=0.05)
+    other = mod.Agent(a.h)
+    assert other.start()
+    a.call_model = lambda: {"status": "completed", "output": [say("not a plan")], "usage": {"input_tokens": 6000}}
+    assert not a.compact() and a.meta["cost_usd"] == 0.06
+    assert a.transcript_sha == other.transcript_sha
+    other.call_model = lambda: pytest.fail("the failed plan already exceeded the shared budget")
+    if operation == "compact":
+        assert not other.compact()
+    else:
+        assert other.submit("try again")[0] == "stopped_max_cost"
+    for state in (other.meta, json.loads((a.state_dir / "meta.json").read_text())):
+        assert state["model_calls"] == 1 and state["input_tokens"] == 6000 and state["cost_usd"] == 0.06
+
+
+def test_recompaction_before_next_reply_does_not_orphan_pending_inputs(tmp_path):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
+    assert a.compact()
+    a.add_user_context("intervening context " + "x" * 4000)
+    assert a.compact()
+    replies = iter([False, True])
+
+    def respond():
+        if not next(replies):
+            raise mod.ModelError(400, "invalid message history")
+        assert str(a.items).count("intervening context") == 1
+        assert str(a.items).count("next request") == 1
+        return {"status": "completed", "output": [say("done")]}
+
+    a.call_model = respond
+    assert a.submit("next request") == ("replied", "done")
+
+
+def test_rejected_compaction_of_an_unaccepted_edit_keeps_the_input_sent_since(tmp_path):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    accepted = copy.deepcopy(a.items)
+    (a.h / "transcript.json").write_text(json.dumps({"items": accepted[1:]}))
+    a.add_user_context("shared after the edit " + "x" * 4000)
+    assert a.edited_pending
+    a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
+    assert a.compact()
+    requests = []
+
+    def respond():
+        requests.append(copy.deepcopy(a.items))
+        if len(requests) == 1:
+            raise mod.ModelError(400, "invalid message history")
+        return {"status": "completed", "output": [say("done")]}
+
+    a.call_model = respond
+    assert a.submit("next request") == ("replied", "done")
+    assert requests[1][:len(accepted)] == accepted
+    assert str(requests[1]).count("shared after the edit") == str(requests[1]).count("next request") == 1
+
+
+@pytest.mark.parametrize("cut_into_edit", [False, True])
+def test_rewind_keeps_an_edit_revertible_only_without_what_was_taken_back(tmp_path, cut_into_edit):
+    a, _ = agent(tmp_path, compaction={"enabled": False})
+    accepted = copy.deepcopy(a.items)
+    (a.h / "transcript.json").write_text(json.dumps({"items": [*accepted, user("added by the edit")]}))
+    a.add_user_context("kept")
+    a.cut_items(0 if cut_into_edit else len(a.items))
+    a.save_transcript()
+    assert a.edited_pending is not cut_into_edit
+    if a.edited_pending:
+        assert c.text(a.rollback_items(a.state_dir / "transcript.last_good.json")[-1]["content"]) == "kept"

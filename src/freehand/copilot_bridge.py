@@ -12,7 +12,7 @@ import os
 import sys
 from typing import Any, Callable
 
-from freehand.runtime import auth
+from freehand.runtime import auth, providers
 from freehand.runtime.copilot import CopilotError, INSTALL, storage
 
 
@@ -140,10 +140,8 @@ class Turn:
         elif kind == "assistant.message":
             self.messages.append(data)
         elif kind == "assistant.usage":
-            self.usage = {"input_tokens": data.get("inputTokens") or 0,
-                          "output_tokens": data.get("outputTokens") or 0,
-                          "input_tokens_details": {"cached_tokens": data.get("cacheReadTokens") or 0,
-                                                   "cache_write_tokens": data.get("cacheWriteTokens") or 0}}
+            self.usage = providers.token_usage(data.get("inputTokens"), data.get("outputTokens"),
+                                               data.get("cacheReadTokens"), data.get("cacheWriteTokens"))
             self.finish = data.get("finishReason") or ""
             self.refusal = bool(data.get("contentFilterTriggered")) or self.finish == "content_filter"
         elif kind == "session.error":

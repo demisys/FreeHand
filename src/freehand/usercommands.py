@@ -40,7 +40,8 @@ def command_dirs(cwd: Path, project: bool = True) -> list[Path]:
 
 def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str, str]]:
     """Each command: name (without the /), description, kind ("builtin", "file" or "skill") and, for a file or a
-    skill, its path. Names in *taken* (Freehand's own commands) are left out: those keep their meaning."""
+    skill, its path. Skills also carry their installation scope ("personal" or "project"). Names in *taken*
+    (Freehand's own commands) are left out: those keep their meaning."""
     found: dict[str, dict[str, str]] = {}
     for name, (about, _) in BUILTIN.items():
         found[name] = {"name": name, "description": about, "kind": "builtin", "path": ""}
@@ -48,15 +49,15 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
         name = skill["name"].lower()
         if NAME.fullmatch(name):
             found[name] = {"name": name, "description": skill["description"][:200] or "a skill",
-                           "kind": "skill", "path": skill["path"]}
+                           "kind": "skill", "path": skill["path"],
+                           "scope": "project" if skill["source"] == "project" else "personal"}
     for root in command_dirs(cwd, project):
         for f in sorted(root.glob("*.md")) if root.is_dir() else []:
             name = f.stem.lower()
             if not NAME.fullmatch(name):
                 continue
-            try:
-                text = f.read_text(encoding="utf-8", errors="replace")[:20000]
-            except OSError:
+            text = session.read_command_file(f, limit=20000)
+            if text is None:
                 continue
             about = session.front_matter(text).get("description") or _first_line(text)
             found[name] = {"name": name, "description": " ".join(about.split())[:200], "kind": "file",
@@ -82,10 +83,10 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str |
     elif command["kind"] == "skill":
         return _with_skills(args, inline_names(text.strip()), commands, leading=name)
     else:
-        try:
-            body = _without_front_matter(Path(command["path"]).read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+        template = session.read_command_file(Path(command["path"]))
+        if template is None:
             return None
+        body = _without_front_matter(template)
     if "$ARGUMENTS" in body:
         body = body.replace("$ARGUMENTS", args)
     elif args:
