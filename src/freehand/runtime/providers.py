@@ -177,7 +177,8 @@ def token_usage(input_tokens: Any, output_tokens: Any, cached: Any, written: Any
         "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": write},
         "output_tokens": int(output_tokens or 0),
     }
-    missing = [name for name, count in counts.items() if count is None]
+    missing = [name for name, count in counts.items()
+               if type(count) is not int and not (isinstance(count, str) and count.strip().isdecimal())]
     if missing:
         usage["_unreported"] = missing
     return usage

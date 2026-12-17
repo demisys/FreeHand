@@ -289,6 +289,8 @@ def test_usage_tracks_the_successful_request_and_omits_unreported_cache_counts(p
     ({"prompt_tokens": "1234", "prompt_tokens_details": {"cached_tokens": "800", "cache_write_tokens": "0"}},
      (1234, 800, 0)),
     ({"prompt_tokens": 0}, (0, None, None)),
+    ({"prompt_tokens": 1234, "prompt_tokens_details": {"cached_tokens": "", "cache_write_tokens": False}},
+     (1234, None, None)),
 ])
 def test_chat_usage_distinguishes_numeric_strings_zero_and_missing_counts(peers, tmp_path, reported, expected):
     from fake_providers import FakeChat
@@ -326,7 +328,9 @@ def test_usage_includes_cache_reads_and_writes_once(peers, tmp_path):
     assert update["used"] == 213000 and usage["cachedTokens"] == 196000 and usage["cacheWriteTokens"] == 16000
 
 
-@pytest.mark.parametrize("window, usage", [(None, {"prompt_tokens": 123}), (272000, {})])
+@pytest.mark.parametrize("window, usage", [
+    (None, {"prompt_tokens": 123}), (272000, {}), (272000, {"prompt_tokens": ""}), (272000, {"prompt_tokens": False}),
+])
 def test_usage_requires_both_window_and_input_count(peers, tmp_path, window, usage):
     from fake_providers import FakeChat
     srv = FakeChat([{"content": "Done"}], usage=usage)
