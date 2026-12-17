@@ -851,7 +851,8 @@ def cmd_trace(args: argparse.Namespace) -> int:
         outs = r.responses.get(n) or [{}]
         o = outs[-1]
         u = o.get("usage") or {}
-        what = (f"ok · {u.get('input_tokens', 0):,} in, {u.get('output_tokens', 0):,} out" if o.get("ok")
+        # Earlier traces can contain null or numeric strings instead of integer counts.
+        what = (f"ok · {int(u.get('input_tokens') or 0):,} in, {int(u.get('output_tokens') or 0):,} out" if o.get("ok")
                 else _trace_failure(rec, o) if o else "no outcome (cut short)")
         if n in fallbacks:
             what += " · WebSocket fallback"

@@ -167,6 +167,22 @@ def _retry_after(headers: Any) -> float | None:
     return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
+def token_usage(input_tokens: Any, output_tokens: Any, cached: Any, written: Any,
+                *, separate_cache: bool = False) -> dict[str, Any]:
+    """Traces and accounting need numeric counts; live observations must distinguish missing counts from zero."""
+    counts = {"input_tokens": input_tokens, "cached_tokens": cached, "cache_write_tokens": written}
+    read, write = int(cached or 0), int(written or 0)
+    usage: dict[str, Any] = {
+        "input_tokens": int(input_tokens or 0) + (read + write if separate_cache else 0),
+        "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": write},
+        "output_tokens": int(output_tokens or 0),
+    }
+    missing = [name for name, count in counts.items() if count is None]
+    if missing:
+        usage["_unreported"] = missing
+    return usage
+
+
 def response_timeout(agent: Any) -> float:
     value = agent.cfg.get("stream_idle_timeout_ms")
     return max(0.001, float(300000 if value is None else value) / 1000)
@@ -404,13 +420,15 @@ class Responses:
             request["type"] = "response.create"
             lock = threading.Lock()
             state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
+            requested_at_ms = agent._requested_at_ms
 
             def send_steer(text: str) -> bool:        # with the lock held
+                sent_at_ms = int(time.time() * 1000)
                 try:
                     ws.send_json({"type": "response.steer", "previous_response_id": state["current"], "input": text})
                 except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
                     return False
-                state["pending"].append(text)
+                state["pending"].append((text, sent_at_ms))
                 return True
 
             def steer(text: str) -> bool:
@@ -459,10 +477,12 @@ class Responses:
                         if kind == "response.created":
                             with lock:
                                 if state["current"] is not None:      # a continuation: it carries what was steered in
-                                    output.extend(self.user([{"type": "input_text", "text": t}])
-                                                  for t in state["accepted"])
-                                    consumed.extend(state["accepted"])
-                                    state["accepted"] = []
+                                    accepted, state["accepted"] = state["accepted"], []
+                                    # Only a uniquely matched steer establishes a continuation's request time.
+                                    requested_at_ms = accepted[0][1] if len(accepted) == 1 else None
+                                    for text, _ in accepted:
+                                        output.append(self.user([{"type": "input_text", "text": text}]))
+                                        consumed.append(text)
                                 state["current"] = (d.get("response") or {}).get("id")
                                 early, state["early"] = state["early"], []
                                 for text in early:
@@ -473,7 +493,7 @@ class Responses:
                             items.append((int(d.get("output_index", len(items))), d["item"]))
                         elif kind in ("response.completed", "response.incomplete"):
                             final = dict(d.get("response") or {})
-                            agent.observe_usage(final)
+                            agent.observe_usage(final.get("usage") or {}, requested_at_ms)
                             if items:
                                 final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
                             output.extend(final.get("output") or [])
@@ -1120,13 +1140,9 @@ class Chat:
         cached = details.get("cached_tokens")
         if cached is None:
             cached = u.get("prompt_cache_hit_tokens")
-        out: dict[str, Any] = {
-            "input_tokens": u.get("prompt_tokens"),
-            "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": details.get("cache_write_tokens")},
-            "output_tokens": int(u.get("completion_tokens") or 0),
-            "output_tokens_details": {"reasoning_tokens": int(
-                (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
-        }
+        out = token_usage(u.get("prompt_tokens"), u.get("completion_tokens"), cached, details.get("cache_write_tokens"))
+        out["output_tokens_details"] = {"reasoning_tokens": int(
+            (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)}
         if isinstance(u.get("cost"), (int, float)):
             out["cost_usd"] = float(u["cost"])
         return out
@@ -1614,10 +1630,9 @@ class Anthropic:
             raise StreamInterrupted("the stream ended before message_stop (no stop_reason)")
         agent.request_ends = (agent.request_ends + [len(params["messages"])])[-3:]
         u = data.get("usage") or {}
-        read, written = u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens")
-        total = u.get("input_tokens")
-        if total is not None:
-            total = int(total) + int(read or 0) + int(written or 0)
+        usage = token_usage(u.get("input_tokens"), u.get("output_tokens"), u.get("cache_read_input_tokens"),
+                            u.get("cache_creation_input_tokens"), separate_cache=True)
+        usage["output_tokens_details"] = {"reasoning_tokens": 0}
         stop = data.get("stop_reason")
         details = {"reason": stop, **({"stop_details": data["stop_details"]} if data.get("stop_details") else {})}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,
@@ -1626,10 +1641,7 @@ class Anthropic:
                 else None,
                 "refusal": (data.get("stop_details") or {"type": "refusal"}) if stop == "refusal" else None,
                 "input_transformations": data.get("input_transformations"),
-                "usage": {"input_tokens": total,
-                          "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
-                          "output_tokens": int(u.get("output_tokens") or 0),
-                          "output_tokens_details": {"reasoning_tokens": 0}}}
+                "usage": usage}
 
     @staticmethod
     def relay(agent: Any, event: Any, kinds: dict[int, str]) -> None:

@@ -93,6 +93,44 @@ def test_the_trace_command_lists_rebuilds_and_verifies(tmp_path, monkeypatch, ca
     assert json.loads(capsys.readouterr().out) == srv.requests[1]
 
 
+@pytest.mark.parametrize("counts, expected", [
+    ({}, (0, 0, 0)),
+    ({"prompt_tokens": "1234", "prompt_tokens_details": {"cached_tokens": "800", "cache_write_tokens": "30"}},
+     (1234, 800, 30)),
+])
+def test_chat_usage_stays_numeric_in_trace_and_accounting(tmp_path, capsys, counts, expected):
+    from fake_providers import FakeChat
+    from freehand import cli, session
+    from freehand.runtime.agent import Agent
+    srv = FakeChat([{"content": "done"}], usage=counts)
+    try:
+        d = session.create(tmp_path, interactive=True, overrides={"provider": "openai-chat", "api_base": srv.url,
+                                                                  "auth": "none", "model": "offline"})
+        agent = Agent(d)
+        agent.start()
+        assert agent.submit("hello") == ("replied", "done")
+    finally:
+        srv.close()
+    assert cli.main(["trace", d.name]) == 0
+    assert f"ok · {expected[0]:,} in, 0 out" in capsys.readouterr().out
+    usage = calltrace.Reader(calltrace.trace_dir(d)).responses[1][0]["usage"]
+    assert "_unreported" not in usage
+    details = usage["input_tokens_details"]
+    assert (usage["input_tokens"], details["cached_tokens"], details["cache_write_tokens"]) == expected
+    assert tuple(agent.meta[k] for k in ("input_tokens", "cached_tokens", "cache_write_tokens")) == expected
+
+
+@pytest.mark.parametrize("raw, display", [(None, "0"), ("1234", "1,234")])
+def test_trace_lists_legacy_nullable_or_string_usage(tmp_path, capsys, raw, display):
+    from freehand import cli, session
+    d = session.create(tmp_path, interactive=True)
+    trace = calltrace.Trace(calltrace.trace_dir(d))
+    n = trace.request({"messages": []}, "messages", 1)
+    trace.response(n, True, usage={"input_tokens": raw, "output_tokens": "12"})
+    assert cli.main(["trace", d.name]) == 0
+    assert f"ok · {display} in, 12 out" in capsys.readouterr().out
+
+
 def test_trace_explains_legacy_network_failures_without_echoing_private_errors(tmp_path, capsys):
     from freehand import cli, session
     d = session.create(tmp_path, interactive=True)

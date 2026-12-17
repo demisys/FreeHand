@@ -44,7 +44,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Collection, Iterator
 
 try:
     import fcntl
@@ -1286,7 +1286,9 @@ class Agent:
             raise
         out["_latency_s"] = now() - t1
         if self._last_transport != "websocket":  # A steered chain reports each response as it finishes.
-            self.observe_usage(out)
+            usage = out.get("usage") or {}
+            missing = usage.pop("_unreported", ())
+            self.observe_usage(usage, self._requested_at_ms, missing)
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
@@ -1492,14 +1494,14 @@ class Agent:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
 
-    def observe_usage(self, resp: dict[str, Any]) -> None:
+    def observe_usage(self, usage: dict[str, Any], requested_at_ms: int | None, missing: Collection[str] = ()) -> None:
         # A summary request counts toward billing, but doesn't measure the conversation's context.
-        usage = resp.get("usage") or {}
-        if not self._compacting and usage.get("input_tokens") is not None:
-            details = usage.get("input_tokens_details") or {}
-            self.observe("model_usage", input_tokens=usage["input_tokens"], requested_at_ms=self._requested_at_ms,
-                         cached_tokens=details.get("cached_tokens"),
-                         cache_write_tokens=details.get("cache_write_tokens"))
+        if self._compacting or usage.get("input_tokens") is None or "input_tokens" in missing:
+            return
+        details = usage.get("input_tokens_details") or {}
+        self.observe("model_usage", input_tokens=usage["input_tokens"], requested_at_ms=requested_at_ms,
+                     cached_tokens=None if "cached_tokens" in missing else details.get("cached_tokens"),
+                     cache_write_tokens=None if "cache_write_tokens" in missing else details.get("cache_write_tokens"))
 
     def account(self, resp: dict[str, Any]) -> None:
         u = resp.get("usage") or {}

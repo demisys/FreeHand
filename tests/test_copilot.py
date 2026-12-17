@@ -163,7 +163,7 @@ def test_stream_accumulates_tool_calls_and_usage_without_executing_them():
         result = turn.result("test-model")
         assert result["output"]["content"] == "hello world"
         assert json.loads(result["output"]["tool_calls"][0]["function"]["arguments"])["command"] == "pwd"
-        assert result["usage"]["input_tokens_details"] == {"cached_tokens": 4, "cache_write_tokens": None}
+        assert result["usage"]["input_tokens_details"] == {"cached_tokens": 4, "cache_write_tokens": 0}
         assert emitted[-1]["event"] == "response.completed"
         assert emitted[-2]["event"] == "response.output_item.done"
     asyncio.run(run())
@@ -292,6 +292,38 @@ def test_provider_real_freehand_loop_executes_bash_and_sees_edited_transcript(tm
     assert agent.meta["auth"] == "copilot"
     assert transcript(h)[-2]["content"] == "done" or any(i.get("content") == "done" for i in transcript(h))
     assert sent[0]["prompt"] == sent[1]["prompt"]
+
+
+@pytest.mark.parametrize("reported, expected, observed", [
+    ({}, (0, 0, 0), []),
+    ({"inputTokens": 0, "cacheReadTokens": 0}, (0, 0, 0), [(0, 0, None)]),
+    ({"inputTokens": "1234", "cacheWriteTokens": "30"}, (1234, 0, 30), [(1234, None, 30)]),
+])
+def test_copilot_usage_keeps_numeric_trace_and_reports_only_measured_counts(tmp_path, monkeypatch, reported,
+                                                                          expected, observed):
+    from freehand.runtime import calltrace
+
+    class Bridge:
+        def request(self, operation, data, **kwargs):
+            turn = copilot_bridge.Turn(lambda event: None)
+            turn.event({"type": "assistant.turn_start"})
+            turn.event({"type": "assistant.usage", "data": {**reported, "outputTokens": "4"}})
+            turn.event({"type": "assistant.message", "data": {"content": "Done"}})
+            return turn.result(data["model"])
+
+    monkeypatch.setattr(copilot, "Bridge", Bridge)
+    h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test")
+    agent = Agent(h)
+    events = []
+    agent.observer = lambda kind, data: events.append((kind, data))
+    assert agent.run() == 0
+    keys = ("input_tokens", "cached_tokens", "cache_write_tokens")
+    assert [tuple(event[k] for k in keys) for kind, event in events if kind == "model_usage"] == observed
+    assert tuple(agent.meta[k] for k in keys) == expected
+    usage = calltrace.Reader(calltrace.trace_dir(h)).responses[1][0]["usage"]
+    details = usage["input_tokens_details"]
+    assert (usage["input_tokens"], details["cached_tokens"], details["cache_write_tokens"]) == expected
+    assert usage["output_tokens"] == 4
 
 
 def test_manual_compaction_uses_the_copilot_bridge(tmp_path, monkeypatch):

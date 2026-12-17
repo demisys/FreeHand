@@ -152,7 +152,12 @@ before `session/prompt` returns. For example, `params.update` can be:
 not a session total. Missing input usage or a missing/nonpositive window suppresses the update. In the optional
 `_meta["freehand/usage"]` extension, `turn` is the journal turn and `model` the configured request model, not the
 provider's returned alias. `capturedAt` is the observation time and `requestedAt` the successful request's start,
-both in Unix milliseconds. Unreported cache counts are omitted; a reported zero stays zero. No expiry is inferred.
+both in Unix milliseconds. For a WebSocket continuation, `requestedAt` is when the accepted steering message was
+sent. It is omitted if the continuation cannot be matched to a single accepted message. No expiry is inferred.
+
+Unreported cache counts are omitted; a reported zero stays zero. If Anthropic reports cache counts but omits its
+separate uncached input count, those tokens still count toward accounting, but there is no complete context
+measurement to send over ACP.
 
 After a successful `/compact` or rolling compaction, `kind` is `compaction`; a transcript edit that reduces the
 context is `transcript_edit`. For both, `used` is the post-edit estimate. `tokensBefore` replaces the request and

@@ -285,6 +285,38 @@ def test_usage_tracks_the_successful_request_and_omits_unreported_cache_counts(p
     assert update["used"] == 123 and usage["cachedTokens"] == 0 and "cacheWriteTokens" not in usage
 
 
+@pytest.mark.parametrize("reported, expected", [
+    ({"prompt_tokens": "1234", "prompt_tokens_details": {"cached_tokens": "800", "cache_write_tokens": "0"}},
+     (1234, 800, 0)),
+    ({"prompt_tokens": 0}, (0, None, None)),
+])
+def test_chat_usage_distinguishes_numeric_strings_zero_and_missing_counts(peers, tmp_path, reported, expected):
+    from fake_providers import FakeChat
+    srv = FakeChat([{"content": "Done"}], usage=reported)
+    update, = prompt_usage(peers, tmp_path, srv, "openai-chat")
+    usage = update["_meta"]["freehand/usage"]
+    assert (update["used"], usage.get("cachedTokens"), usage.get("cacheWriteTokens")) == expected
+    assert None not in usage.values()
+
+
+@pytest.mark.parametrize("uncached", [{}, {"input_tokens": 0}])
+def test_anthropic_partial_usage_counts_cache_but_requires_a_known_total_for_acp(peers, tmp_path, uncached):
+    from fake_providers import FakeAnthropic, text
+    srv = FakeAnthropic([[text("Done")]], usage={**uncached, "cache_read_input_tokens": 500,
+                                                 "cache_creation_input_tokens": 200})
+    configure(srv, provider="anthropic", context_window=272000)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "hello"))["result"]["stopReason"] == "end_turn"
+        assert [u["used"] for u in updates(peer, "usage_update")] == ([700] if uncached else [])
+        record, = (e for e in export.journal(session.sessions_dir() / sid) if e["kind"] == "model_call")
+        assert (record["input_tokens"], record["cached_tokens"], record["cache_write_tokens"]) == (700, 500, 200)
+    finally:
+        srv.close()
+
+
 def test_usage_includes_cache_reads_and_writes_once(peers, tmp_path):
     from fake_providers import FakeAnthropic, text
     srv = FakeAnthropic([[text("Done")]], usage={"input_tokens": 1000, "cache_read_input_tokens": 196000,
