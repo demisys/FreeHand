@@ -1265,10 +1265,12 @@ class Agent:
         message = "Falling back from WebSockets to HTTPS transport."
         self.log(f"{message} {detail}")
         self.observe("transport_fallback", message=message, detail=detail[:2000])
+        self._requested_at_ms = int(now() * 1000)  # The HTTP retry can reuse the WebSocket trace without sending().
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
         self._req, self._summary = None, ""
+        self._requested_at_ms: int | None = None
         self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"
@@ -1283,6 +1285,8 @@ class Agent:
                           **({"network": _network_details(exc, self._network_trace)} if network else {}))
             raise
         out["_latency_s"] = now() - t1
+        if self._last_transport != "websocket":  # A steered chain reports each response as it finishes.
+            self.observe_usage(out)
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
                       output=out.get("output"), usage=out.get("usage"),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
@@ -1482,10 +1486,20 @@ class Agent:
         """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
+        self._requested_at_ms = int(now() * 1000)
 
     def _outcome(self, ok: bool, **fields: Any) -> None:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
+
+    def observe_usage(self, resp: dict[str, Any]) -> None:
+        # A summary request counts toward billing, but doesn't measure the conversation's context.
+        usage = resp.get("usage") or {}
+        if not self._compacting and usage.get("input_tokens") is not None:
+            details = usage.get("input_tokens_details") or {}
+            self.observe("model_usage", input_tokens=usage["input_tokens"], requested_at_ms=self._requested_at_ms,
+                         cached_tokens=details.get("cached_tokens"),
+                         cache_write_tokens=details.get("cache_write_tokens"))
 
     def account(self, resp: dict[str, Any]) -> None:
         u = resp.get("usage") or {}

@@ -12,7 +12,7 @@ import time
 import pytest
 
 from fakes import FakeResponses, call, say
-from freehand import session
+from freehand import export, session
 
 
 class Peer:
@@ -112,9 +112,9 @@ def manual_skill(isolated_home):
     return skill
 
 
-def configure(srv):
+def configure(srv, **overrides):
     session.write_settings({"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
-                            "model": "offline", "session_titles": "off"})
+                            "model": "offline", "session_titles": "off", **overrides})
 
 
 def updates(peer, kind):
@@ -191,12 +191,25 @@ def test_effort_applies_to_next_prompt_and_only_this_session(peers, tmp_path):
 def test_prompt_bash_stream_and_reload(peers, tmp_path):
     srv = FakeResponses([[call("bash", 1, command="printf acp-demo > result.txt; printf running")],
                          [say("Done ✓")], [say("Resumed")]])
-    configure(srv)
+    configure(srv, model="gpt-6.3-astra", context_window=272000)
     try:
         peer = peers()
-        peer.initialize()
+        peer.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "orca", "version": "1"}})
         sid = peer.new(tmp_path)
-        assert peer.response(peer.prompt(sid, "write a file"))["result"] == {"stopReason": "end_turn"}
+        started = time.time_ns() // 1_000_000
+        rid = peer.prompt(sid, "write a file")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        assert len(updates(peer, "usage_update")) == 1
+        assert peer.response(rid)["result"] == {"stopReason": "end_turn"}
+        first, second = updates(peer, "usage_update")
+        for turn, update, used in ((1, first, 1000), (2, second, 1001)):
+            usage = update["_meta"]["freehand/usage"]
+            assert started <= usage["requestedAt"] <= usage["capturedAt"] <= time.time_ns() // 1_000_000
+            assert update == {"sessionUpdate": "usage_update", "used": used, "size": 272000,
+                              "_meta": {"freehand/usage": {"kind": "model_call", "turn": turn,
+                                        "model": "gpt-6.3-astra", "cachedTokens": 900,
+                                        "requestedAt": usage["requestedAt"], "capturedAt": usage["capturedAt"]}}}
+            started = usage["capturedAt"]
         assert (tmp_path / "result.txt").read_text() == "acp-demo"
         assert "Done ✓" in "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
         starts = updates(peer, "tool_call")
@@ -208,11 +221,84 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         resumed.initialize()
         resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
         assert updates(resumed, "user_message_chunk") and updates(resumed, "tool_call")
+        assert not updates(resumed, "usage_update")
         assert len(srv.requests) == 2
         assert resumed.response(resumed.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
         assert len(srv.requests) == 3
     finally:
         srv.close()
+
+
+def test_steered_responses_report_usage_before_the_continuation(peers, tmp_path):
+    from fake_ws import FakeResponsesWS
+    srv = FakeResponsesWS([{"output": [say("First")], "hold": True, "continue": [say("Second")]}])
+    configure(srv, context_window=272000)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = session.create(tmp_path, interactive=True, overrides={"mid_turn_steering": True}).name
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        rid = peer.prompt(sid, "hello")
+        assert srv.holding.wait(10)
+        peer.send_steer(sid, "continue")
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        events = [m["params"]["update"] for m in peer.seen if m.get("method") == "session/update"]
+        first, second = updates(peer, "usage_update")
+        assert (first["used"], second["used"]) == (100, 120)
+        assert events.index(first) < events.index(updates(peer, "agent_message_chunk")[-1]) < events.index(second)
+        for update in (first, second):
+            details = update["_meta"]["freehand/usage"]
+            assert details["turn"] == 1 and "cachedTokens" not in details and "cacheWriteTokens" not in details
+    finally:
+        srv.close()
+
+
+def prompt_usage(peers, tmp_path, srv, provider, window=272000):
+    try:
+        configure(srv, provider=provider, context_window=window)
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "hello"))["result"]["stopReason"] == "end_turn"
+        return updates(peer, "usage_update")
+    finally:
+        srv.close()
+
+
+def test_usage_tracks_the_successful_request_and_omits_unreported_cache_counts(peers, tmp_path):
+    from fake_providers import FakeChat
+    times = []
+
+    def reject(_):
+        time.sleep(.01)  # Keep the two attempts in distinct milliseconds even on loopback.
+        times.append(time.time_ns() // 1_000_000)
+        return "error", 400, {"error": {"message": "Unknown parameter: stream_options"}}
+
+    def accept(_):
+        times.append(time.time_ns() // 1_000_000)
+        return {"content": "Done"}
+
+    srv = FakeChat([reject, accept], usage={"prompt_tokens": 123, "prompt_tokens_details": {"cached_tokens": 0}})
+    update, = prompt_usage(peers, tmp_path, srv, "openai-chat")
+    usage = update["_meta"]["freehand/usage"]
+    assert times[0] <= usage["requestedAt"] <= times[1] <= usage["capturedAt"]
+    assert update["used"] == 123 and usage["cachedTokens"] == 0 and "cacheWriteTokens" not in usage
+
+
+def test_usage_includes_cache_reads_and_writes_once(peers, tmp_path):
+    from fake_providers import FakeAnthropic, text
+    srv = FakeAnthropic([[text("Done")]], usage={"input_tokens": 1000, "cache_read_input_tokens": 196000,
+                                                "cache_creation_input_tokens": 16000})
+    update, = prompt_usage(peers, tmp_path, srv, "anthropic")
+    usage = update["_meta"]["freehand/usage"]
+    assert update["used"] == 213000 and usage["cachedTokens"] == 196000 and usage["cacheWriteTokens"] == 16000
+
+
+@pytest.mark.parametrize("window, usage", [(None, {"prompt_tokens": 123}), (272000, {})])
+def test_usage_requires_both_window_and_input_count(peers, tmp_path, window, usage):
+    from fake_providers import FakeChat
+    srv = FakeChat([{"content": "Done"}], usage=usage)
+    assert not prompt_usage(peers, tmp_path, srv, "openai-chat", window)
 
 
 def test_reasoning_summary_paragraphs_live_and_replayed(peers, tmp_path, monkeypatch):
@@ -1022,13 +1108,46 @@ def test_loaded_commands_use_the_sessions_original_trust(peers, tmp_path, truste
         srv.close()
 
 
+def assert_edit_usage(update, sid, kind):
+    edit, = (e for e in export.journal(session.sessions_dir() / sid) if e["kind"] == kind)
+    after = edit["estimated_tokens_after" if kind == "compaction" else "tokens_after_est"]
+    captured = update["_meta"]["freehand/usage"]["capturedAt"]
+    assert round(edit["ts"] * 1000) - 1 <= captured <= time.time_ns() // 1_000_000
+    assert update == {"sessionUpdate": "usage_update", "used": after, "size": 272000,
+                      "_meta": {"freehand/usage": {"kind": kind, "turn": edit["turn"], "model": "offline",
+                                "capturedAt": captured, "tokensBefore": edit["tokens_before"]}}}
+
+
+@pytest.mark.parametrize("kind", ["compaction", "transcript_edit"])
+def test_usage_reports_context_reductions_before_the_next_model_response(peers, tmp_path, kind):
+    srv = FakeResponses([[say("earlier answer")], [say("checkpoint")], [say("continued")]])
+    configure(srv, context_window=272000, compaction={"enabled": kind == "compaction", "threshold_tokens": 1000,
+                                                     "keep_recent_tokens": 1})
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "original " + "x" * 8000))["result"]["stopReason"] == "end_turn"
+        if kind == "transcript_edit":
+            transcript = session.sessions_dir() / sid / "transcript.json"
+            transcript.write_text(transcript.read_text().replace("x" * 8000, "shorter"))
+        peer.seen.clear()
+        assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+        edit, response = updates(peer, "usage_update")
+        assert_edit_usage(edit, sid, kind)
+        assert response["_meta"]["freehand/usage"]["kind"] == "model_call"
+        assert response["used"] == 1000 + len(srv.requests) - 1
+    finally:
+        srv.close()
+
+
 def test_manual_compaction_is_a_command_not_a_conversation_turn(peers, tmp_path, isolated_home):
     commands = isolated_home / "commands"
     commands.mkdir(parents=True)
     (commands / "compact.md").write_text("Shadow the built-in")
     plan = json.dumps({"keep": [], "summary": "Ready to resume the review."})
     srv = FakeResponses([[say("original reply")], [say(plan)], [say("continued")]])
-    configure(srv)
+    configure(srv, context_window=272000)
     try:
         peer = peers()
         assert peer.initialize()["_meta"]["compaction"]["supported"]
@@ -1043,11 +1162,14 @@ def test_manual_compaction_is_a_command_not_a_conversation_turn(peers, tmp_path,
         assert result["result"]["stopReason"] == "end_turn"
         receipt = "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
         assert receipt.startswith("Context compacted:") and "Ready to resume" not in receipt
+        update, = updates(peer, "usage_update")
+        assert_edit_usage(update, sid, "compaction")
         assert "keep the review decisions" in str(srv.requests[1]["input"][-1])
         peer.seen.clear()
         peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
         assert len(updates(peer, "user_message_chunk")) == 1
         assert updates(peer, "agent_message_chunk")[0]["content"]["text"] == "original reply"
+        assert not updates(peer, "usage_update")
         assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
         resumed = str(srv.requests[2]["input"])
         assert "Ready to resume" in resumed and "original reply" not in resumed and "/compact" not in resumed
@@ -1057,17 +1179,19 @@ def test_manual_compaction_is_a_command_not_a_conversation_turn(peers, tmp_path,
 
 def test_manual_compaction_rejects_attachments_and_never_runs_tools(peers, tmp_path):
     srv = FakeResponses([[say("done")], [call("bash", 1, command="touch should-not-exist")]])
-    configure(srv)
+    configure(srv, context_window=272000)
     try:
         peer = peers()
         peer.initialize()
         sid = peer.new(tmp_path)
         peer.response(peer.prompt(sid, "original"))
+        peer.seen.clear()
         blocks = [{"type": "text", "text": "/compact"}, {"type": "resource_link", "name": "file", "uri": "file:/x"}]
         reply = peer.response(peer.send("session/prompt", {"sessionId": sid, "prompt": blocks}))
         assert reply["error"]["code"] == -32602
         reply = peer.response(peer.prompt(sid, "/compact"))
         assert "contained tool calls" in reply["error"]["message"]
+        assert not updates(peer, "usage_update")
         assert len(srv.requests) == 2 and not (tmp_path / "should-not-exist").exists()
     finally:
         srv.close()

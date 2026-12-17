@@ -470,6 +470,8 @@ class Controller:
         if kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
             self.emit({"type": "model_call", "turn": data.get("turn")})
+        elif kind == "model_usage":
+            self.emit({"type": kind, **data})
         elif kind == "stream":
             if self.retry:
                 self.emit({"type": "retry_end"})
@@ -505,6 +507,7 @@ class Controller:
             if self.retry:
                 self.emit({"type": "retry_end"})
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state(),
+                       "tokens_before": data.get("tokens_before"), "tokens_after": data.get("estimated_tokens_after"),
                        "manual": self.compacting, "success": kind == "compaction"})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})

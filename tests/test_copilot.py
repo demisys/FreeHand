@@ -163,7 +163,7 @@ def test_stream_accumulates_tool_calls_and_usage_without_executing_them():
         result = turn.result("test-model")
         assert result["output"]["content"] == "hello world"
         assert json.loads(result["output"]["tool_calls"][0]["function"]["arguments"])["command"] == "pwd"
-        assert result["usage"]["input_tokens_details"]["cached_tokens"] == 4
+        assert result["usage"]["input_tokens_details"] == {"cached_tokens": 4, "cache_write_tokens": None}
         assert emitted[-1]["event"] == "response.completed"
         assert emitted[-2]["event"] == "response.output_item.done"
     asyncio.run(run())

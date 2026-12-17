@@ -473,6 +473,7 @@ class Responses:
                             items.append((int(d.get("output_index", len(items))), d["item"]))
                         elif kind in ("response.completed", "response.incomplete"):
                             final = dict(d.get("response") or {})
+                            agent.observe_usage(final)
                             if items:
                                 final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
                             output.extend(final.get("output") or [])
@@ -1116,11 +1117,12 @@ class Chat:
     @staticmethod
     def usage(u: dict[str, Any]) -> dict[str, Any]:
         details = u.get("prompt_tokens_details") or {}
-        cached = int(details.get("cached_tokens") or u.get("prompt_cache_hit_tokens") or 0)
-        written = int(details.get("cache_write_tokens") or 0)
+        cached = details.get("cached_tokens")
+        if cached is None:
+            cached = u.get("prompt_cache_hit_tokens")
         out: dict[str, Any] = {
-            "input_tokens": int(u.get("prompt_tokens") or 0),
-            "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written},
+            "input_tokens": u.get("prompt_tokens"),
+            "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": details.get("cache_write_tokens")},
             "output_tokens": int(u.get("completion_tokens") or 0),
             "output_tokens_details": {"reasoning_tokens": int(
                 (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)},
@@ -1612,7 +1614,10 @@ class Anthropic:
             raise StreamInterrupted("the stream ended before message_stop (no stop_reason)")
         agent.request_ends = (agent.request_ends + [len(params["messages"])])[-3:]
         u = data.get("usage") or {}
-        read, written = int(u.get("cache_read_input_tokens") or 0), int(u.get("cache_creation_input_tokens") or 0)
+        read, written = u.get("cache_read_input_tokens"), u.get("cache_creation_input_tokens")
+        total = u.get("input_tokens")
+        if total is not None:
+            total = int(total) + int(read or 0) + int(written or 0)
         stop = data.get("stop_reason")
         details = {"reason": stop, **({"stop_details": data["stop_details"]} if data.get("stop_details") else {})}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,
@@ -1621,7 +1626,7 @@ class Anthropic:
                 else None,
                 "refusal": (data.get("stop_details") or {"type": "refusal"}) if stop == "refusal" else None,
                 "input_transformations": data.get("input_transformations"),
-                "usage": {"input_tokens": int(u.get("input_tokens") or 0) + read + written,
+                "usage": {"input_tokens": total,
                           "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
                           "output_tokens": int(u.get("output_tokens") or 0),
                           "output_tokens_details": {"reasoning_tokens": 0}}}

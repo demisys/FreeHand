@@ -132,6 +132,32 @@ permission-request mechanism. Bash and the optional [Python tool](config.md#expe
 and both produce `execute` events. A client must retain the returned ID to load a session; `freehand sessions --all`
 also lists the locally saved IDs.
 
+### Live context usage
+
+`session/update` sends a `usage_update` after each ordinary model response, including each step of a tool loop,
+before `session/prompt` returns. For example, `params.update` can be:
+
+```json
+{
+  "sessionUpdate": "usage_update", "used": 213000, "size": 272000,
+  "_meta": {"freehand/usage": {
+    "kind": "model_call", "turn": 5, "model": "gpt-6.3-astra",
+    "capturedAt": 1790000080000, "requestedAt": 1790000060000,
+    "cachedTokens": 196000, "cacheWriteTokens": 16000
+  }}
+}
+```
+
+`size` is the context window in tokens. `used` is that request's total input, **including** cache reads and writes,
+not a session total. Missing input usage or a missing/nonpositive window suppresses the update. In the optional
+`_meta["freehand/usage"]` extension, `turn` is the journal turn and `model` the configured request model, not the
+provider's returned alias. `capturedAt` is the observation time and `requestedAt` the successful request's start,
+both in Unix milliseconds. Unreported cache counts are omitted; a reported zero stays zero. No expiry is inferred.
+
+After a successful `/compact` or rolling compaction, `kind` is `compaction`; a transcript edit that reduces the
+context is `transcript_edit`. For both, `used` is the post-edit estimate. `tokensBefore` replaces the request and
+cache fields. Summary calls, failed compactions and `session/load` replay do not generate usage updates.
+
 ### Command sources (Freehand extension)
 
 Each `AvailableCommand` in `available_commands_update` includes `_meta["freehand/command"]`. Clients can ignore
@@ -212,6 +238,28 @@ Offline subprocess tests run the actual `freehand acp` entry point against fake 
 file writes, cancellation during model wait/stream/commands, restart/load, session MCP isolation, HTTP authentication
 and SSE responses, endpoint replacement, malformed input, slow clients and resource cleanup. No real model API or
 personal Freehand home is used.
+
+To try usage updates from a checkout with the development environment set up, use this as the client's stdio
+command from the repository root. It runs a loopback fake provider and a temporary Freehand home. Start a new
+session, send an ordinary prompt, then `/compact`, then another prompt:
+
+```bash
+PYTHONPATH=src:tests uv run --offline --no-sync python -c '
+import json, os, tempfile
+from fakes import FakeResponses, say
+with tempfile.TemporaryDirectory() as home:
+    os.environ["FREEHAND_HOME"] = home
+    from freehand import acp, session
+    session.write_settings({"session_titles": "off"})
+    plan = json.dumps({"keep": [], "summary": "Checkpoint."})
+    srv = FakeResponses([[say("Hello")], [say(plan)], [say("Continued")]])
+    try:
+        acp.run({"provider": "openai-responses", "api_base": srv.url, "auth": "none",
+                 "model": "gpt-6.3-astra", "context_window": 272000})
+    finally:
+        srv.close()
+'
+```
 
 For an independent check with the official Python SDK (optional, pinned, not a production dependency):
 

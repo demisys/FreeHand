@@ -185,6 +185,18 @@ class Conversation:
         self.write({"jsonrpc": "2.0", "method": "session/update",
                     "params": {"sessionId": self.ctl.dir.name, "update": update}})
 
+    def usage(self, kind: str, used: int | None, **counts: int | None) -> None:
+        agent = self.ctl.agent
+        size = agent.cfg.get("context_window")
+        if type(size) is not int or size <= 0 or type(used) is not int or used < 0:
+            return
+        meta = {"kind": kind, "turn": agent.meta["turn"], "capturedAt": time.time_ns() // 1_000_000}
+        model = agent.cfg.get("model")
+        if isinstance(model, str) and model:
+            meta["model"] = model
+        meta.update({key: value for key, value in counts.items() if type(value) is int and value >= 0})
+        self.update(sessionUpdate="usage_update", used=used, size=size, _meta={"freehand/usage": meta})
+
     def text(self, kind: str, text: str, *, complete: bool = False) -> None:
         if not text:
             return
@@ -219,7 +231,18 @@ class Conversation:
                 receipt = self.steers.pop(event.get("queue_id"), None)
                 if receipt:
                     receipt("injected")
-            elif kind == "compaction" and event.get("manual"):
+            elif kind == "model_usage":
+                self.usage("model_call", event["input_tokens"], requestedAt=event["requested_at_ms"],
+                           cachedTokens=event["cached_tokens"], cacheWriteTokens=event["cache_write_tokens"])
+            elif kind == "context_edit":
+                before, after = event.get("tokens_before"), event.get("tokens_after")
+                if before is not None and after is not None and after < before:
+                    self.usage("transcript_edit", after, tokensBefore=before)
+            elif kind == "compaction":
+                if event["success"]:
+                    self.usage("compaction", event["tokens_after"], tokensBefore=event["tokens_before"])
+                if not event.get("manual"):
+                    return
                 self.status = "replied" if event["success"] else "compaction_failed"
                 if event["success"]:
                     self.text("agent_message_chunk", event["note"])
