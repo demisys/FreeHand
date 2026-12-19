@@ -1,6 +1,7 @@
 # Benchmark runs
 
-For a small local comparison using a ChatGPT sign-in, see [the Python tool pilot](#local-python-tool-pilot).
+For a local comparison using a ChatGPT sign-in, see [the Python tool pilot](#local-python-tool-pilot)
+or [the ten-turn harness benchmark](#ten-turn-harness-benchmark).
 
 ## Harbor
 
@@ -87,6 +88,42 @@ The pilot pins `gpt-6.1-sol` at low effort with a 12-iteration limit **across al
 cost threshold. The threshold is checked **between** calls, so the last response can go over. The dollar amount is
 an API-price estimate, not a charge or a conversion to subscription quota. Check how often trials hit the limit
 before interpreting token differences. Compare one task directory at a time, not just the pooled totals.
+
+### Ten-turn harness benchmark
+
+Run the same ten follow-ups in one session per harness with GPT-6.3 Astra at maximum reasoning effort.
+The first five investigate the pilot's 100,000 latency records. The next four extend a Python CLI to group
+records, join days, nest groups and read multiple inputs including gzip. The final request uses that CLI on
+the full dataset. The runner checks each stage separately and keeps the results hidden from the model.
+Later changes have to preserve earlier CLI behavior.
+
+```bash
+uv run python scripts/benchmark-harnesses.py  # offline preview
+out="$HOME/.freehand/benchmarks/astra-01"
+uv run python scripts/benchmark-harnesses.py --out "$out" --run freehand-python
+```
+
+Each `--run` spends plan quota on **one** session and refuses to overwrite a trial. Repeat with the same output
+root and a different harness. Use a new root for each repetition. The generated code and shell commands run locally
+with your permissions. Each trial gets a separate temporary Git workspace.
+
+| Harness | Setup |
+|---|---|
+| `freehand-bash` | Freehand ChatGPT login, Bash only |
+| `freehand-python` | Same login, Bash plus stateful Python |
+| `async-agent` | Signed-in Async Agent CLI on PATH with `openai-codex/gpt-6.3-astra` available |
+| `async-agent-min` | Local minimal fork on PATH with the same model and RPC interface |
+
+The two Freehand modes inherit the pilot's 3,000-character tool output limit. Async Agent uses its own tool
+output handling. The runner uses one RPC process per Async Agent session and verifies the selected effort
+before the first prompt. It checks the 72-call and $3 estimated limits between requests. A final call may
+cross a limit. A partial run fails the benchmark.
+
+Each trial folder holds `metrics.json` and the resulting `report.py`. Elapsed time sums the ten agent turns,
+excluding setup and independent verification. Costs use Freehand's API price estimates and include cache reads.
+The subscription's actual quota usage can differ. Each JavaScript cell counts as one tool call even when it
+invokes several helpers. `js_helper_mentions` counts matching text in JavaScript, so loops and aliases can
+make execution counts differ. Compare model calls and input and output tokens alongside tool counts.
 
 ### Compare recorded sessions offline
 
