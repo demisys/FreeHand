@@ -14,6 +14,8 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from freehand.runtime import providers
+
 # shutdown() waits for this poll; idle fake servers must not add half a second to each test.
 SERVER_POLL_INTERVAL = 0.02
 
@@ -141,8 +143,10 @@ def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, timeout=timeout)
 
 
-def expected_prompt(h: Path, image_part: str = "an input_image part") -> str:
-    return PROMPT.read_text().replace("{transcript_path}", str(h / "transcript.json")).replace("{image_part}", image_part)
+def expected_prompt(h: Path, provider: str = providers.RESPONSES) -> str:
+    api = providers.get(provider)
+    return (PROMPT.read_text().replace("{transcript_schema}", api.transcript_schema)
+            .replace("{image_part}", api.image_part).replace("{transcript_path}", str(h / "transcript.json")))
 
 
 def transcript(h: Path):

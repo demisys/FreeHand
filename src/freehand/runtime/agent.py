@@ -1004,10 +1004,10 @@ class Agent:
         except FileNotFoundError:
             raw = b"You are a coding agent.\n"
             p.write_bytes(raw)
-        # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
-        # the API whose format transcript.json is in.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
-                       .replace("{image_part}", self.provider.image_part))
+        # The transcript uses the active API's native format, which can change during a session.
+        self.prompt = (raw.decode("utf-8").replace("{transcript_schema}", self.provider.transcript_schema)
+                       .replace("{image_part}", self.provider.image_part)
+                       .replace("{transcript_path}", str(self.h / "transcript.json")))
         if self.cfg.get("python_repl") in ("stateful", "stateless"):
             self.prompt = re.sub(r"(?m)^Tool: bash\.$", "Tools: bash, python.", self.prompt, count=1)
         if self.cfg.get("progress_updates") is True:
@@ -1032,7 +1032,7 @@ class Agent:
         if hasattr(self.provider, "close"):
             self.provider.close()
         self.provider = _providers.get(provider)
-        self.load_prompt()                               # the image note names the new format
+        self.load_prompt()
         self.request_ends = []
         self.edited_pending = False
         self.trim_model = None

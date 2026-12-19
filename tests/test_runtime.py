@@ -129,6 +129,9 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     sent = srv.requests[0]["instructions"]
     assert "{transcript_path}" not in sent and "{image_part}" not in sent
     assert f"Your editable context is stored in {h / 'transcript.json'}." in sent
+    assert '`{"items": [...]}` in conversation order' in sent
+    assert "{transcript_schema}" not in sent
+    assert "function_call_output (output). Calls and results share call_id." in sent
     assert "Write code for readability and maintainability." in sent
     assert "Make side effects clear at the call site." in sent
     assert "readers who haven't seen the plan" in sent
@@ -138,7 +141,8 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     assert "verify the result" not in sent
     assert "Manage your context as a working document." in sent
     assert "Keep tool calls and results paired." in sent
-    assert "Preserve the facts, constraints, decisions and source excerpts you expect to need again." in sent
+    assert "Before editing context, consider what information you will need for your next several actions." in sent
+    assert "Retain relevant source excerpts, instructions and test results" in " ".join(sent.split())
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
     assert "If tracking a plan in context" not in sent

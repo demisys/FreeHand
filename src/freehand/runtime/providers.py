@@ -4,6 +4,7 @@ Each provider keeps the transcript in its own API's native format, so what the m
 is sent. The agent loop only uses this interface:
 
   image_part                  what an image is called in this API's transcript format (fills {image_part} in the prompt)
+  transcript_schema           the item fields and tool pairing keys for this API (fills {transcript_schema})
   user(parts)                 a user message from Responses-style parts (input_text / input_image)
   note(text)                  a harness note or status line; add_note(agent, text) appends one where the API allows
   tool_result(call_id, text)  the result of one tool call
@@ -242,6 +243,10 @@ class Responses:
     api_base = "https://api.openai.com/v1"
     api_key_env = "OPENAI_API_KEY"
     image_part = "an input_image part"
+    transcript_schema = (
+        "Common `type` values are message (role, content array), reasoning, function_call (name, arguments as\n"
+        "a JSON string) and function_call_output (output). Calls and results share call_id."
+    )
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "message", "role": "user", "content": parts}
@@ -930,6 +935,10 @@ class Chat:
     api_base = ""                 # no default: set api_base for the service you use
     api_key_env = "OPENAI_API_KEY"
     image_part = "an image_url part"
+    transcript_schema = (
+        "Messages have role and content. Each assistant tool_calls entry (id, function.name, function.arguments)\n"
+        "pairs with a tool message whose tool_call_id matches its id."
+    )
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         if all(p.get("type") == "input_text" for p in parts):
@@ -1298,6 +1307,10 @@ class Anthropic:
     api_base = "https://api.anthropic.com"
     api_key_env = "ANTHROPIC_API_KEY"
     image_part = "an image block"
+    transcript_schema = (
+        "Messages have role and content. In content blocks, assistant tool_use (id, name, input) pairs with\n"
+        "user tool_result (tool_use_id, content) by ID."
+    )
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         content = []
