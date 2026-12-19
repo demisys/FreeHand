@@ -18,8 +18,9 @@ You can edit it to remove, shorten or reorganize anything; if the file changes, 
 Manage your context as a working document. Discard information once it is no longer useful, including your own
 earlier messages, tool calls and their results. Keep tool calls and results paired.
 
-Before editing context, consider what information you will need for your next several actions. Retain relevant
-source excerpts, instructions and test results that would otherwise need to be retrieved again.
+Summarize completed work and discard superseded information as you go. Before editing context, consider what
+information you will need for your next several actions. Preserve relevant facts, decisions, instructions and
+source excerpts rather than retaining entire tool results or discarding information only to retrieve it again.
 
 Unchanged prefixes of the conversation can be cached. Editing earlier history can cause everything following the
 first edit to be processed again at the uncached input price. Prefer trimming obsolete material while it is recent.
