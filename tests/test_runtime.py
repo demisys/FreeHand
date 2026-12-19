@@ -134,19 +134,19 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     assert "readers who haven't seen the plan" in sent
     assert "review your changes as a whole" in sent
     assert "misleading or outdated names" in sent
-    assert "Keep final answers concise and self-contained." in sent
-    assert "Preserve useful visual comparisons." in " ".join(sent.split())
-    assert "<details>" not in sent
+    assert "remnants of earlier approaches." in sent
+    assert "verify the result" not in sent
     assert "Manage your context as a working document." in sent
     assert "Keep tool calls and results paired." in sent
     assert "Preserve the facts, constraints, decisions and source excerpts you expect to need again." in sent
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
-    assert "If tracking a plan in context, prefer appending progress updates" in sent
+    assert "If tracking a plan in context" not in sent
     assert (f"To view an image, add it as an input_image part to {h / 'transcript.json'}; "
             "you will see it on the next turn.") in sent
     assert "Tool: bash." in sent and not re.search(r"\bfinish\b", sent)
     assert "When the task is done, reply without calling a tool" in sent
+    assert sent.rstrip().endswith("say what was produced and where.")
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
     assert "setsid" not in json.dumps(srv.requests[0]["tools"])     # not on macOS; nohup is everywhere
 
