@@ -82,6 +82,46 @@ def test_native_patch_moves_an_edited_file_and_shows_both_paths(tmp_path):
     assert not (tmp_path / "count").exists() and (tmp_path / "sub/value").read_text() == "3\n"
 
 
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_native_patch_without_result_does_not_claim_a_diff(tmp_path, monkeypatch, interrupted):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "None").write_text("header\nunrelated file contents")
+    a = Agent(tmp_path / "session")
+    a.journal("tool_call", tool="apply_patch", args=json.dumps({"patch": PATCH}), native=True)
+    if interrupted:
+        a.journal("interrupt")
+    card = control.history(a.h)[0]
+    assert not card["ok"] and not card["done"] and not card.get("output")
+    assert card["status"] == ("stopped" if interrupted else "no result")
+    html = export.export_html(a.h)
+    assert 'class="tool bad"' in html and '<span class="name">apply_patch</span>' in html
+    assert '<span class="arg">count</span>' in html and '<span class="side">interrupted</span>' in html
+    assert "*** Update File" not in html and "+1 −1" not in html
+    assert "unrelated file contents" not in html
+    assert "<h1>session</h1>" in html
+
+
+@pytest.mark.parametrize("ok", [True, False, None])
+def test_legacy_patch_history_preserves_source_and_status(tmp_path, ok):
+    a = Agent(tmp_path / "session")
+    a.journal("tool_call", tool="apply_patch", args=json.dumps({"patch": PATCH}))
+    if ok is None:
+        a.journal("interrupt")
+    else:
+        a.journal("tool_result", tool="apply_patch", ok=ok, files=["count"], error="" if ok else "no match")
+    card = control.history(a.h)[0]
+    assert card["ok"] == bool(ok) and card["done"] == (ok is not None)
+    assert PATCH in card.get("output", "")
+    html = export.export_html(a.h)
+    assert "*** Update File: count" in html and ('class="tool bad"' in html) == (not ok)
+    if ok is None:
+        assert card["status"] == "stopped" and '<span class="side">interrupted</span>' in html
+    elif not ok:
+        assert card["status"] == "failed" and "no match" in card["output"] and "no match" in html
+    else:
+        assert "+1 −1" in html
+
+
 def test_gate_hooks_and_truncation(tmp_path):
     a = Agent(tmp_path / "session")
     a.cfg.update(file_tools={"enabled": True}, workdir=str(tmp_path), tool_output_max_chars=200)

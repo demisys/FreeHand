@@ -181,6 +181,13 @@ def history(d: Path) -> list[dict[str, Any]]:
                 entry.update(output=clip(export.command_output(e).rstrip("\n")), ok=ok, status=status)
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
+            if "legacy_patch" in e:
+                text = e["legacy_patch"]
+                if r.get("ok") is False:
+                    entry.update(ok=False, status="failed")
+                    if r.get("error"):
+                        text += "\n" + str(r["error"])
+                entry["output"] = clip(text)
             out.append(entry)
     return out
 

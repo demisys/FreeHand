@@ -96,6 +96,9 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
     interrupt, refusal, changes, step, turn_end. A rewind drops everything from the selected message onward."""
     out: list[dict[str, Any]] = []
     for e in _timeline(d):
+        if e["kind"] == "apply_patch" and not e.get("native") and not (e.get("result") or {}).get("output"):
+            # Older sessions stored the patch only in the call. A native call can lack a result if interrupted.
+            e["legacy_patch"] = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
         if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
             # Requests blocked by a hook, validation or interruption did not confirm a reset.
             e["args"].pop("reset", None)
@@ -168,6 +171,8 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             elif ev.get("tool") in ("bash", "python", "view_image", *FILE_TOOLS):
                 # Arbitrary tool names must not become timeline kinds such as not_run or rewind.
                 pending = {"kind": ev["tool"], "args": args, "result": None}
+                if ev.get("native"):
+                    pending["native"] = True
         elif kind == "tool_result":
             if pending and pending["kind"] == ev.get("tool"):
                 pending["result"] = ev
@@ -221,8 +226,10 @@ def command_status(result: dict[str, Any]) -> str:
 def command_output(entry: dict[str, Any]) -> str:
     """The full output, without the command or Python marker the file starts with."""
     result = entry.get("result") or {}
+    if not result.get("output"):
+        return ""
     try:
-        path = Path(str(result.get("output")))
+        path = Path(result["output"])
         size = result.get("output_bytes")
         if isinstance(size, int) and size >= 0:
             with path.open("rb") as log:
@@ -344,7 +351,7 @@ def export_html(d: Path) -> str:
         cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         cfg = {}
-    title = s.get("title") or d.name
+    session_title = html.escape(s.get("title") or d.name)
     images = iter(stored_images(d))
     cwd = Path(str(s.get("cwd") or "/"))
 
@@ -386,7 +393,7 @@ def export_html(d: Path) -> str:
                     + (f'<pre class="out">{html.escape(chr(10).join(lines))}</pre>' if lines else ""))
             first = next((line.strip() for line in command.splitlines() if line.strip()), "")
             out.append('<div class="entry">' + _tool("" if ok else "bad", label, first, side, body) + "</div>")
-        elif k in FILE_TOOLS and (k != "apply_patch" or (e.get("result") or {}).get("output")):
+        elif k in FILE_TOOLS and "legacy_patch" not in e:
             r = e.get("result") or {}
             ok = r.get("exit_code") == 0
             title = command_source(k, e["args"])
@@ -396,18 +403,20 @@ def export_html(d: Path) -> str:
             side = command_status(r) if r else "interrupted"
             body = _diff("\n".join(lines))
             out.append('<div class="entry">' + _tool("" if ok else "bad", k, title, side, body) + "</div>")
-        elif k == "apply_patch":  # Legacy patches kept the diff in the call, not in an output file.
+        elif "legacy_patch" in e:
             r = e.get("result") or {}
-            patch = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
+            patch = e["legacy_patch"]
             files = r.get("files") or [ln.split(":", 1)[1].strip() for ln in patch.splitlines()
                                         if ln.startswith(("*** Update File:", "*** Add File:", "*** Delete File:"))]
             adds = sum(1 for ln in patch.splitlines() if ln.startswith("+"))
             dels = sum(1 for ln in patch.splitlines() if ln.startswith("-"))
-            ok = r.get("ok", True) is not False
-            body = _diff(patch) + ("" if ok else f'<pre class="out">{html.escape(str(r.get("error", "")))}</pre>')
+            ok = bool(r) and r.get("ok") is not False
+            side = f"+{adds} −{dels}" if ok else "failed" if r else "interrupted"
+            body = _diff(patch)
+            if not ok and r.get("error"):
+                body += f'<pre class="out">{html.escape(str(r["error"]))}</pre>'
             out.append('<div class="entry">' + _tool("" if ok else "bad", "Edit", ", ".join(rel(f) for f in files),
-                                                     f"+{adds} −{dels}",
-                                                     body) + "</div>")
+                                                     side, body) + "</div>")
         elif k == "view_image":
             r = e.get("result") or {}
             path = Path(str(r.get("path") or e["args"].get("path") or ""))
@@ -442,14 +451,14 @@ def export_html(d: Path) -> str:
                  ("Cost at API prices" if meta.get("auth") == "chatgpt" else "Cost", cost),
                  ("Context edits", str(meta.get("transcript_edits", 0)))]
     started = str(s.get("created") or "").replace("T", " ")[:16]
-    head = (f'<header><h1>{html.escape(title)}</h1><div class="meta">{html.escape(str(cfg.get("model") or ""))} · '
+    head = (f'<header><h1>{session_title}</h1><div class="meta">{html.escape(str(cfg.get("model") or ""))} · '
             f'{html.escape(str(cfg.get("reasoning_effort") or ""))} · {html.escape(str(s.get("cwd") or ""))} · '
             f'started {html.escape(str(started))}</div></header>'
             + '<div class="stats">' + "".join(f'<div class="stat"><b>{html.escape(v)}</b>{html.escape(k)}</div>'
                                               for k, v in stats) + "</div>")
     return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            f"<title>{html.escape(title)} · Freehand</title><style>{CSS}</style></head><body><main>{head}"
+            f"<title>{session_title} · Freehand</title><style>{CSS}</style></head><body><main>{head}"
             + "\n".join(out)
             + f"<footer>Exported from Freehand {__version__} on {time.strftime('%Y-%m-%d %H:%M')} · session "
               f"{html.escape(d.name)}</footer></main></body></html>\n")

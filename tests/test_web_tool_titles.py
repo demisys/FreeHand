@@ -7,6 +7,8 @@ import pytest
 
 import browser_ui as ui
 import test_web_timeline as timeline
+from freehand import control
+from freehand.runtime.agent import Agent
 
 page = timeline.page
 STEP = "document.querySelector('[data-kind=tool]')"
@@ -147,6 +149,18 @@ def test_rejected_python_reset_uses_first_source_line_not_a_reset_title(page):
               f"show({json.dumps(step)}); show({{type:'tool_end',ok:false,status:'not run',output:'blocked'}})")
     assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "Python: first()"
     assert page.eval(f"{STEP}.querySelector('.raw-command').textContent") == args["code"]
+
+
+def test_legacy_patch_is_inspectable_as_text_after_reload(page, tmp_path):
+    a = Agent(tmp_path / "session")
+    a.journal("user", text="Edit the file")
+    patch = "*** Begin Patch\n*** Add File: page.html\n+<script>bad()</script>\n*** End Patch"
+    a.journal("tool_call", tool="apply_patch", args=json.dumps({"patch": patch}))
+    a.journal("tool_result", tool="apply_patch", ok=True, files=["page.html"])
+    page.eval(f"drawHistory({json.dumps(control.history(a.h))})")
+    assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "apply_patch: page.html"
+    assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == patch
+    assert not page.eval(f"{STEP}.querySelector('script') !== null")
 
 
 @pytest.mark.parametrize("name,args,title,dest", [
