@@ -7,10 +7,10 @@ is sent. The agent loop only uses this interface:
   transcript_schema           the item fields and tool pairing keys for this API (fills {transcript_schema})
   user(parts)                 a user message from Responses-style parts (input_text / input_image)
   note(text)                  a harness note or status line; add_note(agent, text) appends one where the API allows
-  tool_result(call_id, text)  the result of one tool call
+  tool_result(call_id, text, custom=False)  the result of one tool call
   digest(resp)                (items to append, tool calls, reply text) from a normalized response
-  open_calls(items)           call IDs that have no result yet (after an interrupt)
-  pair_calls(items, text)     give every call without a result an error result in place (after a crash); returns count
+  open_calls(items)           call IDs that have no result yet
+  pair_calls(items, text)     give unanswered calls an error result in place (crash or interrupt); return count
   strip_images / strip_reasoning(items)   recoveries after the API rejects an image or a reasoning item
   send(agent, token, kind)    one model call; returns the normalized response or raises
 
@@ -43,13 +43,13 @@ from typing import Any, Callable, Iterator
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth
     from .calltrace import mark_cache_points
-    from .context_edit import map_content
+    from .context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content
     from .images import image_mime
     from .python_repl import python_only
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
-    from context_edit import map_content  # noqa: E402
+    from context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content  # noqa: E402
     from images import image_mime  # noqa: E402
     from python_repl import python_only  # noqa: E402
 
@@ -240,6 +240,21 @@ IMAGE_REMOVED = "[harness] an attached image was removed because the API rejecte
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+def python_tool_format(cfg: dict[str, Any]) -> str:
+    """The effective format, including after a provider switch or when reading a recorded run."""
+    if ((cfg.get("provider") or RESPONSES) == RESPONSES and python_only(cfg.get("python_repl", "off"))
+            and cfg.get("python_tool_format") == "custom"):
+        return "custom"
+    return "function"
+
+
+def _response_arguments(item: dict[str, Any]) -> str:
+    """Only execution and conversion to other APIs need JSON arguments. Keep native source on Responses."""
+    if item.get("type") == "custom_tool_call":
+        return json.dumps({"code": item.get("input")}, ensure_ascii=False)
+    return item.get("arguments") or "{}"
+
+
 class Responses:
     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
 
@@ -261,29 +276,45 @@ class Responses:
     def add_note(self, agent: Any, text: str) -> None:
         agent.items.append(self.note(text))
 
+    @staticmethod
+    def _unanswered(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # The same session may contain both wire formats, even for the same tool name.
+        pending = {}
+        for item in items:
+            kind, call_id = item.get("type"), item.get("call_id")
+            if kind in RESPONSE_CALLS:
+                pending[kind + "_output", call_id] = item
+            elif kind in RESPONSE_RESULTS:
+                pending.pop((kind, call_id), None)
+        return list(pending.values())
+
+    def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
+        return [item.get("call_id") for item in self._unanswered(items)]
+
     def pair_calls(self, items: list[dict[str, Any]], text: str) -> int:
         """Each output goes after the run of calls and outputs its call belongs to."""
-        have = {it.get("call_id") for it in items if it.get("type") == "function_call_output"}
+        missing = {id(item) for item in self._unanswered(items)}
+        if not missing:
+            return 0
         out: list[dict[str, Any]] = []
-        pending: list[Any] = []
-        added = 0
-        for it in items + [{}]:
-            if pending and it.get("type") not in ("function_call", "function_call_output"):
-                out += [{"type": "function_call_output", "call_id": c, "output": text} for c in pending]
-                added += len(pending)
-                pending = []
-            if it:
-                out.append(it)
-            if it.get("type") == "function_call" and it.get("call_id") not in have:
-                pending.append(it.get("call_id"))
-        items[:] = out
-        return added
+        pending = []
+        for it in items:
+            if it.get("type") not in RESPONSE_CALLS + RESPONSE_RESULTS:
+                out.extend(pending)
+                pending.clear()
+            out.append(it)
+            if id(it) in missing:
+                pending.append(self.tool_result(it.get("call_id"), text, custom=it["type"] == "custom_tool_call"))
+        items[:] = out + pending
+        return len(missing)
 
-    def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
-        return {"type": "function_call_output", "call_id": call_id, "output": output}
+    def tool_result(self, call_id: str, output: str, *, custom: bool = False) -> dict[str, Any]:
+        kind = "custom_tool_call_output" if custom else "function_call_output"
+        return {"type": kind, "call_id": call_id, "output": output}
 
     def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         kept: list[dict[str, Any]] = []
+        calls = []
         text = ""
         for it in resp.get("output") or []:
             t = it.get("type")
@@ -296,17 +327,23 @@ class Responses:
                 kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
                              "content": it.get("content", [])})
                 text += _text(it.get("content"))
-            elif t == "function_call":
-                kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})
+            elif t in RESPONSE_CALLS:
+                custom = t == "custom_tool_call"
+                field = "input" if custom else "arguments"
+                native = {k: it[k] for k in ("type", "id", "call_id", "name", field) if k in it}
+                call = {"call_id": it.get("call_id"), "name": it.get("name"), "arguments": _response_arguments(it)}
+                if custom:
+                    call["custom"] = True
+                    # A truncated prefix may itself be valid Python with side effects.
+                    if resp.get("status") != "completed" or it.get("status", "completed") != "completed":
+                        call["invalid"] = "the response was cut off before this call was complete; it was not run"
+                    if not isinstance(it.get("input"), str):
+                        native["input"] = ""  # Never resend a non-text input in the next request.
+                kept.append(native)
+                calls.append(call)
             else:
                 kept.append(it)
-        calls = [{"call_id": it.get("call_id"), "name": it.get("name"), "arguments": it.get("arguments") or "{}"}
-                 for it in resp.get("output") or [] if it.get("type") == "function_call"]
         return kept, calls, text
-
-    def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
-        answered = {i.get("call_id") for i in items if i.get("type") == "function_call_output"}
-        return [i.get("call_id") for i in items if i.get("type") == "function_call" and i.get("call_id") not in answered]
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
@@ -333,7 +370,7 @@ class Responses:
     # Output items go back without their IDs: with store=false nothing refers to them, and an
     # upstream that pools connections rejects an ID minted on another connection
     # ("input item ID does not belong to this connection", 2 of 6 replays of one request, 0 of 6 without IDs).
-    UNSENT_ID = ("message", "reasoning", "function_call")
+    UNSENT_ID = ("message", "reasoning", *RESPONSE_CALLS)
 
     @staticmethod
     def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -351,9 +388,12 @@ class Responses:
             # Keep even queued messages and attachments in the stable prefix when this reading expires.
             items.append(self.note(status))
         effort = cfg.get("reasoning_effort") or "medium"
+        tools = agent.tools
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
-            "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
+            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items,
+            "tools": tools,
+            "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)) and not any(
+                t["type"] == "custom" for t in tools),
             "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
@@ -522,7 +562,7 @@ class Responses:
                             raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), json.dumps(d))
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
-                            calls = any(it.get("type") == "function_call" for it in last.get("output") or [])
+                            calls = any(it.get("type") in RESPONSE_CALLS for it in last.get("output") or [])
                             if calls or not (state["pending"] or state["accepted"]):
                                 state["current"], state["open"] = None, False   # what is left waits in the inbox
                                 break
@@ -965,7 +1005,7 @@ class Chat:
     def add_note(self, agent: Any, text: str) -> None:
         agent.items.append(self.note(text))
 
-    def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
+    def tool_result(self, call_id: str, output: str, *, custom: bool = False) -> dict[str, Any]:
         return {"role": "tool", "tool_call_id": call_id, "content": output}
 
     def pair_calls(self, items: list[dict[str, Any]], text: str) -> int:
@@ -1403,7 +1443,7 @@ class Anthropic:
                 points.append(i)
         return sorted(points)
 
-    def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
+    def tool_result(self, call_id: str, output: str, *, custom: bool = False) -> dict[str, Any]:
         return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": output}]}
 
     @staticmethod
@@ -1824,14 +1864,14 @@ def to_anthropic(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     for it in items:
         t, role = it.get("type"), it.get("role")
-        if t == "function_call":
+        if t in RESPONSE_CALLS:
             try:
-                inp = json.loads(it.get("arguments") or "{}")
+                inp = json.loads(_response_arguments(it))
             except ValueError:
                 inp = {}
             push("assistant", [{"type": "tool_use", "id": _anthropic_id(it.get("call_id"), id_map),
                                 "name": it.get("name"), "input": inp if isinstance(inp, dict) else {}}])
-        elif t == "function_call_output":
+        elif t in RESPONSE_RESULTS:
             o = it.get("output")
             push("user", [{"type": "tool_result", "tool_use_id": _anthropic_id(it.get("call_id"), id_map),
                            "content": o if isinstance(o, str) else (_anthropic_parts(o) or "")}])
@@ -1914,14 +1954,14 @@ def responses_to_chat(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         t, role = it.get("type"), it.get("role")
         if t == "reasoning":
             continue
-        if t == "function_call":
+        if t in RESPONSE_CALLS:
             call = {"id": it.get("call_id"), "type": "function",
-                    "function": {"name": it.get("name") or "", "arguments": it.get("arguments") or "{}"}}
+                    "function": {"name": it.get("name") or "", "arguments": _response_arguments(it)}}
             if out and out[-1].get("role") == "assistant":
                 out[-1].setdefault("tool_calls", []).append(call)
             else:
                 out.append({"role": "assistant", "content": "", "tool_calls": [call]})
-        elif t == "function_call_output":
+        elif t in RESPONSE_RESULTS:
             o = it.get("output")
             out.append({"role": "tool", "tool_call_id": it.get("call_id"),
                         "content": o if isinstance(o, str) else _plain(o)})

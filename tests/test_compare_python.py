@@ -4,7 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from fakes import FakeResponses, call, make_session, meta, run_runner, say
+from fakes import FakeResponses, call, custom, make_session, meta, run_runner, say
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/compare-python.py"
@@ -134,3 +134,20 @@ def test_keep_python_only_runs_separate_from_bash_baseline(tmp_path):
     for mode in ("off", "stateful-only", "stateless-only"):
         record(tmp_path / mode, mode)
     assert set(json.loads(compare(tmp_path).stdout)) == {"off", "stateful-only", "stateless-only"}
+
+
+def test_compare_separates_custom_from_function_and_detects_format_changes(tmp_path):
+    cfg = {"python_repl": "stateless-only", "python_tool_format": "custom"}
+    other = record(tmp_path / "other", "stateless-only")
+    (other / "config.json").write_text(json.dumps({**cfg, "provider": "anthropic"}))
+    srv = FakeResponses([[custom(1, "print(42)")], [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url, **cfg)
+        assert run_runner(h).returncode == 0
+    finally:
+        srv.close()
+    groups = json.loads(compare(tmp_path).stdout)
+    assert set(groups) == {"stateless-only", "stateless-only-custom"}
+    assert groups["stateless-only-custom"]["python_source_chars"] == len("print(42)")
+    (h / "config.json").write_text(json.dumps({**cfg, "python_tool_format": "function"}))
+    assert set(json.loads(compare(tmp_path).stdout)) == {"stateless-only", "mixed"}

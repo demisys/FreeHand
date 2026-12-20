@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui, workbench_state
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime.context_edit import RESPONSE_CALLS, RESPONSE_RESULTS
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -204,9 +205,9 @@ def item_summary(item: Any) -> dict[str, Any]:
         types = {b.get("type") for b in blocks if isinstance(b, dict)}
         if typ == "reasoning" or types & {"thinking", "redacted_thinking"} and not types & {"text", "tool_use"}:
             kind = "reasoning"
-        elif typ == "function_call" or role == "assistant" and (item.get("tool_calls") or "tool_use" in types):
+        elif typ in RESPONSE_CALLS or role == "assistant" and (item.get("tool_calls") or "tool_use" in types):
             kind = "call"
-        elif typ == "function_call_output" or role == "tool" or "tool_result" in types:
+        elif typ in RESPONSE_RESULTS or role == "tool" or "tool_result" in types:
             kind = "result"
         elif role == "user":
             kind = "user"
@@ -221,6 +222,8 @@ def item_summary(item: Any) -> dict[str, Any]:
                 texts.append(str(b.get("text") or b.get("content") or source))
         texts.append(str(item.get("output") or ""))
         texts += [str(part.get("text") or "") for part in item.get("summary") or [] if isinstance(part, dict)]
+        if typ == "custom_tool_call":
+            texts.append(str(item.get("input") or ""))
         functions = [item] if typ == "function_call" else []
         functions.extend(c.get("function") for c in item.get("tool_calls") or [] if isinstance(c, dict))
         for function in functions:

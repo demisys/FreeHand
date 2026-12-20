@@ -11,6 +11,8 @@ from typing import Any, Callable, Iterable, Iterator
 
 
 Item = dict[str, Any]
+RESPONSE_CALLS = ("function_call", "custom_tool_call")
+RESPONSE_RESULTS = tuple(kind + "_output" for kind in RESPONSE_CALLS)
 # Only the final line of a native tool result identifies a pair, never a marker printed by the command.
 _LABEL = re.compile(r"\n\[tool (\d+\.\d+)\]\Z")
 _IMAGE_REF = re.compile(r"(\d+\.\d+)\.\d+")
@@ -38,7 +40,7 @@ def _parts(item: Item) -> list[Item]:
 
 
 def _result(part: Item) -> tuple[str | None, re.Match[str] | None]:
-    if part.get("type") == "function_call_output":
+    if part.get("type") in RESPONSE_RESULTS:
         key, text = part.get("call_id"), part.get("output")
     elif part.get("type") == "tool_result":
         key, text = part.get("tool_use_id"), part.get("content")
@@ -65,8 +67,8 @@ def _pairs(items: list[Item]) -> Iterator[tuple[str, Item, Item, str]]:
             if not isinstance(part, dict):
                 continue
             kind = part.get("type")
-            if kind in ("function_call", "tool_use") or item.get("tool_calls"):
-                key = part.get("call_id" if kind == "function_call" else "id")
+            if kind in RESPONSE_CALLS or kind == "tool_use" or item.get("tool_calls"):
+                key = part.get("call_id" if kind in RESPONSE_CALLS else "id")
                 # A reused ID is only unambiguous after the previous call has been answered.
                 if key:
                     pending[key] = None if key in pending else part
@@ -79,7 +81,7 @@ def _pairs(items: list[Item]) -> Iterator[tuple[str, Item, Item, str]]:
 
 def _summary(result: Item, text: str) -> Item:
     text = "[Tool summary] " + text
-    if result.get("type") == "function_call_output":
+    if result.get("type") in RESPONSE_RESULTS:
         return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
     if result.get("type") == "tool_result":
         return {"role": "assistant", "content": [{"type": "text", "text": text}]}
@@ -92,7 +94,7 @@ def image_label(info: Item) -> str:
 
 def map_content(item: Item, edit: Callable[[list[Item]], list[Item]]) -> Item:
     """Visit native message and result parts, never arbitrary tool inputs or argument dictionaries."""
-    key = "output" if item.get("type") == "function_call_output" else "content"
+    key = "output" if item.get("type") in RESPONSE_RESULTS else "content"
     parts = item.get(key)
     if not isinstance(parts, list):
         return item
@@ -107,7 +109,7 @@ def map_content(item: Item, edit: Callable[[list[Item]], list[Item]]) -> Item:
     if kept is parts:
         return item
     # Removing the last image must not leave its enclosing call unanswered.
-    if not kept and (item.get("type") in ("tool_result", "function_call_output") or item.get("role") == "tool"):
+    if not kept and (key == "output" or item.get("type") == "tool_result" or item.get("role") == "tool"):
         return {**item, key: ""}
     return {**item, key: kept}
 
@@ -193,7 +195,7 @@ def rewrite(items: list[Item], changes: dict[str, str | None], editors: set[str]
     for i, item in enumerate(items):
         parts = _parts(item)
         # Never interleave a summary with outstanding parallel results.
-        if not (item.get("role") == "tool" or item.get("type") == "function_call_output" or
+        if not (item.get("role") == "tool" or item.get("type") in RESPONSE_RESULTS or
                 any(isinstance(p, dict) and p.get("type") == "tool_result" for p in parts)):
             out.extend(after_results)
             after_results.clear()
@@ -209,9 +211,9 @@ def rewrite(items: list[Item], changes: dict[str, str | None], editors: set[str]
         elif kept:
             if any(not isinstance(p, dict) or p.get("type") not in ("thinking", "redacted_thinking") for p in kept):
                 out.append({**item, "content": kept})
-        elif item.get("type") == "function_call":
+        elif item.get("type") in RESPONSE_CALLS:
             # Responses stores reasoning separately. Keep it if any of its parallel calls survive.
-            if i + 1 == len(items) or items[i + 1].get("type") != "function_call":
+            if i + 1 == len(items) or items[i + 1].get("type") not in RESPONSE_CALLS:
                 while out and out[-1].get("type") == "reasoning":
                     out.pop()
     return _trim_images(out + after_results, owners, images, keep_images or set())

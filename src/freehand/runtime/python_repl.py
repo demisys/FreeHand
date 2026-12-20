@@ -24,6 +24,7 @@ from typing import Any, TextIO
 
 
 MODES = ("off", "stateful", "stateless", "stateful-only", "stateless-only")
+TOOL_FORMATS = ("function", "custom")
 
 
 def lifetime(mode: str) -> str:

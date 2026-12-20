@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
-from fakes import FakeResponses, call, make_session, meta, run_runner, say, transcript
+from fakes import FakeResponses, call, custom, make_session, meta, run_runner, say, transcript
 from freehand import cli, control, session
 from freehand.runtime.agent import Agent
 from test_progress_updates import agent
@@ -71,15 +71,20 @@ def test_chat_request_extra_cannot_advertise_disabled_tools(tmp_path, mode):
         srv.close()
 
 
-@pytest.mark.parametrize("mode,tool,plan", [("stateful-only", "python", False), ("stateless-only", "python", False),
-                                           ("stateful-only", "python", True), ("off", "bash", False),
-                                           ("off", "bash", True)])
-def test_connectivity_check_asks_for_an_available_tool(monkeypatch, capsys, mode, tool, plan):
+@pytest.mark.parametrize("mode,tool,plan,format_", [
+    ("stateful-only", "python", False, "function"), ("stateless-only", "python", False, "function"),
+    ("stateful-only", "python", True, "function"),
+    ("off", "bash", False, "function"), ("off", "bash", True, "function"),
+    ("stateful-only", "python", True, "custom"), ("stateless-only", "python", False, "custom"),
+])
+def test_connectivity_check_asks_for_an_available_tool(monkeypatch, capsys, mode, tool, plan, format_):
     session.save_setting("python_repl", mode)
+    session.save_setting("python_tool_format", format_)
     monkeypatch.setattr(session, "refresh_models", lambda *args: [{"slug": "fake"}])
     args = ({"code": "print('freehand-check'); read_file('check_token.txt')"} if tool == "python" else
             {"command": "echo freehand-check && cat check_token.txt"})
-    srv = FakeResponses([[call(tool, 1, **args)], [say("ok")]])
+    item = custom(1, args["code"]) if format_ == "custom" else call(tool, 1, **args)
+    srv = FakeResponses([[item], [say("ok")]])
     try:
         if plan:
             monkeypatch.setitem(cli.runtime.DEFAULT_CONFIG, "api_base", srv.url)
@@ -90,11 +95,12 @@ def test_connectivity_check_asks_for_an_available_tool(monkeypatch, capsys, mode
         rc = cli.main(["check", "--api-base", srv.url, "--model", "fake"])
         first, second = srv.requests
         assert [spec["name"] for spec in first["tools"]] == [tool]
+        assert first["tools"][0]["type"] == format_
         task = first["input"][0]["content"][0]["text"]
         assert f"Call the {tool} tool" in task and next(iter(args.values())) in task
-        output, = [item["output"] for item in second["input"] if item["type"] == "function_call_output"]
+        output, = [i["output"] for i in second["input"] if i["type"] == item["type"] + "_output"]
         assert output.startswith("freehand-check\nok\n[exit 0,")
-        assert rc == 0 and f"function tool call ({tool}) accepted and executed" in capsys.readouterr().out
+        assert rc == 0 and f"{format_} tool call ({tool}) accepted and executed" in capsys.readouterr().out
     finally:
         srv.close()
 

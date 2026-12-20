@@ -118,6 +118,10 @@ def call(name, k, **args):
             "arguments": json.dumps(args)}
 
 
+def custom(k, code):
+    return {"type": "custom_tool_call", "id": f"ctc_{k}", "call_id": f"call_{k}", "name": "python", "input": code}
+
+
 def say(text):
     return {"type": "message", "id": "msg1", "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": text, "annotations": []}]}

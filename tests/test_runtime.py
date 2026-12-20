@@ -830,3 +830,7 @@ def test_harbor_rejects_invalid_python_experiment_before_starting_a_trial(tmp_pa
             adapter(tmp_path, python_repl=invalid)
     for mode in ("off", "stateful", "stateless", "stateful-only", "stateless-only"):
         assert adapter(tmp_path, python_repl=mode)._config()["python_repl"] == mode
+    with pytest.raises(ValueError, match="python_tool_format"):
+        adapter(tmp_path, python_tool_format="raw")
+    cfg = adapter(tmp_path, python_repl="stateless-only", python_tool_format="custom")._config()
+    assert cfg["python_tool_format"] == "custom"

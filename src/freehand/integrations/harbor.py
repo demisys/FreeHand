@@ -60,6 +60,8 @@ class FreehandAgent(BaseAgent):
                  environment_logs_dir=None, **kwargs) -> None:
         if kwargs.get("python_repl", "off") not in python_repl.MODES:
             raise ValueError(f"python_repl must be one of {', '.join(python_repl.MODES)}")
+        if kwargs.get("python_tool_format", "function") not in python_repl.TOOL_FORMATS:
+            raise ValueError(f"python_tool_format must be one of {', '.join(python_repl.TOOL_FORMATS)}")
         super().__init__(logs_dir, model_name, logger, mcp_servers, skills_dir, *args, extra_env=extra_env,
                          load_trajectory=load_trajectory, environment_logs_dir=environment_logs_dir)
         self.overrides: dict[str, Any] = dict(kwargs)

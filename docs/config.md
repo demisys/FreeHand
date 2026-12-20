@@ -233,6 +233,7 @@ visible until another replaces it or the turn ends. The description never partic
 
 Turning this off removes the argument and its instructions from both tool schemas. Calls without descriptions show
 **Working** and use the command or first line of Python code as the step title. Earlier descriptions stay in history.
+The experimental [raw Python format](#raw-python-on-responses) always uses this fallback.
 
 ### Optional next-question suggestions (web and desktop)
 
@@ -392,12 +393,32 @@ If no `python3` is found, the CLI can use its own Python. The bundled desktop ap
 A broken launcher or unsupported interpreter reports an error instead of silently switching environments.
 Packages must be installed for that interpreter. Activating a virtual environment in a Bash call does not change it.
 
-A call takes `code`, with optional `timeout_s` and `reset`. It also requires `description` when
-[tool descriptions](#tool-descriptions) are on. The result combines stdout and stderr, displays the final
-expression unless it is `None`, and reports the exit status. Like Bash, it
+By default (`"python_tool_format": "function"`), a call takes `code`, with optional `timeout_s` and `reset`.
+It also requires `description` when [tool descriptions](#tool-descriptions) are on. The result combines stdout
+and stderr, displays the final expression unless it is `None`, and reports the exit status. Like Bash, it
 uses `bash_timeout_s` (120 seconds by default) and `tool_output_max_chars` (40,000 by default). Full output is saved
 in the session's `log/outputs/` directory. Standard input is unavailable. Code, output and exceptions can appear
 in history and exports; don't put secrets in them.
+
+#### Raw Python on Responses
+
+To try generating Python directly instead of encoding it in JSON arguments, set both options in
+`~/.freehand/config.json` for new sessions, or in a session's `config.json` before resuming it:
+
+```json
+{
+  "python_repl": "stateful-only",
+  "python_tool_format": "custom"
+}
+```
+
+This requires an `openai-responses` endpoint and model that support custom tools. It also works with
+`"stateless-only"`. Other providers and modes keep the normal function format. If a Responses endpoint rejects
+custom tools, switch back to `"function"`; Freehand does not retry with a different tool format.
+
+The tool input is plain Python source. It uses the same interpreter and helpers, but there are no separate
+`timeout_s`, `reset` or `description` arguments. The configured `bash_timeout_s` applies to every cell.
+Freehand disables parallel tool calls for this format and does not run code from incomplete calls or responses.
 
 #### Shell and file helpers
 

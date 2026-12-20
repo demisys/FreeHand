@@ -53,6 +53,12 @@ harbor run -p "$task" -a freehand.integrations.harbor:FreehandAgent -m gpt-6-ast
   --ak reasoning_effort=high --ak python_repl="$mode"
 ```
 
+For a [raw Python](config.md#raw-python-on-responses) comparison, use the same Python-only mode for both runs
+and add `--ak python_tool_format=custom` to one and `--ak python_tool_format=function` to the other. Pass
+`--ak parallel_tool_calls=false --ak tool_descriptions=false` to both. `scripts/compare-python.py` reports
+raw calls separately under `stateful-only-custom` or `stateless-only-custom` and groups runs that changed
+formats under `mixed`.
+
 These are **billable API runs**, not ChatGPT subscription requests. Keep the model version, effort, budgets,
 container image and task inputs fixed. Randomize the order within each task and repetition. Don't tell the model
 which tool to use. If the pilot looks useful, try five tasks each for logs, CSV/statistics, AST investigation,

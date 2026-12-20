@@ -425,7 +425,7 @@ def cmd_models(args: argparse.Namespace) -> int:
 
 def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
     if prov_name == providers.RESPONSES:
-        return [str(i.get("output") or "") for i in items if i.get("type") == "function_call_output"]
+        return [str(i.get("output") or "") for i in items if i.get("type") in providers.RESPONSE_RESULTS]
     if prov_name == providers.ANTHROPIC:
         return [str(b.get("content") or "") for i in items
                 if i.get("role") == "user" and isinstance(i.get("content"), list)
@@ -483,7 +483,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         if not model:
             return 1
         run_cfg: dict[str, Any] = {"model": model, "reasoning_effort": args.effort, "auth": "chatgpt", "max_turns": 6,
-                                   "python_repl": cfg.get("python_repl", "off")}
+                                   "python_repl": cfg.get("python_repl", "off"),
+                                   "python_tool_format": cfg.get("python_tool_format", "function")}
     else:
         problem = sess.credentials_problem(cfg)
         if problem:
@@ -545,8 +546,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     report(events["response.completed"] >= 1 and events["response.output_item.done"] >= 1,
            f"streaming: {events['response.completed']} completed responses, {sum(events.values())} events")
     outputs = _tool_outputs(items, prov_name)
+    tool_format = providers.python_tool_format(run_cfg)
     report(any("freehand-check\nok\n[exit 0," in o for o in outputs),
-           f"function tool call ({tool}) accepted and executed")
+           f"{tool_format} tool call ({tool}) accepted and executed")
     if use_chatgpt:
         try:
             passed, detail = reasoning_round_trip(store.access_token(), model, runtime.DEFAULT_CONFIG["api_base"])

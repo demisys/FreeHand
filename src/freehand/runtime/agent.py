@@ -221,6 +221,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "workdir": "/app",
     "bash_timeout_s": 120,
     "python_repl": "off",
+    "python_tool_format": "function",
     "file_tools": {"enabled": False},
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
@@ -260,6 +261,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a tool is killed (override with timeout_s per call)",
         "python_repl": "off | stateful | stateless | stateful-only | stateless-only: experimental Python tool",
+        "python_tool_format": "function | custom: raw Python on Responses in Python-only modes (experimental)",
         "file_tools": "enabled: expose write_file, edit_file and apply_patch (Python-only modes always use globals)",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
@@ -439,7 +441,8 @@ REQUIRED_ARGS = {"bash": ("command",), "python": ("code",), "write_file": ("path
 DISABLED_PYTHON = "python (disabled)"
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
-UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|No tool output found for function call|"
+UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|"
+                      r"No tool output found for (?:function|custom tool) call|"
                       r"must be followed by tool messages responding to each|number of function response parts|"
                       r"not the same number of function calls and responses", re.I)
 
@@ -636,7 +639,7 @@ class ModelError(Exception):
         if self.status != 200 or self.code not in ("validation_error", "invalid_request_error"):
             return False
         message = error_detail(self.body)
-        return ("no tool call found for function call output" in message.lower()
+        return (bool(re.search(r"no tool call found for (?:function|custom tool) call output", message, re.I))
                 or bool(UNPAIRED.search(message)))
 
 
@@ -853,8 +856,14 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user, self.cfg.get("python_repl", "off"),
-                          tool_descriptions=self.cfg.get("tool_descriptions") is True, file_tools=self.file_tools)
+        mode = self.cfg.get("python_repl", "off")
+        specs = tool_specs(self.user, mode, tool_descriptions=self.cfg.get("tool_descriptions") is True,
+                           file_tools=self.file_tools)
+        if _providers.python_tool_format(self.cfg) == "custom":
+            python, = specs
+            python["type"] = "custom"
+            del python["parameters"]
+        return specs
 
     @property
     def file_tools(self) -> bool:
@@ -1022,6 +1031,9 @@ class Agent:
         if data.get("python_repl", "off") not in _python_repl.MODES:
             self.log(f"python_repl must be one of {', '.join(_python_repl.MODES)}; Python tool disabled")
             data["python_repl"] = "off"
+        if data.get("python_tool_format", "function") not in _python_repl.TOOL_FORMATS:
+            self.log("python_tool_format must be function or custom; using function")
+            del data["python_tool_format"]
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
         # Interactive sessions predating the switch always requested descriptions. Bare runs have no session.json.
@@ -1973,8 +1985,8 @@ class Agent:
             reused = self._python is not None and not reset
             result = self._run_python(args, outfile, cwd, env, timeout)
             rc, killed = result.exit_code, result.timed_out
-            details.update(mode=self.cfg["python_repl"], reset=reset, reused_worker=reused,
-                           crashed=result.crashed, peak_bytes=result.peak_bytes)
+            details.update(mode=self.cfg["python_repl"], tool_format=_providers.python_tool_format(self.cfg),
+                           reset=reset, reused_worker=reused, crashed=result.crashed, peak_bytes=result.peak_bytes)
         else:
             prefix = f"$ {cmd}\n"
             rc, killed = self._run_bash(cmd, outfile, cwd, env, timeout)
@@ -2131,8 +2143,13 @@ class Agent:
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
-        for call_id in self.provider.open_calls(self.items):
-            self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
+        text = "[interrupted by the user before this finished]"
+        if self.provider.name == _providers.RESPONSES:
+            # Only the original call tells us which kind of output to send, not its ID or the current tools.
+            self.provider.pair_calls(self.items, text)
+        else:
+            for call_id in self.provider.open_calls(self.items):
+                self.items.append(self.provider.tool_result(call_id, text))
         self.notes.append("[harness] the user interrupted your previous turn.")
         self.journal("interrupt")
         self.meta["status"] = "idle"
@@ -2302,11 +2319,13 @@ class Agent:
                 self.journal("assistant", text=reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
-            enabled = {spec["name"] for spec in self.tools}
+            enabled = {spec["name"]: spec["type"] for spec in self.tools}
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
-                disabled = name in REQUIRED_ARGS and name not in enabled
+                custom = call.get("custom", False)
+                form = "custom" if custom else "function"
+                disabled = (custom or name in REQUIRED_ARGS) and enabled.get(name) != form
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
@@ -2319,7 +2338,7 @@ class Agent:
                 m["tool_calls"] += 1
                 # Keep unsupported requests distinct from commands in both the live display and replay.
                 label = f"{name} (disabled)" if disabled else name
-                refusal = {"not_run": result} if disabled or (result and name in _filetools.NAMES) else {}
+                refusal = {"not_run": result} if disabled or (result and (custom or name in _filetools.NAMES)) else {}
                 if name in _filetools.NAMES and not disabled:
                     refusal["native"] = True
                 self.journal("tool_call", tool=label, args=json.dumps(args, ensure_ascii=False), **refusal)
@@ -2344,7 +2363,7 @@ class Agent:
                 tagged = result
                 if name in enabled:
                     tagged += f"\n[tool {self.tool_ref(k)}]"
-                self.items.append(self.provider.tool_result(call.get("call_id"), tagged))
+                self.items.append(self.provider.tool_result(call.get("call_id"), tagged, custom=custom))
                 self.observe("tool_end", name=label, args=shown_args, result=result)
             self.load_transcript_if_edited(when="mid-turn")
             self.flush_notes()

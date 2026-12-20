@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import mean
 
 from freehand import export
-from freehand.runtime import python_repl
+from freehand.runtime import providers, python_repl
 
 
 # A proxy for shell use, not a shell parser: also catch `uv run python` and paths to a venv.
@@ -55,6 +55,7 @@ def read_run(session: Path) -> tuple[str, Counter, float | None, float | None]:
     mode = config.get("python_repl")
     if mode not in python_repl.MODES:
         mode = "off"  # matches the runtime for old sessions and invalid settings
+    tool_format = providers.python_tool_format(config)
     stats = Counter({k: meta.get(k, 0) for k in TOTALS})
     if not all(finite(value) for value in stats.values()):
         raise ValueError("invalid session counters")
@@ -84,7 +85,7 @@ def read_run(session: Path) -> tuple[str, Counter, float | None, float | None]:
             if tool == "bash" and PYTHON.search(str(args.get("command", ""))):
                 stats["python_via_bash"] += 1
             if tool == "python":
-                if event.get("mode", mode) != mode:
+                if event.get("mode", mode) != mode or event.get("tool_format", "function") != tool_format:
                     mode = "mixed"  # don't charge earlier calls to a setting selected later
                 if isinstance(args.get("code"), str):
                     stats["python_source_chars"] += len(args["code"])
@@ -95,6 +96,8 @@ def read_run(session: Path) -> tuple[str, Counter, float | None, float | None]:
                     stats["peak_worker_bytes"] = max(stats["peak_worker_bytes"], event["peak_bytes"])
     stats["finished"] = int(meta.get("status") in ("done", "idle") and not interrupted)
     cost = meta.get("cost_usd") if meta.get("cost_known", True) else None
+    if tool_format == "custom" and mode != "mixed":
+        mode += "-custom"
     return mode, stats, reward(session), cost if finite(cost) else None
 
 
