@@ -20,7 +20,6 @@ Standard library only, Python 3.9+: the runtime is copied into task containers t
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import errno
 import getpass
@@ -56,6 +55,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import providers as _providers
     from . import compaction as _compaction
     from . import context_edit as _context_edit
+    from . import images as _images
     from . import progress as _progress
     from . import python_repl as _python_repl
     from . import shellenv as _shellenv
@@ -66,6 +66,7 @@ except ImportError:                    # run as a script (container mode): its o
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import context_edit as _context_edit  # noqa: E402
+    import images as _images  # noqa: E402
     import progress as _progress  # noqa: E402
     import python_repl as _python_repl  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
@@ -73,7 +74,7 @@ except ImportError:                    # run as a script (container mode): its o
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
-image_mime = _providers.image_mime
+image_mime, image_part, image_size = _images.image_mime, _images.image_part, _images.image_size
 
 VERSION = "0.1.5"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
@@ -386,15 +387,6 @@ def src_hash(src: Path) -> str:
     return h.hexdigest()
 
 
-def image_part(data: bytes) -> dict[str, Any] | None:
-    """An input_image part for *data*, or None when it is not a png/jpeg/gif/webp image."""
-    mime = image_mime(data)
-    if not mime:
-        return None
-    return {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
-            "detail": "auto"}
-
-
 REQUIRED_ARGS = {"bash": ("command",), "python": ("code",)}
 DISABLED_PYTHON = "python (disabled)"
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
@@ -477,29 +469,6 @@ def image_payload(part: dict[str, Any]) -> str:
         return str(src.get("data") or src.get("url") or "")
     url = part.get("image_url")
     return str((url.get("url") if isinstance(url, dict) else url) or "")
-
-
-def image_size(payload: str) -> dict[str, int]:
-    """{"kb": size, "w": width, "h": height} of a base64 image (width and height when the header gives them)."""
-    b64 = payload.split("base64,", 1)[1] if payload.startswith("data:") else payload
-    out = {"kb": len(b64) * 3 // 4 // 1024}
-    try:
-        head = base64.b64decode(b64[:87_384] + "=" * (-len(b64[:87_384]) % 4))
-    except ValueError:
-        return out
-    if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
-        out["w"], out["h"] = int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
-    elif head[:6] in (b"GIF87a", b"GIF89a"):
-        out["w"], out["h"] = int.from_bytes(head[6:8], "little"), int.from_bytes(head[8:10], "little")
-    elif head[:3] == b"\xff\xd8\xff":
-        i = 2
-        while i + 9 < len(head) and head[i] == 0xFF:
-            marker, length = head[i + 1], int.from_bytes(head[i + 2:i + 4], "big")
-            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-                out["h"], out["w"] = int.from_bytes(head[i + 5:i + 7], "big"), int.from_bytes(head[i + 7:i + 9], "big")
-                break
-            i += 2 + length
-    return out
 
 
 def _edit_tokens(value: Any, out: list[tuple[str, str]]) -> None:
@@ -1136,16 +1105,24 @@ class Agent:
             items = data["items"] if isinstance(data, dict) else data
             if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 raise ValueError("expected {\"items\": [ {...}, ... ]}")
-            if when == "mid-turn" and isinstance(data, dict) and data.get("_context_editors"):
-                tail = _context_edit.rewrite(tail, {}, set(data["_context_editors"]))
+            views = []
+            if when == "mid-turn" and isinstance(data, dict):
+                if data.get("_context_editors"):
+                    tail = _context_edit.rewrite(tail, {}, set(data["_context_editors"]))
+                for part in data.get("_context_views", []):
+                    label = _context_edit.image_label(part["_context_image"])
+                    views.append(self.provider.user([{"type": "input_text", "text": label}, part]))
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
             self.transcript_sha = sha(raw)
             return
         before = self.saved_len
         old = self.items[:before]
-        self.trace.edit(self.meta["turn"], when, old, items)
-        self.items = items + tail
+        # Keep all parallel results together before showing any of their images. The edit accounting
+        # compares only the saved history, excluding this turn's calls and results as for direct edits.
+        edited = items + views
+        self.trace.edit(self.meta["turn"], when, old, edited)
+        self.items = items + tail + views
         self.transcript_sha = sha(raw)
         self.meta.pop("pending_compaction_items", None)
         self.edited_pending = True
@@ -1155,18 +1132,22 @@ class Agent:
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
-        t1, i0, i1 = estimate_tokens(t0, old, items)
+        t1, i0, i1 = estimate_tokens(t0, old, edited)
         self.context_est = t1
         # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
-        viewed = viewed_images(old, items) if when != "between turns" else None
+        if views and old == items:
+            # Explicit views may repeat identical bytes or have more than VIEW_LABEL_CHARS of captions.
+            viewed = [image_size(image_payload(v["content"][-1])) for v in views]
+        else:
+            viewed = viewed_images(old, edited) if when != "between turns" else None
         if not viewed:
             # Compare with the last request, not the previous edit: a second edit can undo a trim.
             trimmed = t1 is not None and t1 < self.meta["last_context_tokens"]
             self.trim_model = self.cfg.get("model") if trimmed else None
-        self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
+        self.journal("transcript_edit", when=when, items_before=before, items_after=len(edited), tail=len(tail),
                      bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
                      images_before=i0, images_after=i1, viewed=viewed)
-        self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=self.saved_bytes,
+        self.observe("transcript_edit", when=when, before=before, after=len(edited), bytes_before=self.saved_bytes,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed)
 

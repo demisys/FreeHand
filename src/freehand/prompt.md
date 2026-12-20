@@ -47,6 +47,9 @@ first edit to be processed again at the uncached input price. Prefer trimming ob
 When editing older history, consider whether the savings over future turns justify reprocessing the remaining
 context. Take the opportunity to consolidate other obsolete material in that part of the conversation.
 
-To view an image, add it as {image_part} to {transcript_path}; you will see it on the next turn.
+To view images, call `context.view("before.png", "after.png")` separately from trimming, without `context.save()`.
+You will see each as {image_part} on the next turn. `context.images()` lists retained snapshots.
+Removing or replacing a tool call also removes its images. To drop only the second image from `35.1`, use
+`context.remove("35.1.2")`. To keep it for comparison, use `context.replace("35.1", summary, keep_images=["35.1.2"])`.
 
 After each turn the framework appends one line with the turn number, the current context size, tokens and cost so far, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.

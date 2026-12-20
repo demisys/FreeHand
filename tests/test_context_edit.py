@@ -8,6 +8,7 @@ import pytest
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
 from fakes import FakeResponses, call, developer_texts, make_session, meta, run_runner, say, transcript
 from freehand.runtime import context_edit, providers
+from freehand.runtime.agent import image_part
 from test_progress_updates import agent
 
 
@@ -35,6 +36,16 @@ def submit(tmp_path, srv, provider=providers.RESPONSES, mode="stateful"):
         srv.close()
 
 
+def scripted(provider, steps):
+    if provider == providers.CHAT:
+        return FakeChat([{"content": msg, "tool_calls": tools} for msg, tools in steps])
+    server, message, tool = ((FakeAnthropic, text, tool_use) if provider == providers.ANTHROPIC
+                             else (FakeResponses, say, call))
+    return server([([message(msg)] if msg else []) +
+                   [tool(name, 10 * i + k, **args) for k, (name, args) in enumerate(tools)]
+                   for i, (msg, tools) in enumerate(steps)])
+
+
 @pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
 def test_save_replaces_parallel_pairs_once_and_keeps_unrelated_work(tmp_path, provider):
     summary = "Tests expect the original filename."
@@ -47,14 +58,7 @@ context.save()'''
              (None, [("bash", {"command": "echo second-listing"})]),
              ("Checking", [("python", {"code": code}), ("bash", {"command": "echo sibling"})]),
              ("done", [])]
-    if provider == providers.CHAT:
-        srv = FakeChat([{"content": msg, "tool_calls": tools} for msg, tools in steps])
-    else:
-        server, message, tool = ((FakeAnthropic, text, tool_use) if provider == providers.ANTHROPIC
-                                 else (FakeResponses, say, call))
-        srv = server([([message(msg)] if msg else []) +
-                      [tool(name, 10 * i + k, **args) for k, (name, args) in enumerate(tools)]
-                      for i, (msg, tools) in enumerate(steps)])
+    srv = scripted(provider, steps)
     a = submit(tmp_path, srv, provider, mode="stateless")
     key = "input" if provider == providers.RESPONSES else "messages"
     before = json.dumps(srv.requests[1][key])
@@ -186,3 +190,154 @@ def test_ambiguous_parallel_ids_cannot_edit_the_wrong_call():
              api.tool_result("call_bash_1", "first\n[tool 1.1]"), api.tool_result("call_bash_1", "second\n[tool 1.2]")]
     with pytest.raises(ValueError, match="1.1"):
         context_edit.rewrite(items, {"1.1": None}, set())
+
+
+PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (120).to_bytes(4, "big") + (80).to_bytes(4, "big")
+
+
+def images(items):
+    return [p for i in items if isinstance(i.get("content"), list) for p in i["content"]
+            if p.get("type") in ("input_image", "image", "image_url")]
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+def test_view_owns_only_its_images_across_parallel_calls_and_trims(tmp_path, provider):
+    steps = [
+        (None, [("python", {"code": 'context.view("before.png", "after.png")\ncontext.view("before.png")'}),
+                ("python", {"code": 'context.view("before.png")'}), ("bash", {"command": "rm *.png"})]),
+        (None, [("python", {"code": 'context.beginTrim()\ncontext.remove("1.1.1", "1.2")\ncontext.save()'})]),
+        (None, [("python", {"code": 'context.images()'})]),
+        (None, [("python", {"code": 'context.replace(["1.1", "1.3"], "fixed", keep_images=["1.1.2"])\n'
+                                    'context.save()'})]),
+        (None, [("python", {"code": 'context.remove("1.1.2")\ncontext.save()'})]),
+        ("done", []),
+    ]
+    srv = scripted(provider, steps)
+    a = agent(tmp_path, srv, provider, python_repl="stateless")
+    (tmp_path / "work" / "before.png").write_bytes(PNG)
+    (tmp_path / "work" / "after.png").write_bytes(PNG + b"after")
+    try:
+        # A person's message can have both identical bytes and the exact same text as an agent view.
+        assert a.submit("[image 1.1.1] before.png", [image_part(PNG)]) == ("replied", "done")
+    finally:
+        a.close_python()
+        srv.close()
+    key = "input" if provider == providers.RESPONSES else "messages"
+    sent = [r[key] for r in srv.requests]
+    assert [len(images(items)) for items in sent] == [1, 5, 3, 3, 2, 1]
+    assert "_context_image" not in json.dumps(sent)
+    # Anthropic adds a cache breakpoint to the last block of some messages on the wire.
+    for items in sent:
+        attachment = images(items)[0].copy()
+        attachment.pop("cache_control", None)
+        assert attachment == images(sent[0])[0]
+    native = {providers.RESPONSES: "input_image", providers.ANTHROPIC: "image", providers.CHAT: "image_url"}
+    assert {p["type"] for p in images(sent[1])} == {native[provider]}
+    before, partial, _, kept, final = [json.dumps(items) for items in sent[1:]]
+    assert before.index("[tool 1.3]") < before.index("[image 1.1.2] after.png") < before.index("[image 1.2.1]")
+    assert "[tool 1.1]" in partial and "[tool 1.2]" not in partial and "[image 1.2.1]" not in partial
+    assert partial.count("[image 1.1.1]") == 1 and "[image 1.1.3]" in partial
+    pairs = providers.convert(sent[3], provider, providers.RESPONSES)
+    inventory = results(pairs)[-1]
+    assert "'ref': '1.1.2'" in inventory and "'name': 'after.png'" in inventory and "'ref': '1.1.3'" in inventory
+    assert "'width': 120" in inventory and "'height': 80" in inventory and "base64" not in inventory
+    assert "[image 1.1.2]" in kept and "[image 1.1.3]" not in kept and "[tool 1.1]" not in kept
+    kept_images = images(providers.convert(sent[4], provider, providers.RESPONSES))
+    assert [p["image_url"] for p in kept_images] == [image_part(data)["image_url"] for data in (PNG, PNG + b"after")]
+    assert "[Tool summary] fixed" in final and "[image 1.1.2]" not in final and "[image 1.1.1]" in final
+    edits = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()
+             if '"transcript_edit"' in line]
+    assert [e["images_after"] for e in edits] == [5, 3, 2, 1]
+    assert len(edits[0]["viewed"]) == 4 and all(e["viewed"] is None for e in edits[1:])
+
+
+def test_bash_view_is_atomic_and_trims_with_its_tool_in_copied_runtime(tmp_path):
+    srv = FakeResponses([
+        [shell(1, 'context.view("a.png", "bad.png")')],
+        [shell(2, 'context.view("a.png")')],
+        [shell(3, 'context.remove("2.1.1", "2.1.9")\ncontext.save()')],
+        [shell(4, 'context.replace("2.1", "looks right")\ncontext.save()')],
+        [say("done")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url)
+        (tmp_path / "work" / "a.png").write_bytes(PNG)
+        (tmp_path / "work" / "bad.png").write_text("not an image")
+        run = run_runner(h)
+    finally:
+        srv.close()
+    assert run.returncode == 0, run.stderr
+    bad, viewed, failed, done = [r["input"] for r in srv.requests[1:]]
+    assert not images(bad) and "bad.png" in results(bad)[-1] and "[exit 1" in results(bad)[-1]
+    assert images(viewed) == images(failed) == [image_part(PNG)]
+    assert "2.1.9" in results(failed)[-1] and "[exit 1" in results(failed)[-1]
+    assert not images(done) and "[image 2.1.1]" not in json.dumps(done)
+    assert "[Tool summary] looks right" in json.dumps(done) and meta(h)["transcript_edits"] == 2
+
+
+def test_view_survives_cancel_restart_provider_switch_and_rejected_trim(tmp_path):
+    srv = FakeResponses([
+        [cell(1, 'context.view("a.png")')],
+        [cell(2, 'context.beginTrim()\ncontext.replace("1.1", "scratch", keep_images=["1.1.1"])')],
+        [cell(3, 'context.cancel()\nprint(context.images())')],
+        [say("done")],
+    ])
+    a = agent(tmp_path, srv, python_repl="stateful")
+    path = tmp_path / "work" / "a.png"
+    path.write_bytes(PNG)
+    try:
+        assert a.submit("check") == ("replied", "done")
+    finally:
+        a.close_python()
+        srv.close()
+    assert "'ref': '1.1.1'" in results(srv.requests[-1]["input"])[-1]
+    assert a.meta["transcript_edits"] == 1
+    path.unlink()
+    trim = {"tool_calls": [("python", {"code": 'context.remove("1.1")\ncontext.save()'})]}
+    chat = FakeChat([trim, ("error", 400, {"error": {"message": "invalid messages"}}), trim, {"content": "done"}])
+    resumed = type(a)(a.h)
+    try:
+        assert resumed.start()
+        resumed.switch_api("claude", providers.ANTHROPIC)
+        resumed.switch_api("test", providers.COPILOT)
+        resumed.switch_api("fake", providers.CHAT, api_base=chat.url, auth="none")
+        assert resumed.submit("finish") == ("replied", "done")
+    finally:
+        resumed.close_python()
+        chat.close()
+    sent = [r["messages"] for r in chat.requests]
+    assert [len(images(items)) for items in sent] == [1, 0, 1, 0]
+    assert "HTTP 400" in json.dumps(sent[2]) and "_context_image" not in json.dumps(sent)
+    assert "[tool 1.1]" not in json.dumps(sent[3]) and not images(transcript(a.h))
+
+
+def test_invalid_image_selection_does_not_commit_staged_work(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_SESSION", str(tmp_path))
+    editor = context_edit.Context()
+    editor._start_cell("2.1")
+    view = {"ref": "1.1.1", "name": "a.png"}
+    part = {**image_part(PNG), "_context_image": view}
+    api = providers.Responses()
+    caption = {"type": "input_text", "text": context_edit.image_label(view)}
+    # Direct transcript edits can put an unrelated copy next to the snapshot in the same message.
+    unmarked = [caption, image_part(PNG)]
+    items = [call("bash", 1, command="view"), api.tool_result("call_bash_1", "ok\n[tool 1.1]"),
+             api.user([*unmarked, caption, part])]
+    path = tmp_path / "transcript.json"
+    path.write_text(json.dumps({"items": items}))
+    with pytest.raises(ValueError, match="belong"):
+        editor.replace("1.1", "wrong tool", keep_images=["2.1.1"])
+    with pytest.raises(ValueError, match="individual"):
+        editor.replace("1.1.1", "wrong type")
+    editor.replace("1.1", "unknown", keep_images=["1.1.9"])
+    with pytest.raises(ValueError, match="1.1.9"):
+        editor.save()
+    assert transcript(tmp_path) == items
+    editor.cancel()
+    editor.replace("1.1", "correct", keep_images="1.1.1")
+    with pytest.raises(ValueError, match="twice"):
+        editor.remove("1.1.1")
+    editor.cancel()
+    editor.remove("1.1")
+    editor.save()
+    assert transcript(tmp_path) == [api.user(unmarked)]

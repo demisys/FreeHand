@@ -341,6 +341,28 @@ def test_manual_compaction_uses_the_copilot_bridge(tmp_path, monkeypatch):
     assert "The result was 42." in str(transcript(h))
 
 
+def test_copilot_receives_viewed_images_but_not_local_metadata(tmp_path, monkeypatch):
+    sent = []
+
+    class Bridge:
+        def request(self, operation, data, **kwargs):
+            sent.append(data["items"])
+            output = {"role": "assistant", "content": "done"}
+            if len(sent) == 1:
+                args = {"code": 'context.view("sample.png")'}
+                output = {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "view", "function": {"name": "python", "arguments": json.dumps(args)}}]}
+            return {"output": output, "status": "completed"}
+
+    monkeypatch.setattr(copilot, "Bridge", Bridge)
+    h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test", python_repl="stateless")
+    (tmp_path / "work" / "sample.png").write_bytes(b"\x89PNG\r\n\x1a\nimage")
+    assert Agent(h).run() == 0
+    assert "_context_image" in json.dumps(transcript(h)) and "_context_image" not in json.dumps(sent)
+    view, = [e["data"] for e in copilot_bridge.history(sent[1]) if e["data"].get("attachments")]
+    assert view["content"] == "[image 1.1.1] sample.png" and view["attachments"][0]["mimeType"] == "image/png"
+
+
 def test_copilot_transcripts_convert_to_other_providers():
     items = [{"role": "user", "content": "hello"}]
     for target in (providers.CHAT, providers.RESPONSES, providers.ANTHROPIC):

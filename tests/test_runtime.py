@@ -164,8 +164,9 @@ context.remove("12.1", "12.2")""" in sent
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
     assert "If tracking a plan in context" not in sent
-    assert (f"To view an image, add it as an input_image part to {h / 'transcript.json'}; "
-            "you will see it on the next turn.") in sent
+    assert 'context.view("before.png", "after.png")' in sent
+    assert "an input_image part on the next turn" in unwrapped and "context.images()" in sent
+    assert 'context.remove("35.1.2")' in sent and 'keep_images=["35.1.2"]' in sent
     assert "Tool: bash." in sent and not re.search(r"\bfinish\b", sent)
     assert "When the task is done, reply without calling a tool" in sent
     assert sent.rstrip().endswith("say what was produced and where.")

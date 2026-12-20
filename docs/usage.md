@@ -417,6 +417,27 @@ for removal. It does not mark intervening Bash calls, user messages or failed ce
 pending edits and stops marking cells without changing the transcript. Resetting the interpreter also discards
 unsaved edits. In Bash or stateless Python, stage and save in the same invocation.
 
+### Viewing and trimming images
+
+In a separate tool call, use `context.view("before.png", "after.png")` in Python or inside the same Bash
+here-document wrapper shown above. No `beginTrim()` or `save()` is needed. The next request shows labelled
+snapshots of the PNG, JPEG, GIF or WebP files, even if the files have since changed. `context.images()` lists
+these snapshots by reference and filename, with dimensions when available, without printing their encoded data.
+
+For example, `[image 35.1.2] after.png` is the second image viewed by `[tool 35.1]`. Removing or replacing
+`35.1` also removes its images. To drop one image but keep the pair, use `context.remove("35.1.1")` during a
+trim. To summarize the pair and retain just the second image:
+
+```python
+context.beginTrim()
+context.replace("35.1", "The new filter removed the jagged edges.", keep_images=["35.1.2"])
+context.save()
+```
+
+The retained image still has reference `35.1.2` and can be removed independently later. These operations affect
+only images introduced through `context.view()`, not the person's attachments or unmarked images added directly
+to `transcript.json`. They do not delete files on disk.
+
 ### Optional fixed-threshold context compaction
 
 By default, the model decides what to keep by editing its own transcript. To enable automatic rolling summaries,
