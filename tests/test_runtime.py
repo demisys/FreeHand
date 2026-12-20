@@ -142,10 +142,13 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     assert "Manage your context as a working document." in sent
     assert "Keep tool calls and results paired." in sent
     unwrapped = " ".join(sent.split())
-    assert "Summarize completed work and discard superseded information as you go." in unwrapped
-    assert "Before editing context, consider what information you will need for your next several actions." in unwrapped
-    assert "Preserve relevant facts, decisions, instructions and source excerpts" in unwrapped
-    assert "rather than retaining entire tool results or discarding information only to retrieve it again." in unwrapped
+    assert "consider all remaining work, not just your next few actions" in unwrapped
+    assert "Preserve source code, tests and diffs verbatim, including file paths and line numbers" in unwrapped
+    assert "while you still expect to edit, compare or review them" in unwrapped
+    assert "Leave useful tool results intact or extract the relevant sections verbatim" in unwrapped
+    assert "summarize the changes, decisions and verification results" in unwrapped
+    assert "discard the source material you no longer need" in unwrapped
+    assert "Avoid discarding information only to retrieve it again." in unwrapped
     assert "[tool 35.1]" in sent and 'context.output("35.1")' in sent
     assert "Start each trim with `context.beginTrim()`" in sent
     assert "one bash call" in sent and "Python tool" not in sent and "```python" not in sent
@@ -153,7 +156,10 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
 python3 "$FREEHAND_CONTEXT" <<'PY'
 context.beginTrim()
 context.remove("12.1", "12.2")""" in sent
-    assert 'context.replace(["13.1", "14.1"]' in sent and "context.save()\nPY\n```" in sent
+    assert 'context.replace(["13.1", "14.1"]' in sent
+    assert 'source = context.output("15.1").splitlines(keepends=True)' in sent
+    assert r'context.replace("15.1", "parser.py:41-60\n" + "".join(source[40:60]))' in sent
+    assert "context.save()\nPY\n```" in sent
     assert "context.cancel()" in sent
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
