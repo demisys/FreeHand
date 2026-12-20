@@ -871,6 +871,31 @@ def test_a_sender_waiting_for_room_is_released_when_the_client_stops_reading(mon
         sys.stdout.close()
 
 
+def test_invalid_prompt_reports_a_safe_error_without_websocket_fallback(peers, tmp_path, monkeypatch):
+    import fake_ws
+
+    def rejected(resp):
+        error = {"type": "invalid_request_error", "code": "invalid_prompt", "message": "private-provider-detail"}
+        yield {"type": "error", "error": error}
+
+    srv = fake_ws.FakeResponsesWS([[]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        settings = {"mid_turn_steering": True, "stream_max_retries": 0}
+        sid = session.create(tmp_path, interactive=True, overrides=settings).name
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        monkeypatch.setattr(fake_ws, "stream_events", rejected)
+        reply = peer.response(peer.prompt(sid, "hello"))
+        assert len(srv.creates) == 1 and not srv.http
+        assert not updates(peer, "agent_message_chunk")
+        assert reply["error"]["code"] == -32603 and "invalid_prompt" in reply["error"]["message"]
+        assert "private-provider-detail" not in json.dumps(peer.seen)
+    finally:
+        srv.close()
+
+
 @pytest.mark.parametrize("event", ["retry", "transport_fallback"])
 def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp_path, event):
     from types import SimpleNamespace

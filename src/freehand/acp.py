@@ -121,7 +121,7 @@ class Conversation:
         self.cancel_done = threading.Event()
         self.cancel_done.set()
         self.status = "error"
-        self.compaction_error = ""
+        self.error_message = ""
         self.not_sent = False               # the turn ended before the prompt was recorded
         self.thought_state: Literal["streaming", "ended"] | None = None
         self.tool: str | None = None
@@ -248,8 +248,10 @@ class Conversation:
                     self.text("agent_message_chunk", event["note"])
                 else:
                     note = event["note"]
-                    self.compaction_error = (note if note in COMPACTION_DIAGNOSTICS else
-                                             "Freehand could not compact the context.")
+                    self.error_message = (note if note in COMPACTION_DIAGNOSTICS else
+                                          "Freehand could not compact the context.")
+            elif kind == "invalid_prompt":
+                self.error_message = "The provider rejected the prompt (invalid_prompt). Try a different prompt."
             elif kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind == "block_end" and self.thought_state == "streaming":
@@ -286,6 +288,7 @@ class Conversation:
             self.ctl.require_credentials()
             self.thought_state = None
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
+            self.error_message = "The Freehand turn failed or reached a usage limit."
         try:
             if compact:
                 self.ctl.send("\n\n".join(texts)[compact.end():], compact=True)
@@ -314,13 +317,10 @@ class Conversation:
                         reply = {"result": {"stopReason": "end_turn"}}
                     elif self.cancelled or self.status == "interrupted":
                         reply = {"result": {"stopReason": "cancelled"}}
-                    elif self.status == "compaction_failed":
-                        reply = {"error": {"code": -32603, "message": self.compaction_error}}
                     elif self.status in reasons:
                         reply = {"result": {"stopReason": reasons[self.status]}}
                     else:
-                        reply = {"error": {"code": -32603,
-                                           "message": "The Freehand turn failed or reached a usage limit."}}
+                        reply = {"error": {"code": -32603, "message": self.error_message}}
                     # Return unread messages to the client before it closes the turn or retries them.
                     self.ctl.agent.take_pending()
                     for receipt in self.steers.values():

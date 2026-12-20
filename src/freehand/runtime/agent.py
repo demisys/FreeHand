@@ -90,7 +90,7 @@ NON_RETRYABLE_CODES = {
     "chatpass_v2_invalid_authorization_context", "insufficient_quota",
     "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
     "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation",
+    "model_not_found", "invalid_prompt", "content_policy_violation",
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 
@@ -1354,6 +1354,8 @@ class Agent:
         status = exc.status
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
+        if exc.code == "invalid_prompt":
+            return f"{host} rejected the prompt (invalid_prompt): {detail}"
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:
@@ -2033,6 +2035,10 @@ class Agent:
             try:
                 resp = self.call_model()
             except ModelError as exc:
+                if exc.code == "invalid_prompt":
+                    # Even a help URL mentioning "reasoning" can trigger HTTP 400 history repair below.
+                    self.observe("invalid_prompt")
+                    return "error", self.failure_text(exc)
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)

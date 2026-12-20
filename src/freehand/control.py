@@ -500,7 +500,7 @@ class Controller:
             if data["name"] == "python" and status not in ("not run", "stopped"):
                 event["reset"] = data["args"].get("reset") is True
             self.emit(event)
-        elif kind == "compaction_start":
+        elif kind in ("compaction_start", "invalid_prompt"):
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
             # Summary output is hidden, so there is no stream event to end the retry.
