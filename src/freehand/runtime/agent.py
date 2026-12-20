@@ -55,6 +55,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
+    from . import context_edit as _context_edit
     from . import progress as _progress
     from . import python_repl as _python_repl
     from . import shellenv as _shellenv
@@ -64,6 +65,7 @@ except ImportError:                    # run as a script (container mode): its o
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
+    import context_edit as _context_edit  # noqa: E402
     import progress as _progress  # noqa: E402
     import python_repl as _python_repl  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
@@ -1117,8 +1119,7 @@ class Agent:
         return items
 
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
-        """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
-        results, when the edit happened mid-turn through bash) are kept after the edited items."""
+        """Keep items appended since the edited file was written, except calls retired by context.save()."""
         p = self.h / "transcript.json"
         try:
             raw = p.read_bytes()
@@ -1132,6 +1133,8 @@ class Agent:
             items = data["items"] if isinstance(data, dict) else data
             if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
                 raise ValueError("expected {\"items\": [ {...}, ... ]}")
+            if when == "mid-turn" and isinstance(data, dict) and data.get("_context_editors"):
+                tail = _context_edit.rewrite(tail, {}, set(data["_context_editors"]))
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
             self.transcript_sha = sha(raw)
@@ -1695,6 +1698,9 @@ class Agent:
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
+    def tool_ref(self, k: int) -> str:
+        return f"{self.meta['turn']}.{k}"
+
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
@@ -1727,7 +1733,8 @@ class Agent:
         self.meta["python_state"] = persistent
         try:
             try:
-                result = worker.execute(args["code"], outfile, timeout, final=not persistent)
+                result = worker.execute(args["code"], outfile, timeout, final=not persistent,
+                                        ref=env["FREEHAND_TOOL_REF"])
             finally:
                 with self._cancel_lock:
                     self._proc = None
@@ -1806,7 +1813,9 @@ class Agent:
         Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
-        env["FREEHAND_SESSION"] = str(self.h)
+        env["FREEHAND_SESSION"] = str(self.h.absolute())
+        env["FREEHAND_CONTEXT"] = str(RUNTIME_DIR / "context_edit.py")
+        env["FREEHAND_TOOL_REF"] = self.tool_ref(k)
         # Existing command policy hooks see the equivalent invocation, never a shell interpolation of the code.
         cmd = shlex.join(["python3", "-c", args["code"]]) if name == "python" else str(args.get("command") or "")
         if self.pre_bash_hook:
@@ -2177,9 +2186,12 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
+                tagged = result
+                if name in ("bash", "python") and not disabled:
+                    tagged += f"\n[tool {self.tool_ref(k)}]"
+                self.items.append(self.provider.tool_result(call.get("call_id"), tagged))
                 self.observe("tool_end", name=label, args=shown_args, result=result)
-            self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
+            self.load_transcript_if_edited(when="mid-turn")
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())

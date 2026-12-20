@@ -146,6 +146,10 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     assert "Before editing context, consider what information you will need for your next several actions." in unwrapped
     assert "Preserve relevant facts, decisions, instructions and source excerpts" in unwrapped
     assert "rather than retaining entire tool results or discarding information only to retrieve it again." in unwrapped
+    assert "[tool 35.1]" in sent and 'context.output("35.1")' in sent
+    assert 'python3 "$FREEHAND_CONTEXT"' in sent and 'context.remove("12.1", "12.2")' in sent
+    assert 'context.replace(["13.1", "14.1"]' in sent and "context.save()" in sent
+    assert "context.beginTrim()" in sent and "context.cancel()" in sent
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
     assert "If tracking a plan in context" not in sent

@@ -389,6 +389,32 @@ first finishing what it was doing. A response that ends in a command is not cont
 then goes with the command's output, as before. `"mid_turn_steering": false` in `config.json` turns this off,
 `true` turns it on for a gateway that supports it; headless runs never use it.
 
+### Model-directed transcript edits
+
+In the model's transcript, `[tool 35.1]` identifies the first tool call and result from turn 35. The reference
+stays the same when earlier items are deleted. It isn't an array index or a provider's call ID. The model can
+edit `transcript.json` directly, or use `context` in the Python tool or a Bash here-document:
+
+```bash
+python3 "$FREEHAND_CONTEXT" <<'PY'
+context.remove("12.1", "12.2")
+context.replace(["14.1", "16.2"], "The server rejects a missing filename with HTTP 400.")
+context.replace("35.1", "Relevant output:\n" + context.output("35.1")[:300])
+context.save()
+PY
+```
+
+`output` reads the result in the transcript, not the full log. `replace` substitutes one assistant summary for
+one or more complete pairs. `save` checks the references against the latest transcript before writing; a missing
+reference leaves the file unchanged. The next request includes the usual edit notice, not the successful calls
+that staged or saved edits. The journal, tool logs and request trace are not pruned.
+
+In [stateful Python](config.md#experimental-python-tool), edits can span cells. For scratch work that doesn't
+itself stage an edit, `context.beginTrim()` also marks successful Python cells from that cell through `save()`
+for removal. It does not mark intervening Bash calls, user messages or failed cells. `context.cancel()` clears
+pending edits and stops marking cells without changing the transcript. Resetting the interpreter also discards
+unsaved edits. In Bash or stateless Python, stage and save in the same invocation.
+
 ### Optional fixed-threshold context compaction
 
 By default, the model decides what to keep by editing its own transcript. To enable automatic rolling summaries,

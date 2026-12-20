@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import runpy
 import signal
 import socket
 import subprocess
@@ -103,6 +104,7 @@ def _serve(channel: socket.socket) -> None:
     main = types.ModuleType("__main__")
     sys.modules["__main__"] = main
     owner = os.getpid()
+    context = None
     aliases = weakref.WeakKeyDictionary()
 
     def after_fork() -> None:
@@ -114,7 +116,14 @@ def _serve(channel: socket.socket) -> None:
     os.register_at_fork(after_in_child=after_fork)
     with channel.makefile("rb") as requests, open(os.devnull, "wb") as idle:
         for request in requests:
-            code, output, final = json.loads(request)
+            code, output, final, ref = json.loads(request)
+            if ref:
+                if context is None:
+                    # The workspace interpreter need not have Freehand installed or its runtime on sys.path.
+                    context = runpy.run_path(os.environ["FREEHAND_CONTEXT"])["Context"]()
+                    main.context = context
+                os.environ["FREEHAND_TOOL_REF"] = ref
+                context._start_cell(ref)
             # Redirect descriptors too: subprocesses and native extensions need not use sys.stdout.
             with open(output, "a", encoding="utf-8", errors="backslashreplace") as log:
                 os.dup2(log.fileno(), 1)
@@ -194,12 +203,13 @@ class Worker:
         finally:
             self._finalize()
 
-    def execute(self, code: str, output: Path, timeout: float, *, final: bool = False) -> Result:
+    def execute(self, code: str, output: Path, timeout: float, *, final: bool = False,
+                ref: str = "") -> Result:
         peak_bytes = 0
         try:
             deadline = time.monotonic() + timeout
             self.channel.settimeout(timeout)
-            self.channel.sendall(json.dumps([code, str(output.absolute()), final]).encode() + b"\n")
+            self.channel.sendall(json.dumps([code, str(output.absolute()), final, ref]).encode() + b"\n")
             self.channel.settimeout(max(0.001, deadline - time.monotonic()))
             with self.channel.makefile("rb") as replies:
                 rc, peak_bytes = map(int, replies.readline(128).split())
