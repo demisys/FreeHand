@@ -272,3 +272,115 @@ def test_patch_preserves_unicode_separators_in_untouched_text(tmp_path):
     path.write_bytes((prefix + "before\r\n").encode())
     apply_patch("*** Begin Patch\n*** Update File: data\n@@\n-before\n+after\n*** End Patch", root=tmp_path)
     assert path.read_bytes() == (prefix + "after\r\n").encode()
+
+
+@pytest.mark.parametrize("suffix", ["/", "/."])
+@pytest.mark.parametrize("operation", ["read", "write", "edit", "delete", "move"])
+def test_directory_syntax_never_refers_to_a_regular_file(tmp_path, suffix, operation):
+    target = tmp_path / "file"
+    target.write_text("old")
+    name = "file" + suffix
+    with pytest.raises(ValueError):
+        if operation == "read":
+            read_file(str(target) + suffix)
+        elif operation == "write":
+            write_file(name, "new", root=tmp_path)
+        elif operation == "edit":
+            edit_file(name, "old", "new", root=tmp_path)
+        elif operation == "delete":
+            apply_patch(f"*** Begin Patch\n*** Delete File: {name}\n*** End Patch", root=tmp_path)
+        else:
+            apply_patch(f"*** Begin Patch\n*** Update File: file\n*** Move to: new{suffix}\n-old\n+new\n*** End Patch",
+                        root=tmp_path)
+    assert target.read_text() == "old" and not (tmp_path / "new").exists()
+
+
+@pytest.mark.parametrize("operation", ["add", "write"])
+def test_create_never_overwrites_a_late_arrival(tmp_path, monkeypatch, operation):
+    dest = tmp_path / "new"
+
+    def race(publish):
+        def create_first(staged, target):
+            assert target == dest
+            dest.write_text("concurrent")
+            publish(staged, target)
+        return create_first
+
+    monkeypatch.setattr(os, "replace", race(os.replace))
+    monkeypatch.setattr(os, "link", race(os.link))
+    with pytest.raises(FileExistsError):
+        if operation == "add":
+            apply_patch("*** Begin Patch\n*** Add File: new\n+added\n*** End Patch", root=tmp_path)
+        else:
+            write_file(dest, "created")
+    assert dest.read_text() == "concurrent" and list(tmp_path.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize("replacement", ["concurrent", "old"])
+def test_move_keeps_source_replaced_after_publishing_destination(tmp_path, monkeypatch, replacement):
+    source = tmp_path / "old name"
+    source.write_text("old")
+    other = tmp_path / "other"
+    other.write_text(replacement)
+    link = os.link
+
+    def race(staged, target):
+        link(staged, target)
+        other.replace(source)
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(ValueError, match="changed"):
+        apply_patch(MOVE, root=tmp_path)
+    assert source.read_text() == replacement and (tmp_path / "sub/new name").read_text() == "new"
+
+
+@pytest.mark.parametrize("section", ["*** Delete File: next", "*** Update File: next\n-old\n+edited"])
+def test_recheck_later_paths_during_publication(tmp_path, monkeypatch, section):
+    first = tmp_path / "first"
+    later = tmp_path / "next"
+    first.write_text("old")
+    later.write_text("old")
+    replace = os.replace
+
+    def race(staged, target):
+        replace(staged, target)
+        if target == first:
+            later.write_text("concurrent")
+
+    monkeypatch.setattr(os, "replace", race)
+    with pytest.raises(ValueError, match="changed"):
+        apply_patch(f"*** Begin Patch\n*** Update File: first\n-old\n+new\n{section}\n*** End Patch", root=tmp_path)
+    assert first.read_text() == "new" and later.read_text() == "concurrent"
+    assert set(tmp_path.iterdir()) == {first, later}
+
+
+def test_patch_preserves_bare_carriage_return_in_untouched_line(tmp_path):
+    path = tmp_path / "data"
+    path.write_bytes(b"before\nlast\r")
+    apply_patch("*** Begin Patch\n*** Update File: data\n-before\n+after\n*** End Patch", root=tmp_path)
+    assert path.read_bytes() == b"after\nlast\r"
+
+
+def test_patch_bare_carriage_return_is_content_not_a_line_ending(tmp_path):
+    path = tmp_path / "data"
+    path.write_bytes(b"first\nlast\r")
+    with pytest.raises(ValueError, match="not found"):
+        apply_patch("*** Begin Patch\n*** Update File: data\n-last\n+changed\n*** End Patch", root=tmp_path)
+    assert path.read_bytes() == b"first\nlast\r"
+
+
+def test_move_keeps_source_if_published_destination_is_replaced(tmp_path, monkeypatch):
+    source = tmp_path / "old name"
+    source.write_text("old")
+    other = tmp_path / "other"
+    other.write_text("concurrent")
+    link = os.link
+
+    def race(staged, target):
+        link(staged, target)
+        other.replace(target)
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(ValueError, match="changed"):
+        apply_patch(MOVE, root=tmp_path)
+    assert source.read_text() == "old" and (tmp_path / "sub/new name").read_text() == "concurrent"

@@ -1,7 +1,9 @@
 """Native file tools in the agent loop, including history, snapshot gates and incomplete requests."""
 import io
 import json
+import os
 import shlex
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -177,3 +179,61 @@ def test_live_and_replayed_diffs_and_errors(client):
         assert c.undo()["files"] and not (Path(c.cwd) / "count").exists()
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("name, args", [
+    ("write_file", {"path": "new", "content": "created"}),
+    ("edit_file", {"path": "old", "edits": [{"old_text": "a", "new_text": "b"}]}),
+    ("apply_patch", {"patch": "*** Begin Patch\n*** Add File: one\n+1\n*** Add File: two\n+2\n*** End Patch"}),
+])
+def test_cancellation_while_staging_prevents_publication(tmp_path, monkeypatch, name, args):
+    a = Agent(tmp_path / "session")
+    work = tmp_path / "work"
+    work.mkdir()
+    old = work / "old"
+    old.write_text("a")
+    a.cfg.update(file_tools={"enabled": True}, workdir=str(work))
+    mkstemp = tempfile.mkstemp
+
+    def cancel_during_staging(*args, **kwargs):
+        staged = mkstemp(*args, **kwargs)
+        a.cancel()
+        return staged
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "mkstemp", cancel_during_staging)
+        with pytest.raises(Cancelled):
+            a.tool_file(name, args, 1)
+    assert list(work.iterdir()) == [old] and old.read_text() == "a"
+    assert not a.meta["patches"] and not any(e["kind"] == "tool_result" for e in export.journal(a.h))
+    a.reset_cancel()
+    assert "[exit 0" in a.tool_file(name, args, 2)
+    assert a.meta["patches"] == 1
+
+
+def test_cancellation_after_publication_stops_later_files(tmp_path, monkeypatch):
+    a = Agent(tmp_path / "session")
+    a.cfg.update(file_tools={"enabled": True}, workdir=str(tmp_path))
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.write_text("old")
+    second.write_text("old")
+    replace = os.replace
+
+    def cancel_after_first(staged, target):
+        replace(staged, target)
+        if target == first:
+            a.cancel()
+
+    monkeypatch.setattr(os, "replace", cancel_after_first)
+    patch = """*** Begin Patch
+*** Update File: first
+-old
++new
+*** Update File: second
+-old
++new
+*** End Patch"""
+    with pytest.raises(Cancelled):
+        a.tool_file("apply_patch", {"patch": patch}, 1)
+    assert first.read_text() == "new" and second.read_text() == "old"
+    assert not list(tmp_path.glob(".freehand-*"))

@@ -518,13 +518,16 @@ apply_patch("""*** Begin Patch
 *** End Patch""")
 ```
 
-A move publishes the edited file in the destination directory before removing the source. This requires hard
-link support in the destination directory. If removing the source fails, both files remain.
+Creating a new file (including a move destination) requires hard link support in the destination directory.
+This prevents overwriting a file created by another process after validation. A move publishes the edited file
+before removing the source. If removing the source fails, both files remain.
 See [Codex tool comparisons](codex-tools.md) for differences from the Codex CLI.
 
 The tools handle regular UTF-8 text files, not symlinks or binary data. They preserve existing permissions,
 BOM and LF/CRLF style. All changes are validated before publishing any file. Replacement is atomic **per file**;
-a later filesystem error can still leave earlier files changed. Native calls use the session working directory,
+a cancellation, conflict or filesystem error can leave earlier files changed. Existing files are rechecked before
+replacement or deletion, but these checks cannot lock out concurrent writers. Avoid editing the same files in
+another process during a patch. Native calls use the session working directory,
 run with your permissions and pass the tool name and shell-quoted JSON arguments to command hooks. Full native
 diffs are saved in the session's `log/outputs/`. In Python, hooks see the cell, not individual helper calls.
 

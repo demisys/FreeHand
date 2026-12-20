@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 
 NAMES = ("write_file", "edit_file", "apply_patch")
@@ -40,11 +40,18 @@ def _lf(text: str) -> str:
     return text.replace("\r\n", "\n")
 
 
-def _regular_mode(path: Path, name: str) -> int:
-    mode = path.lstat().st_mode
-    if not stat.S_ISREG(mode):
+def _file_path(path: str | Path, root: str | Path = ".") -> Path:
+    # Path strips trailing separators and '/.', which could turn an invalid deletion into a valid one.
+    if os.path.basename(path) in ("", ".", ".."):
+        raise ValueError(f"{path}: expected a file path")
+    return Path(root) / path
+
+
+def _regular_stat(path: Path, name: str) -> os.stat_result:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{name}: not a regular file (symlinks are not supported)")
-    return stat.S_IMODE(mode)
+    return info
 
 
 @dataclass(frozen=True)
@@ -88,8 +95,8 @@ def read_file(path: str | Path, start: int = 1, end: int | None = None, *, numbe
         raise ValueError("end must be a nonzero integer or None")
     if type(numbered) is not bool:
         raise ValueError("numbered must be true or false")
-    path = Path(path)
-    _regular_mode(path, str(path))
+    path = _file_path(path)
+    _regular_stat(path, str(path))
     with path.open("rb") as stream:
         first, data = _read_range(stream, start, end)
     text = _lf(data.decode("utf-8-sig" if first == 1 else "utf-8"))
@@ -100,7 +107,7 @@ def read_file(path: str | Path, start: int = 1, end: int | None = None, *, numbe
 class _File:
     path: Path
     name: str
-    mode: int | None
+    info: os.stat_result | None
     before: str | None
     after: str | None
     bom: bool
@@ -110,7 +117,7 @@ class _File:
     @classmethod
     def read(cls, path: Path, name: str, expected: str | None = None) -> _File:
         try:
-            mode = _regular_mode(path, name)
+            info = _regular_stat(path, name)
         except FileNotFoundError:
             if expected is not None:
                 raise ValueError(f"{name}: expected an existing file") from None
@@ -120,8 +127,18 @@ class _File:
         normalized = _lf(text)
         if expected is not None and normalized != _lf(expected).removeprefix("\ufeff"):
             raise ValueError(f"{name}: contents differ from expected text; read the file again")
-        newline = "\r\n" if text.partition("\n")[0].endswith("\r") else "\n"
-        return cls(path, name, mode, text, text, data.startswith(codecs.BOM_UTF8), newline)
+        first, lf, _ = text.partition("\n")
+        newline = "\r\n" if lf and first.endswith("\r") else "\n"
+        return cls(path, name, info, text, text, data.startswith(codecs.BOM_UTF8), newline)
+
+    def check_unchanged(self) -> None:
+        current = _File.read(self.path, self.name)
+        if self.info is None and current.info is None:
+            return
+        if (self.info is None or current.info is None or not os.path.samestat(self.info, current.info)
+                or self.info.st_mode != current.info.st_mode or current.before != self.before
+                or current.bom != self.bom):
+            raise ValueError(f"{self.name}: file changed while preparing the edit")
 
     def encode(self) -> bytes:
         assert self.after is not None
@@ -143,7 +160,11 @@ class _File:
         return f"{self.name}: {'created' if self.before is None else 'deleted'} empty file"
 
 
-def _commit(files: list[_File]) -> Changes:
+def _noop() -> None:
+    pass
+
+
+def _commit(files: list[_File], check_cancel: Callable[[], None]) -> Changes:
     changed = [f for f in files if f.move_to or f.before != f.after]
     touched = []
     for f in changed:
@@ -151,11 +172,11 @@ def _commit(files: list[_File]) -> Changes:
         if f.move_to:
             touched.append(f.move_to)
     result = Changes(tuple(f.name for f in touched), "\n".join(f.diff() for f in changed) or "No changes")
-    # Finish validation and stage every write before publishing any file. Renames are atomic per file,
-    # not a filesystem transaction: a later I/O error can still leave earlier renames in place.
+    # Publication is atomic per path. Cancellation or a conflict can leave earlier changes in place.
     with ExitStack() as cleanup:
         staged = {}
         for f in changed:
+            check_cancel()
             if f.after is None:
                 continue
             data = f.encode()
@@ -166,18 +187,24 @@ def _commit(files: list[_File]) -> Changes:
             cleanup.callback(staged[f.path].unlink, missing_ok=True)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
-            if f.mode is not None:
-                os.chmod(tmp, f.mode)
+            if f.info is not None:
+                os.chmod(tmp, stat.S_IMODE(f.info.st_mode))
         for f in touched:
-            current = _File.read(f.path, f.name)
-            if (current.before, current.mode, current.bom) != (f.before, f.mode, f.bom):
-                raise ValueError(f"{f.name}: file changed while preparing the edit")
+            check_cancel()
+            f.check_unchanged()
         for f in changed:
-            if f.move_to:
-                # Publish without replacing a late arrival. Keep the source until the destination exists.
-                os.link(staged[f.path], f.move_to.path)
-                f.path.unlink()
-            elif f.after is None:
+            if f.move_to or f.before is None:
+                # The destination must still be absent at the instant the file becomes visible.
+                check_cancel()
+                os.link(staged[f.path], (f.move_to or f).path)
+                if not f.move_to:
+                    continue
+                if not os.path.samestat(staged[f.path].stat(), f.move_to.path.lstat()):
+                    raise ValueError(f"{f.move_to.name}: destination changed during move")
+            # Other paths may have been published since preflight, including this move's destination.
+            f.check_unchanged()
+            check_cancel()
+            if f.move_to or f.after is None:
                 f.path.unlink()
             else:
                 os.replace(staged[f.path], f.path)
@@ -185,17 +212,17 @@ def _commit(files: list[_File]) -> Changes:
 
 
 def write_file(path: str | Path, content: str, *, mode: str = "overwrite", expected: str | None = None,
-               root: str | Path = ".") -> Changes:
+               root: str | Path = ".", _check_cancel: Callable[[], None] = _noop) -> Changes:
     """Atomically overwrite or append UTF-8 text. Pass expected=previous_text to reject stale writes."""
     if mode not in ("overwrite", "append"):
         raise ValueError("mode must be overwrite or append")
-    f = _File.read(Path(root) / path, str(path), expected)
+    f = _File.read(_file_path(path, root), str(path), expected)
     if f.before is not None:
         content = _lf(content).removeprefix("\ufeff").replace("\n", f.newline)
     else:
         _lf(content)
     f.after = ((f.before or "") if mode == "append" else "") + content
-    return _commit([f])
+    return _commit([f], _check_cancel)
 
 
 def _replace(text: str, old: str, new: str, replace_all: bool, newline: str) -> str:
@@ -218,12 +245,13 @@ def _replace(text: str, old: str, new: str, replace_all: bool, newline: str) -> 
 
 
 def edit_file(path: str | Path, old: str | list, new: str | None = None, *, replace_all: bool = False,
-              expected: str | None = None, root: str | Path = ".") -> Changes:
+              expected: str | None = None, root: str | Path = ".",
+              _check_cancel: Callable[[], None] = _noop) -> Changes:
     """Apply one exact old/new replacement or ordered [(old, new), ...]. Each must be unique unless replace_all.
 
     A list can also contain dicts with old_text, new_text and optional replace_all. Save once, only on success.
     """
-    f = _File.read(Path(root) / path, str(path), expected)
+    f = _File.read(_file_path(path, root), str(path), expected)
     if f.before is None:
         raise FileNotFoundError(f.name)
     if isinstance(old, str):
@@ -245,14 +273,18 @@ def edit_file(path: str | Path, old: str | list, new: str | None = None, *, repl
         except ValueError as exc:
             raise ValueError(f"{f.name}: edit {i}: {exc}") from None
     f.after = text
-    return _commit([f])
+    return _commit([f], _check_cancel)
+
+
+def _without_ending(line: str) -> str:
+    return line[:-2] if line.endswith("\r\n") else line.removesuffix("\n")
 
 
 def _update(f: _File, lines: list[str]) -> str:
     assert f.before is not None
     # Locate hunks in the original, in order. Inserted text must never become a later hunk's target.
     original = _lines(f.before)
-    source = [line.removesuffix("\n").removesuffix("\r") for line in original]
+    source = [_without_ending(line) for line in original]
     out = []
     cursor = 0
     i = 0
@@ -303,11 +335,11 @@ def _update(f: _File, lines: list[str]) -> str:
     if not out:
         return ""
     if f.before and not f.before.endswith("\n"):
-        out[-1] = out[-1].removesuffix("\n").removesuffix("\r")
+        out[-1] = _without_ending(out[-1])
     return "".join(line if line.endswith("\n") else line + f.newline for line in out[:-1]) + out[-1]
 
 
-def apply_patch(patch: str, *, root: str | Path = ".") -> Changes:
+def apply_patch(patch: str, *, root: str | Path = ".", _check_cancel: Callable[[], None] = _noop) -> Changes:
     """Preflight a *** Begin Patch / *** End Patch block, then publish atomically per file.
 
     *** Add File: path uses +lines; *** Delete File: path has no body. *** Update File: path uses
@@ -320,7 +352,7 @@ def apply_patch(patch: str, *, root: str | Path = ".") -> Changes:
     seen = set()
 
     def read_path(name: str) -> _File:
-        path = Path(root) / name
+        path = _file_path(name, root)
         key = path.resolve()
         if key in seen:
             raise ValueError(f"{name}: duplicate path; combine hunks in one update")
@@ -363,7 +395,7 @@ def apply_patch(patch: str, *, root: str | Path = ".") -> Changes:
             f.after = None
         else:
             f.after = _update(f, body)
-    return _commit(files)
+    return _commit(files, _check_cancel)
 
 
 PATCH_FORMAT = ("Use *** Begin Patch / *** End Patch with *** Add File: path (+lines), *** Delete File: path, "
@@ -400,15 +432,16 @@ def specs() -> list[dict[str, Any]]:
     ]
 
 
-def run(name: str, args: dict[str, Any], cwd: Path) -> Changes:
+def run(name: str, args: dict[str, Any], cwd: Path, check_cancel: Callable[[], None] = _noop) -> Changes:
     """The native tools use the session workdir, never the host process's current directory."""
     if name == "apply_patch" and args.keys() <= {"patch", "description"}:
-        return apply_patch(args["patch"], root=cwd)
+        return apply_patch(args["patch"], root=cwd, _check_cancel=check_cancel)
     if name == "write_file" and args.keys() <= {"path", "content", "mode", "description"}:
-        return write_file(args["path"], args["content"], mode=args.get("mode", "overwrite"), root=cwd)
+        return write_file(args["path"], args["content"], mode=args.get("mode", "overwrite"), root=cwd,
+                          _check_cancel=check_cancel)
     if name == "edit_file" and args.keys() <= {"path", "edits", "description"}:
         edits = args.get("edits")
         if not isinstance(edits, list) or not edits or not all(isinstance(edit, dict) for edit in edits):
             raise ValueError("edits must be a non-empty list of replacements")
-        return edit_file(args["path"], edits, root=cwd)
+        return edit_file(args["path"], edits, root=cwd, _check_cancel=check_cancel)
     raise ValueError(f"unexpected arguments for {name}")

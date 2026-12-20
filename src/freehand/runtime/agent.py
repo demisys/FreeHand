@@ -1920,7 +1920,7 @@ class Agent:
             text, rc = f"{name}: blocked by hook: {blocked}", 1
         else:
             try:
-                changes = _filetools.run(name, args, Path(self.cfg.get("workdir") or "/app"))
+                changes = _filetools.run(name, args, Path(self.cfg.get("workdir") or "/app"), self._check_cancel)
                 text, files, rc = changes.diff, changes.files, 0
             except (ValueError, OSError) as exc:
                 text, rc = f"{name}: {type(exc).__name__}: {exc}", 1
