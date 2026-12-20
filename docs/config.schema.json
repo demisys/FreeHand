@@ -67,6 +67,10 @@
       "description": "Brief progress reports. On by default in interactive sessions, off in headless runs.",
       "type": "boolean"
     },
+    "tool_descriptions": {
+      "description": "Ask for a brief title with each tool call. On by default in interactive sessions, off in headless runs.",
+      "type": "boolean"
+    },
     "request_user_input": {
       "description": "Let the model ask structured questions in the terminal, browser and desktop app.",
       "type": "boolean", "default": true

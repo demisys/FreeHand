@@ -71,6 +71,34 @@ def test_scope_can_change_defaults_without_changing_the_open_conversation(page, 
     ui.review_screenshots(page, "progress-current-mobile")
 
 
+def test_tool_descriptions_toggle_scopes_are_independent_of_progress(page, tmp_path):
+    session.set_trust(tmp_path, True)
+    page.eval("api('/api/sessions', {}).then(made => openSession(made.id)).then(() => true)")
+    page.wait_for("Boolean(view.session && view.state)")
+    settings(page)
+    switch = ".descriptions-setting .switch"
+    on = f"document.querySelector('{switch}').getAttribute('aria-checked') === 'true'"
+    assert page.eval(on) and page.eval("view.state.tool_descriptions")
+    assert "output tokens" in page.eval("document.querySelector('.descriptions-setting').textContent")
+    page.eval("const scope = document.querySelector('.descriptions-scope select'); scope.value = 'defaults'; "
+              "scope.dispatchEvent(new Event('change', {bubbles:true}))")
+    assert page.eval("document.querySelector('.progress-scope select').value") == "current"
+    ui.click(page, switch)
+    page.wait_for(f"!({on})")
+    assert not session.read_settings()["tool_descriptions"] and page.eval("view.state.tool_descriptions")
+    page.eval("const current = document.querySelector('.descriptions-scope select'); current.value = 'current'; "
+              "current.dispatchEvent(new Event('change', {bubbles:true}))")
+    assert page.eval(on)
+    ui.click(page, switch)
+    page.wait_for("view.state.tool_descriptions === false")
+    assert checked(page) and page.eval("view.state.progress_updates") and no_question(page)
+    page.set_viewport(390, 844)
+    page.eval("freehandLanguage('zh')")
+    page.wait_for("document.querySelector('.descriptions-setting').textContent.includes('工具说明')")
+    assert page.eval("document.querySelector('.descriptions-scope').scrollWidth "
+                     "<= document.querySelector('.descriptions-scope').clientWidth")
+
+
 def test_failed_save_leaves_the_switch_as_it_was(page):
     settings(page)
     page.eval("window.progressApi = api; api = async (path, body) => { "

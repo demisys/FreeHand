@@ -9,7 +9,7 @@ from email.utils import formatdate
 
 import pytest
 
-from fakes import load_runtime, make_session
+from fakes import load_runtime, make_session, say
 
 
 @pytest.fixture()
@@ -70,6 +70,29 @@ def test_unrelated_stream_validation_keeps_its_retry_budget(runner):
     assert agent.call_model()["output"] == []
     assert len(sends) == 2 and sends[0] == sends[1] and waits == [.2]
     assert agent.edited_pending is True
+
+
+@pytest.mark.parametrize("status", [200, 400])
+def test_invalid_prompt_stops_without_retry_or_transcript_repair(runner, status):
+    mod, agent, waits, events, sends, script = runner
+    reasoning = {"type": "reasoning", "id": "rs1", "summary": [], "encrypted_content": "enc"}
+    agent.items.append(reasoning)
+    agent.save_transcript()
+    message = "Prompt flagged by usage policy. See https://example.invalid/guides/reasoning"
+    error = {"type": "invalid_request_error", "code": "invalid_prompt", "message": message}
+
+    def reject(agent):
+        if status == 400:
+            return mod._providers.HTTPStatusError(status, json.dumps({"error": error}))
+        event = {"type": "response.failed", "response": {"error": error}}
+        return mod._providers.read_stream([f"data: {json.dumps(event)}\n".encode(), b"\n"])
+
+    script([reject, {"output": [say("retried")]}])
+    result, summary = agent.submit("hello")
+    assert reasoning in agent.items
+    assert len(sends) == 1 and waits == []
+    assert not [kind for kind, _ in events if kind in ("retry", "transport_fallback")]
+    assert result == "error" and "rejected the prompt" in summary and message in summary
 
 
 @pytest.mark.parametrize("code,status", [("insufficient_quota", 429), ("quota_exceeded", 503),

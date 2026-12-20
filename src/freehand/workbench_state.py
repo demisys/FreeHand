@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Iterator
 
+from freehand import session
 from freehand.runtime import auth
 
 KEYS = {"folded", "next", "theme", "sidebar", "drawer", "codeWrap", "wide", "noside"}
@@ -22,6 +23,7 @@ def connect() -> Iterator[sqlite3.Connection]:
     path.chmod(0o600)
     db.execute("CREATE TABLE IF NOT EXISTS ui (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS revisions (key TEXT, client TEXT, seq INTEGER, PRIMARY KEY (key, client))")
+    db.execute("CREATE TABLE IF NOT EXISTS pending_defaults (key TEXT PRIMARY KEY, owner TEXT NOT NULL)")
     try:
         with db:
             yield db
@@ -82,6 +84,31 @@ def patch(changes: dict[str, Any], client: str = "", seq: int = 0) -> dict[str, 
         if size > 96_000_000:
             raise ValueError("Saved drafts exceed 96 MB. Remove some attachments before saving more.")
     return {"ok": True}
+
+
+def defer_default(key: str, owner: str) -> None:
+    """Reserve the default until this turn ends, without changing what new sessions inherit yet."""
+    with connect() as db:
+        db.execute("INSERT OR REPLACE INTO pending_defaults VALUES (?, ?)", (key, owner))
+
+
+def save_default(key: str, value: bool | None, *, deferred_by: str | None = None) -> None:
+    """A later choice in any web service supersedes a pending default, not the session's own change."""
+    with connect() as db:
+        # Keep the write transaction through the config update, including when the new value equals the old one.
+        if deferred_by is None:
+            db.execute("DELETE FROM pending_defaults WHERE key = ?", (key,))
+        else:
+            claimed = db.execute("DELETE FROM pending_defaults WHERE key = ? AND owner = ?", (key, deferred_by))
+            if not claimed.rowcount:
+                return
+        with session._settings_lock():
+            data = session.read_settings()
+            if value is None:
+                data.pop(key, None)
+            else:
+                data[key] = value
+            session.write_settings(data)
 
 
 def size() -> int:

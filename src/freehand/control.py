@@ -21,7 +21,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from freehand import attachments, export, hooks, inputs, questions, session, ui
+from freehand import attachments, export, hooks, inputs, questions, session, ui, workbench_state
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import DISABLED_PYTHON, Agent, Cancelled, Resume, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -31,6 +31,7 @@ OUTPUT_MAX = 20000            # characters of a command's output sent to an inte
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
 IMAGES_MAX = attachments.IMAGES_MAX
+COMMUNICATION_SETTINGS = ("progress_updates", "tool_descriptions", "next_question")
 
 
 
@@ -511,8 +512,8 @@ class Controller:
                 "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
-                "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
-                "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
+                "compaction": cfg.get("compaction"), "suggestion_turn": self.suggestion_turn,
+                **{key: cfg.get(key) is True for key in COMMUNICATION_SETTINGS},
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
@@ -678,7 +679,7 @@ class Controller:
                 status, output = questions.receipt(output)
                 ok = bool(status)
             self.emit({**event, "output": clip(output), "ok": ok, "status": status})
-        elif kind in ("compaction_start", "turn_resume"):
+        elif kind in ("compaction_start", "invalid_prompt", "turn_resume"):
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
             # Summary output is hidden, so there is no stream event to end the retry.
@@ -960,8 +961,14 @@ class Controller:
             self.emit({"type": "returned", "texts": [text for text, _ in unsent],
                        "images": [im for _, images in unsent for im in images]})
 
+    def _apply_communication_settings(self) -> None:
+        for key in COMMUNICATION_SETTINGS:
+            if key in self.pending:
+                self._apply_setting(key, self.pending.pop(key), deferred=True)
+
     def apply_pending(self) -> str | None:
-        """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
+        """Apply changes after the last turn, including when interrupted or compacting."""
+        self._apply_communication_settings()
         pending, self.pending = self.pending, {}
         connection = pending.pop("connection", None)
         for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
@@ -1485,9 +1492,9 @@ class Controller:
         self.mine()                                  # the move is journaled
 
     def configure(self, key: str, value: Any, connection: Any = None, *, between_turns: bool = False) -> None:
-        """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
-        works, it is set when the turn is over: a turn does not change model halfway. A model of another saved
-        *connection* moves this conversation there; the default for new conversations stays what it was."""
+        """Validate a session setting now, but never change the model or its instructions halfway through a turn.
+        A model of another saved *connection* moves this conversation there; the default for new conversations stays
+        what it was."""
         if key != "model" or connection == (self.agent.cfg.get("connection_id") or "current"):
             connection = None
         if key == "reasoning_effort":
@@ -1496,7 +1503,7 @@ class Controller:
             if value not in offered:
                 raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
                                    else f"The reasoning effort of {model} cannot be set.")
-        if key in ("progress_updates", "next_question"):
+        if key in COMMUNICATION_SETTINGS:
             if type(value) is not bool:
                 raise ControlError(f"{key} must be true or false.")
         elif key == "compaction":
@@ -1509,12 +1516,17 @@ class Controller:
             raise ControlError(f"{key} cannot be set here.")
         with self.lock:
             if self.busy and not between_turns:
+                if self.persist_user_defaults and key in COMMUNICATION_SETTINGS:
+                    workbench_state.defer_default(key, self.dir.name)
                 self.pending[key] = value
                 if key == "model":                   # the connection belongs to the model chosen last
                     self.pending.pop("connection", None)
                     if connection:
                         self.pending["connection"] = connection
                 return
+            self._apply_setting(key, value, connection)
+
+    def _apply_setting(self, key: str, value: Any, connection: Any = None, *, deferred: bool = False) -> None:
         self.suggestions.cancel()
         if connection:
             self.move(connection, value)
@@ -1541,5 +1553,7 @@ class Controller:
         if self.persist_user_defaults:
             if key in ("model", "reasoning_effort"):
                 session.save_session_setting(self.agent.cfg, key, value)
+            elif key in COMMUNICATION_SETTINGS:
+                workbench_state.save_default(key, value, deferred_by=self.dir.name if deferred else None)
             else:
                 session.save_setting(key, value)

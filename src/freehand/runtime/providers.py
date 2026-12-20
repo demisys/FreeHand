@@ -4,6 +4,7 @@ Each provider keeps the transcript in its own API's native format, so what the m
 is sent. The agent loop only uses this interface:
 
   image_part                  what an image is called in this API's transcript format (fills {image_part} in the prompt)
+  transcript_schema           the item fields and tool pairing keys for this API (fills {transcript_schema})
   user(parts)                 a user message from Responses-style parts (input_text / input_image)
   note(text)                  a harness note or status line; add_note(agent, text) appends one where the API allows
   tool_result(call_id, text)  the result of one tool call
@@ -41,11 +42,15 @@ from typing import Any, Callable, Iterator
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth, imagefiles, osutil as _osutil
     from .calltrace import mark_cache_points
+    from .context_edit import map_content
+    from .images import image_mime
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     import imagefiles  # noqa: E402
     import osutil as _osutil  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
+    from context_edit import map_content  # noqa: E402
+    from images import image_mime  # noqa: E402
 
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
@@ -220,7 +225,19 @@ def stall_timeout(agent: Any) -> float:
     return response_timeout(agent) * KEEPALIVE_GRACE
 
 
-image_mime = imagefiles.image_mime
+def _image_info(part: dict[str, Any]) -> dict[str, Any]:
+    """Carry ownership across native format conversions, never infer it from a caption or URL."""
+    return {"_context_image": part["_context_image"]} if "_context_image" in part else {}
+
+
+def _wire_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Image references live in the editable transcript, not the providers' content schemas."""
+    def clean(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not any(isinstance(p, dict) and "_context_image" in p for p in parts):
+            return parts
+        return [{k: v for k, v in p.items() if k != "_context_image"} if isinstance(p, dict) else p for p in parts]
+
+    return [map_content(item, clean) for item in items]
 
 
 def _data_url(url: str) -> tuple[str, str] | None:
@@ -250,6 +267,10 @@ class Responses:
     api_base = "https://api.openai.com/v1"
     api_key_env = "OPENAI_API_KEY"
     image_part = "an input_image part"
+    transcript_schema = (
+        "Common `type` values are message (role, content array), reasoning, function_call (name, arguments as\n"
+        "a JSON string) and function_call_output (output). Calls and results share call_id."
+    )
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "message", "role": "user", "content": parts}
@@ -369,8 +390,12 @@ class Responses:
         effort = cfg.get("reasoning_effort") or "medium"
         persistent = effort == "persistent"
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(imagefiles.outgoing(agent, self.name))
+                 for it in self.sendable(_wire_items(imagefiles.outgoing(agent, self.name)))
                  if persistent or it.get("type") not in self.TIMING]
+        status = agent.meta.get("pending_status_line")
+        if status and cfg.get("status_line", True):
+            # Keep even queued messages and attachments in the stable prefix when this reading expires.
+            items.append(self.note(status))
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
@@ -928,6 +953,10 @@ class Chat:
     api_base = ""                 # no default: set api_base for the service you use
     api_key_env = "OPENAI_API_KEY"
     image_part = "an image_url part"
+    transcript_schema = (
+        "Messages have role and content. Each assistant tool_calls entry (id, function.name, function.arguments)\n"
+        "pairs with a tool message whose tool_call_id matches its id."
+    )
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         if all(p.get("type") == "input_text" for p in parts):
@@ -935,7 +964,7 @@ class Chat:
         content = []
         for p in parts:
             if p.get("type") == "input_image":
-                content.append({"type": "image_url", "image_url": {"url": p.get("image_url")}})
+                content.append({"type": "image_url", "image_url": {"url": p.get("image_url")}, **_image_info(p)})
             else:
                 content.append({"type": "text", "text": p.get("text", "")})
         return {"role": "user", "content": content}
@@ -1052,7 +1081,7 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(imagefiles.outgoing(agent, self.name)):
+        for it in self.normalize_parts(_wire_items(imagefiles.outgoing(agent, self.name))):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1298,13 +1327,18 @@ class Anthropic:
     api_base = "https://api.anthropic.com"
     api_key_env = "ANTHROPIC_API_KEY"
     image_part = "an image block"
+    transcript_schema = (
+        "Messages have role and content. In content blocks, assistant tool_use (id, name, input) pairs with\n"
+        "user tool_result (tool_use_id, content) by ID."
+    )
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         content = []
         for p in parts:
             if p.get("type") == "input_image" and _data_url(str(p.get("image_url", ""))):
                 media, data = _data_url(str(p["image_url"]))  # type: ignore[misc]
-                content.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}})
+                content.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": data},
+                                **_image_info(p)})
             else:
                 content.append({"type": "text", "text": p.get("text", "")})
         return {"role": "user", "content": content}
@@ -1533,7 +1567,8 @@ class Anthropic:
         model = cfg["model"]
         old = claude_name(model).startswith(NO_ADAPTIVE_THINKING)
         max_tokens = int(cfg.get("max_output_tokens") or (64000 if old else MAX_TOKENS))
-        messages = self.materialize_images(self.joined_results(self.sendable(imagefiles.outgoing(agent, self.name))),
+        outgoing = _wire_items(imagefiles.outgoing(agent, self.name))
+        messages = self.materialize_images(self.joined_results(self.sendable(outgoing)),
                                            cfg.get("workdir") or "/app")
         system = takes_system(model)
         # A system message must precede an assistant message or end the list. One that does not (the person's next
@@ -1733,7 +1768,8 @@ class Copilot(Chat):
                                   "modes, request_extra and max_output_tokens are not supported.")
         if self.bridge is None:
             self.bridge = copilot.Bridge()
-        body = {"model": cfg["model"], "prompt": agent.prompt, "items": imagefiles.outgoing(agent, self.name),
+        body = {"model": cfg["model"], "prompt": agent.prompt,
+                "items": _wire_items(imagefiles.outgoing(agent, self.name)),
                 "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
         agent.sending(body, "items")
         agent._last_transport = "copilot-sdk"
@@ -1802,11 +1838,11 @@ def _anthropic_parts(content: Any) -> list[dict[str, Any]]:
             raw_url = p.get("image_url")
             url = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
             if isinstance(url, str) and url.startswith(imagefiles.PREFIX):
-                out.append({"type": "image", "source": {"type": "url", "url": url}})
+                out.append({"type": "image", "source": {"type": "url", "url": url}, **_image_info(p)})
                 continue
             data = _data_url(str(url or ""))
-            out.append({"type": "image", "source": {"type": "base64", "media_type": data[0], "data": data[1]}}
-                       if data else {"type": "text", "text": _OTHER_URL_IMAGE})
+            out.append({"type": "image", "source": {"type": "base64", "media_type": data[0], "data": data[1]},
+                        **_image_info(p)} if data else {"type": "text", "text": _OTHER_URL_IMAGE})
     return out
 
 
@@ -1855,17 +1891,18 @@ def _responses_parts(blocks: list[Any]) -> list[dict[str, Any]]:
         elif t == "image":
             src = b.get("source") or {}
             if src.get("type") == "url" and str(src.get("url")).startswith(imagefiles.PREFIX):
-                out.append({"type": "input_image", "image_url": src["url"]})
+                out.append({"type": "input_image", "image_url": src["url"], **_image_info(b)})
                 continue
-            out.append({"type": "input_image", "image_url": f"data:{src.get('media_type')};base64,{src.get('data')}"}
+            out.append({"type": "input_image", "image_url": f"data:{src.get('media_type')};base64,{src.get('data')}",
+                        **_image_info(b)}
                        if src.get("type") == "base64" else {"type": "input_text", "text": _OTHER_URL_IMAGE})
         elif t == "image_url":
             raw_url = b.get("image_url")
             url = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
             if url:
-                out.append({"type": "input_image", "image_url": str(url)})
+                out.append({"type": "input_image", "image_url": str(url), **_image_info(b)})
         elif t == "input_image" and b.get("image_url"):
-            out.append({"type": "input_image", "image_url": str(b["image_url"])})
+            out.append({"type": "input_image", "image_url": str(b["image_url"]), **_image_info(b)})
     return out
 
 

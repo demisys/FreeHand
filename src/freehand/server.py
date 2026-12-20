@@ -39,7 +39,7 @@ from typing import Any, Callable, Literal
 
 from freehand import (__version__, attachments, connections, export, mcp, modelicons, session, session_search,
                       snapshots, ui, usercommands, workbench)
-from freehand.control import IMAGES_MAX, ControlError, Controller, history
+from freehand.control import COMMUNICATION_SETTINGS, IMAGES_MAX, ControlError, Controller, history
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, osutil, providers
 from freehand.runtime.agent import Resume, plan_signs
@@ -76,8 +76,7 @@ PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a ses
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "compact", "context", "rename", "export", "copy",
                  "mcp", "skills", "login", "settings", "help", "pin", "archive", "add-dir", "remove-dir")
 SETTINGS = {"show_thinking": (None, "titles", "full", "off"), "web_theme": (None, "system", "light", "dark"),
-            "notify": (None, "bell", "system", "off"), "progress_updates": (None, False, True),
-            "next_question": (None, False, True)}
+            "notify": (None, "bell", "system", "off"), **dict.fromkeys(COMMUNICATION_SETTINGS, (None, False, True))}
 KEYS = {name: (f"{spec['label']} API key", spec["provider"], spec["api_key_env"])
         for name, spec in session.SERVICES.items() if spec.get("api_key_env")}
 
@@ -1372,10 +1371,11 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "settings"]:
             key, value = str(data.get("key")), data.get("value")
             if (key not in SETTINGS or value not in SETTINGS[key]
-                    or (key in ("progress_updates", "next_question")
-                        and value is not None and type(value) is not bool)):
+                    or (key in COMMUNICATION_SETTINGS and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
-            if value is None:
+            if key in COMMUNICATION_SETTINGS:
+                workbench.workbench_state.save_default(key, value)
+            elif value is None:
                 kept = session.read_settings()
                 kept.pop(key, None)
                 session.write_settings(kept)

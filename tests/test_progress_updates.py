@@ -82,7 +82,7 @@ def test_opt_in_prompt_and_reminder_reach_all_providers_without_extra_calls(tmp_
     srv = fake(provider, [None] * 6 + ["Done."])
     try:
         a = agent(tmp_path, srv, provider, progress_updates=enabled)
-        original = expected_prompt(a.h, a.provider.image_part)
+        original = expected_prompt(a.h, provider)
         assert a.prompt == original + (progress.PROMPT if enabled else "")
         assert a.submit("check it") == ("replied", "Done.")
         assert len(srv.requests) == 7

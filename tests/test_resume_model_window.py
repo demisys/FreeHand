@@ -64,9 +64,8 @@ def test_print_resume_with_model_sends_the_new_models_window(tmp_path, monkeypat
         srv.close()
     resumed = srv.requests[3]
     assert resumed["model"] == SMALL
-    # The note from the first run is still in the transcript; the newest one has the window in use now.
-    windows = re.findall(r"/ ([\d,]+) tokens", json.dumps(resumed))
-    assert windows[-1] == "272,000" and "500,000" in "".join(windows)
+    # Responses gets only the newest status line, with the window in use now.
+    assert re.findall(r"/ ([\d,]+) tokens", json.dumps(resumed)) == ["272,000"]
 
 
 class _Terminal:

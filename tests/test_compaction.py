@@ -11,7 +11,7 @@ import pytest
 from test_anthropic_images import PNG
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, thinking, tool_use
-from freehand.runtime import compaction as c, providers
+from freehand.runtime import compaction as c, context_edit, providers
 
 
 def user(text):
@@ -483,6 +483,21 @@ def test_exact_threshold_does_not_trigger_and_config_survives_restart(tmp_path):
     assert c.context_tokens(resumed) == 7777
 
 
+def test_pending_status_goes_to_the_continuation_not_the_summary(tmp_path):
+    server = FakeResponses([[call("bash", 1, command="true")], [say("checkpoint")], [say("finished")]])
+    try:
+        a, _ = agent(tmp_path, server.url, max_turns=1, compaction={"enabled": False})
+        assert a.run_turn()[0] == "stopped_max_turns"
+        a.cfg["compaction"]["enabled"] = True
+        a.cfg["compaction"]["threshold_tokens"] = 500
+        assert a.run_turn() == ("done", "finished")
+        _, summary, continuation = server.requests
+        assert not summary["tools"] and "[harness] turn" not in str(summary["input"])
+        assert continuation["input"][-1]["content"][0]["text"].startswith("[harness] turn 1 |")
+    finally:
+        server.close()
+
+
 def test_queued_user_text_is_not_consumed_by_summary(tmp_path):
     a, _ = agent(tmp_path)
     def respond():
@@ -537,6 +552,45 @@ def test_parallel_tool_calls_cannot_be_cut_between_results(provider):
     assert "first" in retained and "second" in retained
     assert "a" * 2000 in retained and "b" * 1200 in retained
     assert not providers.get(provider).open_calls(result["kept"])
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+def test_only_marked_views_follow_the_tool_group_through_compaction(provider):
+    api = providers.get(provider)
+    info = {"ref": "1.1.1", "name": "a.png"}
+    part = {"type": "input_image", "image_url": "data:image/png;base64,YWJj"}
+    label = {"type": "input_text", "text": "[image 1.1.1] a.png"}
+    view = {**part, "_context_image": info}
+    tool = [call("bash", 1, command="view"),
+            {"type": "function_call_output", "call_id": "call_bash_1", "output": "ok\n[tool 1.1]"}]
+    items = [api.user([{"type": "input_text", "text": "check"}]),
+             *providers.convert(tool, providers.RESPONSES, provider), api.user([label, view]),
+             api.user([label, part]), api.user([label, view, {"type": "input_text", "text": "follow-up"}])]
+    starts = c.boundaries(items)
+    assert starts == [0, 1, 4, 5]
+    _, kept = c.manual_edit(items, starts, '{"summary": "checked", "keep": [2]}')
+    assert kept == items[1:4]
+    assert c.prepare(items[:4], 1)["kept"] == kept
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+def test_sibling_summary_cannot_split_a_view_from_its_owner(provider):
+    info = {"ref": "1.1.1", "name": "a.png"}
+    view = user(context_edit.image_label(info))
+    view["content"].append({"type": "input_image", "image_url": "data:image/png;base64,YWJj", "_context_image": info})
+    api = providers.Responses()
+    items = [user("inspect"), call("bash", 1, command="view"), call("bash", 2, command="other"),
+             api.tool_result("call_bash_1", "ok\n[tool 1.1]"), api.tool_result("call_bash_2", "other\n[tool 1.2]"),
+             view, user("next request")]
+    native = providers.convert(items, providers.RESPONSES, provider)
+    edited = context_edit.rewrite(native, {"1.2": "short"}, set())
+    starts = c.boundaries(edited)
+    _, kept = c.manual_edit(edited, starts, '{"summary":"checked", "keep":[2]}')
+    assert "[tool 1.1]" in str(kept) and "_context_image" in str(kept)
+    assert "next request" not in str(kept)
+    suffix = c.prepare(edited, 100)["kept"]
+    assert "_context_image" in str(suffix) and "[tool 1.1]" in str(suffix)
+    assert "[Tool summary] short" in str(edited)
 
 
 def test_compaction_notifications_survive_history_and_html_export(tmp_path):
@@ -796,6 +850,49 @@ def test_rejected_request_after_manual_compaction_keeps_follow_ups(tmp_path, sen
         else:
             assert items[:len(original)] == original
     assert not a.edited_pending
+
+
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("edited_by", ["compaction", "hand"])
+def test_restart_after_an_accepted_edit_does_not_replay_the_saved_follow_up_twice(tmp_path, queued, edited_by):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    summary = c.PREFIX + "checkpoint" + c.SUFFIX
+    if edited_by == "compaction":
+        a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
+        assert a.compact()
+    else:
+        (a.h / "transcript.json").write_text(json.dumps({"items": [user(summary)]}))
+    a.call_model = lambda: {"status": "completed", "output": [call("bash", 1, command="echo working")]}
+
+    def stop(kind, data):
+        if kind == "tool_start":
+            # Bypass interrupt cleanup, just as if the process died immediately after acceptance.
+            raise SystemExit("abrupt stop")
+
+    a.observer = stop
+    if queued:
+        a.queue_message("queued before acceptance")
+    with pytest.raises(SystemExit, match="abrupt stop"):
+        a.submit("follow-up")
+
+    resumed = mod.Agent(a.h)
+    assert resumed.start()
+    requests = []
+
+    def respond():
+        requests.append(copy.deepcopy(resumed.items))
+        if len(requests) == 1:
+            raise mod.ModelError(400, "invalid message history")
+        return {"status": "completed", "output": [say("recovered")]}
+
+    resumed.call_model = respond
+    # Two identical submissions are still two separate messages.
+    assert resumed.submit("follow-up") == ("replied", "recovered")
+    assert len(requests) == 2
+    for items in (requests[1], transcript(a.h)):
+        users = [c.text(i["content"]) for i in items if i.get("role") == "user"]
+        assert users == [summary, "follow-up",
+                         *(["queued before acceptance"] if queued else []), "follow-up"]
 
 
 @pytest.mark.parametrize("operation", ["compact", "submit"])

@@ -522,6 +522,55 @@ keeps a short content reference. Each request sends the saved image, even if the
 is deleted. Add the path again to show a newer screenshot. If a local file cannot be used, a text note replaces
 only that attachment. Keep `image-blobs/` with the transcript when moving a session; forks copy it automatically.
 
+### Model-directed transcript edits
+
+In the model's transcript, `[tool 35.1]` identifies the first tool call and result from turn 35. The reference
+stays the same when earlier items are deleted. It isn't an array index or a provider's call ID. The model can
+edit `transcript.json` directly. For tool pairs, the prompt shows how to use the Python tool's predefined
+`context` when available. Otherwise it shows the same trim wrapped in a Bash here-document:
+
+```bash
+python3 "$FREEHAND_CONTEXT" <<'PY'
+context.beginTrim()
+context.remove("12.1", "12.2")
+context.replace(["14.1", "16.2"], "The server rejects a missing filename with HTTP 400.")
+context.replace("35.1", "Relevant output:\n" + context.output("35.1")[:300])
+context.save()
+PY
+```
+
+`output` reads the result in the transcript, not the full log. `replace` substitutes one assistant summary for
+one or more complete pairs. `save` checks the references against the latest transcript before writing; a missing
+reference leaves the file unchanged. The next request includes the usual edit notice, not the successful calls
+that staged or saved edits. The journal, tool logs and request trace are not pruned.
+
+Start each trim with `context.beginTrim()` before any scratch work. In
+[stateful Python](config.md#experimental-python-tool), this marks every successful Python cell through `save()`
+for removal. It does not mark intervening Bash calls, user messages or failed cells. `context.cancel()` clears
+pending edits and stops marking cells without changing the transcript. Resetting the interpreter also discards
+unsaved edits. In Bash or stateless Python, stage and save in the same invocation.
+
+### Viewing and trimming images
+
+In a separate tool call, use `context.view("before.png", "after.png")` in Python or inside the same Bash
+here-document wrapper shown above. No `beginTrim()` or `save()` is needed. The next request shows labelled
+snapshots of the PNG, JPEG, GIF or WebP files, even if the files have since changed. `context.images()` lists
+these snapshots by reference and filename, with dimensions when available, without printing their encoded data.
+
+For example, `[image 35.1.2] after.png` is the second image viewed by `[tool 35.1]`. Removing or replacing
+`35.1` also removes its images. To drop one image but keep the pair, use `context.remove("35.1.1")` during a
+trim. To summarize the pair and retain just the second image:
+
+```python
+context.beginTrim()
+context.replace("35.1", "The new filter removed the jagged edges.", keep_images=["35.1.2"])
+context.save()
+```
+
+The retained image still has reference `35.1.2` and can be removed independently later. These operations affect
+only images introduced through `context.view()`, not the person's attachments or unmarked images added directly
+to `transcript.json`. They do not delete files on disk.
+
 ### Optional fixed-threshold context compaction
 
 By default, the model decides what to keep by editing its own transcript. To enable automatic rolling summaries,

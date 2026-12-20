@@ -20,7 +20,6 @@ Standard library only, Python 3.9+: the runtime is copied into task containers t
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import errno
 import getpass
@@ -49,6 +48,8 @@ try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
+    from . import context_edit as _context_edit
+    from . import images as _image_data
     from . import progress as _progress
     from . import python_repl as _python_repl
     from . import shellenv as _shellenv
@@ -60,6 +61,8 @@ except ImportError:                    # run as a script (container mode): its o
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
+    import context_edit as _context_edit  # noqa: E402
+    import images as _image_data  # noqa: E402
     import progress as _progress  # noqa: E402
     import python_repl as _python_repl  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
@@ -69,7 +72,7 @@ except ImportError:                    # run as a script (container mode): its o
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
-image_mime = _providers.image_mime
+image_mime, image_part, image_size = _image_data.image_mime, _image_data.image_part, _image_data.image_size
 
 VERSION = "0.2.1"
 H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
@@ -205,6 +208,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reasoning_summary": None,
     "service_tier": None,
     "progress_updates": False,
+    "tool_descriptions": False,
     "max_output_tokens": None,
     "parallel_tool_calls": True,
     "keep_reasoning_items": True,
@@ -245,6 +249,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
+        "tool_descriptions": "ask for a brief title with each tool call; interactive sessions default to true",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
@@ -259,7 +264,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
-        "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
+        "status_line": "send a one-line status (turn, context size, tokens, cost, elapsed) between model calls",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
         "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally "
@@ -281,7 +286,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root", python_repl: str = "off", *, interactive: bool = True) -> list[dict[str, Any]]:
+
+def tool_specs(user: str = "root", python_repl: str = "off", *,
+               tool_descriptions: bool = False) -> list[dict[str, Any]]:
     """Fresh schemas for the tools available in this session."""
     specs = _tool_specs(user)
     params = specs[0]["parameters"]
@@ -326,8 +333,8 @@ def tool_specs(user: str = "root", python_repl: str = "off", *, interactive: boo
                 "required": ["code", "description"], "additionalProperties": False,
             },
         })
-    if not interactive:
-        # Nobody reads the titles, so the model gets neither the instructions nor an optional field to fill.
+    if not tool_descriptions:
+        # Omit the argument entirely so the model gets neither the instructions nor an optional field to fill.
         for spec in specs:
             params = spec["parameters"]
             del params["properties"]["description"]
@@ -377,11 +384,19 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
-def write_json(path: Path, data: Any) -> bytes:
-    raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+def json_bytes(data: Any) -> bytes:
+    return (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def write_bytes(path: Path, raw: bytes) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_bytes(raw)
     _osutil.replace(tmp, path)
+
+
+def write_json(path: Path, data: Any) -> bytes:
+    raw = json_bytes(data)
+    write_bytes(path, raw)
     return raw
 
 
@@ -392,15 +407,6 @@ def src_hash(src: Path) -> str:
             h.update(str(p.relative_to(src)).encode())
             h.update(p.read_bytes())
     return h.hexdigest()
-
-
-def image_part(data: bytes) -> dict[str, Any] | None:
-    """An input_image part for *data*, or None when it is not a png/jpeg/gif/webp image."""
-    mime = image_mime(data)
-    if not mime:
-        return None
-    return {"type": "input_image", "image_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
-            "detail": "auto"}
 
 
 REQUIRED_ARGS = {"bash": ("command",), "python": ("code",)}
@@ -485,29 +491,6 @@ def image_payload(part: dict[str, Any]) -> str:
         return str(src.get("data") or src.get("url") or "")
     url = part.get("image_url")
     return str((url.get("url") if isinstance(url, dict) else url) or "")
-
-
-def image_size(payload: str) -> dict[str, int]:
-    """{"kb": size, "w": width, "h": height} of a base64 image (width and height when the header gives them)."""
-    b64 = payload.split("base64,", 1)[1] if payload.startswith("data:") else payload
-    out = {"kb": len(b64) * 3 // 4 // 1024}
-    try:
-        head = base64.b64decode(b64[:87_384] + "=" * (-len(b64[:87_384]) % 4))
-    except ValueError:
-        return out
-    if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
-        out["w"], out["h"] = int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
-    elif head[:6] in (b"GIF87a", b"GIF89a"):
-        out["w"], out["h"] = int.from_bytes(head[6:8], "little"), int.from_bytes(head[8:10], "little")
-    elif head[:3] == b"\xff\xd8\xff":
-        i = 2
-        while i + 9 < len(head) and head[i] == 0xFF:
-            marker, length = head[i + 1], int.from_bytes(head[i + 2:i + 4], "big")
-            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-                out["h"], out["w"] = int.from_bytes(head[i + 5:i + 7], "big"), int.from_bytes(head[i + 7:i + 9], "big")
-                break
-            i += 2 + length
-    return out
 
 
 def _edit_tokens(value: Any, out: list[tuple[str, str]]) -> None:
@@ -890,7 +873,8 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        specs = tool_specs(self.user, self.cfg.get("python_repl", "off"), interactive=self._interactive)
+        specs = tool_specs(self.user, self.cfg.get("python_repl", "off"),
+                           tool_descriptions=self.cfg.get("tool_descriptions") is True)
         if self._user_input_enabled:
             specs.append(self.user_input.spec)
         return specs
@@ -1051,11 +1035,22 @@ class Agent:
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
+        if "tool_descriptions" in data and type(data["tool_descriptions"]) is not bool:
+            # On first load, discarding the whole config would lose the saved endpoint and project trust decision.
+            self.log("tool_descriptions must be true or false; keeping the previous value (off on first load)")
+            data["tool_descriptions"] = self.cfg["tool_descriptions"]
         if data.get("python_repl", "off") not in ("off", "stateful", "stateless"):
             self.log("python_repl must be off, stateful or stateless; Python tool disabled")
             data["python_repl"] = "off"
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
+        # Interactive sessions predating the switch always requested descriptions. Bare runs have no session.json.
+        if "tool_descriptions" not in data and (self.h / "session.json").is_file():
+            try:
+                info = read_json(self.h / "session.json", {})
+            except (OSError, ValueError):
+                info = {}
+            cfg["tool_descriptions"] = isinstance(info, dict) and info.get("interactive") is True
         if not data.get("api_key_env"):
             # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
             cfg["api_key_env"] = None
@@ -1068,12 +1063,15 @@ class Agent:
         except FileNotFoundError:
             raw = b"You are a coding agent.\n"
             p.write_bytes(raw)
-        # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
-        # the API whose format transcript.json is in.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
-                       .replace("{image_part}", self.provider.image_part))
+        python_repl = self.cfg.get("python_repl", "off")
+        trim_start, trim_end = _context_edit.example_frame(python_repl)
+        # The transcript uses the active API's native format, which can change during a session.
+        self.prompt = (raw.decode("utf-8").replace("{transcript_schema}", self.provider.transcript_schema)
+                       .replace("{image_part}", self.provider.image_part)
+                       .replace("{trim_start}", trim_start).replace("{trim_end}", trim_end)
+                       .replace("{transcript_path}", str(self.h / "transcript.json")))
         tools = ["bash"]
-        if self.cfg.get("python_repl") in ("stateful", "stateless"):
+        if python_repl in ("stateful", "stateless"):
             tools.append("python")
         if self._user_input_enabled:
             tools.append("request_user_input")
@@ -1094,11 +1092,12 @@ class Agent:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
         self.items = items
+        self.meta.pop("pending_status_line", None)
         self.cfg.update(model=model, provider=provider, **settings)
         if hasattr(self.provider, "close"):
             self.provider.close()
         self.provider = _providers.get(provider)
-        self.load_prompt()                               # the image note names the new format
+        self.load_prompt()
         self.request_ends = []
         self._last_wire, self._keepalive_off = None, False
         self.edited_pending = False
@@ -1162,7 +1161,7 @@ class Agent:
         return ("the model's safety classifier declined this turn" + (f" ({category})" if category else "")
                 + "; nothing from that response was kept or run")
 
-    def save_transcript(self, good: bool = True) -> None:
+    def save_transcript(self, good: bool = True, *, with_meta: bool = False) -> None:
         if hasattr(self, "provider"):
             self.items = _images.capture(self)
         self.meta["transcript_edit_pending"] = self.edited_pending
@@ -1173,11 +1172,18 @@ class Agent:
         if not self.edited_pending:
             self.meta.pop("pending_compaction_items", None)
         self.meta["transcript_edit_tokens"] = self.context_est if self.edited_pending else None
-        raw = write_json(self.h / "transcript.json", {"items": self.items})
+        raw = json_bytes({"items": self.items})
+        digest = sha(raw)
+        if with_meta:
+            # A continuation's status (or its removal on handoff) belongs to this exact transcript.
+            self._stage_meta(digest)
+        write_bytes(self.h / "transcript.json", raw)
         self.saved_bytes = len(raw)
-        self.transcript_sha = sha(raw)
+        self.transcript_sha = digest
         self.saved_len = len(self.items)
-        self.meta["transcript_sha"] = self.transcript_sha
+        self.meta["transcript_sha"] = digest
+        if with_meta:
+            self._publish_meta()
         # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good and not self.edited_pending:
             shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
@@ -1189,9 +1195,22 @@ class Agent:
         added = self._edit_tail if boundary is None else self.items[boundary:]
         return json.loads(_osutil.read_text(last_good))["items"] + added
 
+    def _checkpoint_accepted_edit(self) -> None:
+        """The API accepted an edited transcript: a later edit, even in this response, goes back to it."""
+        # transcript.json may already hold a newer edit. Input that isn't saved yet belongs to that edit's tail.
+        write_json(self.state_dir / "transcript.last_good.json", {"items": self.items[:self.saved_len]})
+        self.edited_pending = False
+        # After a crash the edit still counts as pending. The checkpoint already has the input saved with it.
+        self._edit_tail.clear()
+        self.meta.pop("transcript_edit_tail", None)
+        if "pending_compaction_items" in self.meta:
+            self.meta["pending_compaction_items"] = self.saved_len
+        self.save_meta()
+
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
-        """Adopt an edited transcript.json and keep the current turn's unsaved output. An append-only image edit
-        follows that output so it preserves the conversation prefix of reasoning already generated."""
+        """Adopt an edited transcript.json and keep the current turn's unsaved output, except calls retired by
+        context.save(). An append-only image edit follows that output so it preserves the conversation prefix of
+        reasoning already generated."""
         p = self.h / "transcript.json"
         try:
             raw = p.read_bytes()
@@ -1202,20 +1221,30 @@ class Agent:
         tail = self.items[self.saved_len:]
         try:
             items = self._transcript_items(raw)
+            views = []
+            staged = json.loads(raw) if when == "mid-turn" else None
+            if isinstance(staged, dict):
+                if staged.get("_context_editors"):
+                    tail = _context_edit.rewrite(tail, {}, set(staged["_context_editors"]))
+                for part in staged.get("_context_views", []):
+                    label = _context_edit.image_label(part["_context_image"])
+                    views.append(self.provider.user([{"type": "input_text", "text": label}, part]))
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
             self.transcript_sha = sha(raw)
             return
         before, bytes_before = self.saved_len, self.saved_bytes
         old = self.items[:before]
-        viewed = viewed_images(old, items) if when != "between turns" else None
         extra = items[before:]
         append_view = (when == "mid-turn" and bool(extra) and items[:before] == old
                        and all(_image_message(item) for item in extra))
-        self.trace.edit(self.meta["turn"], when, old, items)
+        # Keep all parallel results together before showing any of their images. The edit accounting
+        # compares only the saved history, excluding this turn's calls and results as for direct edits.
+        edited = items + views
+        self.trace.edit(self.meta["turn"], when, old, edited)
         if not self.edited_pending:
             self._edit_tail = tail
-        self.items = self.items + extra if append_view else items + tail
+        self.items = (old + tail + extra if append_view else items + tail) + views
         self.transcript_sha = sha(raw)
         if not append_view:
             # What the file now holds, so that a second edit before the next save takes only the items added after it.
@@ -1228,16 +1257,22 @@ class Agent:
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
-        t1, i0, i1 = estimate_tokens(t0, old, items)
+        t1, i0, i1 = estimate_tokens(t0, old, edited)
         self.context_est = t1
+        # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
+        if views and old == items:
+            # Explicit views may repeat identical bytes or have more than VIEW_LABEL_CHARS of captions.
+            viewed = [image_size(image_payload(v["content"][-1])) for v in views]
+        else:
+            viewed = viewed_images(old, edited) if when != "between turns" else None
         if not viewed:
             # Compare with the last request, not the previous edit: a second edit can undo a trim.
             trimmed = t1 is not None and t1 < self.meta["last_context_tokens"]
             self.trim_model = self.cfg.get("model") if trimmed else None
-        self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
+        self.journal("transcript_edit", when=when, items_before=before, items_after=len(edited), tail=len(tail),
                      bytes_before=bytes_before, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
                      images_before=i0, images_after=i1, viewed=viewed)
-        self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=bytes_before,
+        self.observe("transcript_edit", when=when, before=before, after=len(edited), bytes_before=bytes_before,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed)
 
@@ -1245,7 +1280,7 @@ class Agent:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
-        disk = read_json(self.state_dir / "meta.json", None)
+        disk = self._read_meta()
         if not isinstance(disk, dict):
             return False
         # A billed summary can fail validation without changing a byte of the transcript. Don't reload
@@ -1257,7 +1292,13 @@ class Agent:
                 if key in disk:
                     self.meta[key] = disk[key]
         theirs = disk.get("transcript_sha")
-        if not theirs or theirs == self.transcript_sha:
+        if not theirs:
+            return False
+        if theirs == self.transcript_sha:
+            # A rewind in another window can restore the same prefix but retire its pending status.
+            self.meta.pop("pending_status_line", None)
+            if "pending_status_line" in disk:
+                self.meta["pending_status_line"] = disk["pending_status_line"]
             return False
         try:
             if sha((self.h / "transcript.json").read_bytes()) != theirs:
@@ -1267,9 +1308,27 @@ class Agent:
         self.load_state()
         return True
 
-    def save_meta(self) -> None:
+    def _stage_meta(self, digest: str) -> None:
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
-        write_json(self.state_dir / "meta.json", self.meta)
+        write_json(self.state_dir / "meta.next.json", {**self.meta, "transcript_sha": digest})
+
+    def _publish_meta(self) -> None:
+        _osutil.replace(self.state_dir / "meta.next.json", self.state_dir / "meta.json")
+
+    def save_meta(self) -> None:
+        self._stage_meta(self.meta["transcript_sha"])
+        self._publish_meta()
+
+    def _read_meta(self) -> dict[str, Any] | None:
+        # If a process died between the two renames, the transcript decides which generation won.
+        staged = read_json(self.state_dir / "meta.next.json", None)
+        if isinstance(staged, dict) and staged.get("transcript_sha"):
+            try:
+                if sha((self.h / "transcript.json").read_bytes()) == staged["transcript_sha"]:
+                    return staged
+            except FileNotFoundError:
+                pass
+        return read_json(self.state_dir / "meta.json", None)
 
     @staticmethod
     def _transcript_items(raw: bytes) -> list[dict[str, Any]]:
@@ -1301,10 +1360,11 @@ class Agent:
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
         self.close_python()
-        meta = read_json(self.state_dir / "meta.json", None)
+        meta = self._read_meta()
         if not isinstance(meta, dict):
             meta = {}
         self.meta.pop("pending_compaction_items", None)
+        self.meta.pop("pending_status_line", None)
         self.meta.update(meta)
         if type(meta.get("turn")) is not int or meta["turn"] < 0:
             self.meta["turn"] = self._recover_turn()
@@ -1473,6 +1533,8 @@ class Agent:
         status = exc.status
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
+        if exc.code == "invalid_prompt":
+            return f"{host} rejected the prompt (invalid_prompt): {detail}"
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:
@@ -1771,7 +1833,8 @@ class Agent:
                             "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens",
                             "response_format", "text"):
                     extra.pop(key, None)
-                request.cfg = {**original_cfg, "mid_turn_steering": "off", "request_extra": extra}
+                request.cfg = {**original_cfg, "mid_turn_steering": "off", "status_line": False,
+                               "request_extra": extra}
                 if self.provider.name != _providers.COPILOT:
                     request.cfg["max_output_tokens"] = cap
                 if not manual:
@@ -1852,6 +1915,9 @@ class Agent:
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
+    def tool_ref(self, k: int) -> str:
+        return f"{self.meta['turn']}.{k}"
+
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
@@ -1884,7 +1950,8 @@ class Agent:
         self.meta["python_state"] = persistent
         try:
             try:
-                result = worker.execute(args["code"], outfile, timeout, final=not persistent)
+                result = worker.execute(args["code"], outfile, timeout, final=not persistent,
+                                        ref=env["FREEHAND_TOOL_REF"])
             finally:
                 with self._cancel_lock:
                     self._proc = None
@@ -1955,7 +2022,9 @@ class Agent:
         Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
         env = _shellenv.filter_env(dict(os.environ), self.cfg.get("shell_environment_policy"))
-        env["FREEHAND_SESSION"] = str(self.h)
+        env["FREEHAND_SESSION"] = str(self.h.absolute())
+        env["FREEHAND_CONTEXT"] = str(RUNTIME_DIR / "context_edit.py")
+        env["FREEHAND_TOOL_REF"] = self.tool_ref(k)
         # Existing command policy hooks see the equivalent invocation, never a shell interpolation of the code.
         cmd = shlex.join(["python3", "-c", args["code"]]) if name == "python" else str(args.get("command") or "")
         if self.pre_bash_hook:
@@ -2334,6 +2403,10 @@ class Agent:
             try:
                 resp = self.call_model()
             except ModelError as exc:
+                if exc.code == "invalid_prompt":
+                    # Even a help URL mentioning "reasoning" can trigger HTTP 400 history repair below.
+                    self.observe("invalid_prompt")
+                    return "error", self.failure_text(exc)
                 if persistent and exc.code == "reasoning_deadline_exceeded":
                     return "error", DEADLINE_EXPIRED
                 if (persistent and exc.status in (200, 400, 422)
@@ -2425,8 +2498,8 @@ class Agent:
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
             self.meta.pop("rejected_compaction", None)
-            self.edited_pending = False      # the API accepted what we sent
-            self._edit_tail.clear()
+            if self.edited_pending:
+                self._checkpoint_accepted_edit()
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
             self.account(resp)
@@ -2435,6 +2508,7 @@ class Agent:
                 self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             refused = self.handle_refusal(resp)
             if refused:
+                m.pop("pending_status_line", None)
                 self.save_transcript()
                 self.save_meta()
                 return "stopped_refusal", refused
@@ -2452,7 +2526,9 @@ class Agent:
                 deadline = latest_deadline(new_items) or deadline
                 if not deadline:
                     return "error", "No Persistent deadline returned. Check whether this connection supports it."
-            if not calls and not reply.strip() and resp.get("status") != "incomplete":
+            # The output limit can cut off a reply without a tool call. The model still needs another call.
+            finished = not calls and resp.get("status") != "incomplete"
+            if finished and not reply.strip():
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
@@ -2474,6 +2550,7 @@ class Agent:
                 self._sleep(RETRY_DELAY_S)
                 continue
             empty_replies = 0
+            m.pop("pending_status_line", None)
             if progress is not None:
                 progress.observe(reply)
             response_start = len(self.items)
@@ -2519,26 +2596,32 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
+                tagged = result
+                if name in ("bash", "python") and not disabled:
+                    tagged += f"\n[tool {self.tool_ref(k)}]"
+                self.items.append(self.provider.tool_result(call.get("call_id"), tagged))
                 self.observe("tool_end", name=label, args=shown_args, result=result)
             # The next disposable session imports the new tool output too. Keep this estimate out of billing.
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
-            self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
+            self.load_transcript_if_edited(when="mid-turn")
             if prune is not None:
                 new_ids = {
                     it["id"] for it in new_items
                     if isinstance(it, dict) and it.get("type") == "reasoning" and isinstance(it.get("id"), str)
                 }
                 prune(self.items, transformations, new_ids)
-            self.flush_notes()                                 # so transcript.json is exactly what the next call sends
-            if self.cfg.get("status_line", True):
-                self.append_note(self.status_line())
-            self.save_transcript()
-            self.save_meta()
-            self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
-            # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
-            if not calls and resp.get("status") != "incomplete":
+            self.flush_notes()
+            status = self.status_line()
+            if not finished and self.cfg.get("status_line", True):
+                if self.provider.name == _providers.RESPONSES:
+                    # Keep the next request's reading across restarts without growing the editable history.
+                    m["pending_status_line"] = status
+                else:
+                    self.append_note(status)
+            self.save_transcript(with_meta=True)
+            self.log(status[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
+            if finished:
                 return ("replied" if interactive else "done"), reply
 
 

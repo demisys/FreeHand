@@ -68,6 +68,31 @@ def test_a_session_open_in_two_processes_takes_up_the_others_turns_and_counts(tm
     assert users == ["hello", "Remember the word BANANA.", "Which word?", "And now?"]
 
 
+def test_rewind_in_another_window_clears_status_even_with_the_same_transcript(tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="true")], [say("finished")], [say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url, max_turns=1)
+        mod = load_runtime(h)
+        web, term = mod.Agent(h), mod.Agent(h)
+        web.start()
+        assert web.submit("start")[0] == "stopped_max_turns"
+        assert term.start()
+        prefix = term.items.copy()
+        record = session.message_checkpoint(term, "continue")
+        assert term.submit("continue") == ("replied", "finished")
+        with term.between_turns():
+            session.rewind_conversation(term, record, prefix, users=1)
+        assert term.transcript_sha == web.transcript_sha
+        assert web.submit("instead") == ("replied", "ok")
+    finally:
+        srv.close()
+    status, = developer_texts(srv.requests[1]["input"])
+    assert status.startswith("[harness] turn 1 |")
+    sent = srv.requests[2]["input"]
+    assert [i["content"][0]["text"] for i in sent if i.get("role") == "user"] == ["start", "instead"]
+    assert not developer_texts(sent)
+
+
 @pytest.mark.parametrize("interface", ["terminal", "web"])
 def test_resume_with_only_shared_output_still_sends_first_question_context(tmp_path, interface):
     cwd = tmp_path / "project"
@@ -250,6 +275,21 @@ def test_bash_tool_names_the_real_account(tmp_path):
 
 
 # ---- sessions --------------------------------------------------------------------------------------------------------- #
+def test_new_keeps_the_current_session_when_defaults_break_and_retries_after_repair(tmp_path):
+    settings = {"api_base": "http://127.0.0.1:1", "model": "offline"}
+    session.write_settings(settings)
+    original = session.create(tmp_path, interactive=True)
+    app = ui.Interactive(original, tmp_path)
+    session.write_settings({**settings, "tool_descriptions": "false"})
+    app.handle("/new")
+    assert app.dir == original and app.agent.cfg["api_base"] == settings["api_base"]
+    assert list(session.sessions_dir().iterdir()) == [original]
+    session.write_settings({**settings, "tool_descriptions": False})
+    app.handle("/new")
+    assert app.dir != original and app.agent.cfg["api_base"] == settings["api_base"]
+    assert app.agent.cfg["tool_descriptions"] is False
+
+
 def test_interactive_session_layout_and_user_settings(tmp_path):
     session.save_setting("model", "gpt-6.1-sol")
     session.save_setting("reasoning_effort", "medium")
@@ -476,6 +516,7 @@ def test_print_mode_writes_the_summary_to_stdout(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert captured.out == "said hi\n" and " ├─ $ echo hi" in captured.err
     assert srv.requests[0]["model"] == "test-model"
+    assert "description" not in srv.requests[0]["tools"][0]["parameters"]["properties"]
     assert srv.requests[0]["input"][0]["content"][0]["text"].endswith("</context>\n\nsay hi\n")
 
 

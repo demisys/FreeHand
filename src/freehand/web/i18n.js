@@ -461,6 +461,15 @@
     "Apply progress updates to": "进度汇报应用于",
     "Brief updates before tools, at key findings and when work goes quiet. On by default.":
       "在调用工具前、有重要发现或持续未汇报时简短更新。默认开启。",
+    "Tool descriptions": "工具说明", "Tool descriptions saved": "工具说明设置已保存",
+    "Apply tool descriptions to": "工具说明应用于",
+    "The model describes each tool call using extra output tokens. On by default.":
+      "模型会简要说明每次工具调用的用途，消耗额外的输出 tokens。默认开启。",
+    ["Restart the local service to use tool descriptions. Reloading the window only refreshes "
+      + "the interface."]: "重启本地服务后即可使用工具说明，仅重新加载窗口不会更新后端服务。",
+    ["Restart the local service to use tool descriptions. Reloading the window only refreshes "
+      + "the interface. Stop and restart freehand web, then reopen its address."]:
+      "重启本地服务后即可使用工具说明。请停止并重新启动 freehand web，然后打开新的地址；仅刷新页面不会更新后端。",
     "Asked": "已提问", "Answered": "已回答", "Sent to the conversation": "已发送至对话",
     "Asked 1 question": "问了 1 个问题", "Waiting": "等待回答", "Skipped": "已跳过", "stopped": "已停止",
     "no result": "没有结果",

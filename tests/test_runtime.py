@@ -65,9 +65,9 @@ def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     assert ("reasoning", None) in kinds and ("function_call", None) in kinds and ("function_call_output", None) in kinds
     out = next(i for i in items if i.get("type") == "function_call_output")
     assert "hello" in out["output"] and "[exit 0" in out["output"]
-    status = [t for t in developer_texts(items) if "[harness] turn 1" in t]
-    assert status and "context 1,000 tokens" in status[0] and "$0.0" in status[0]
     req2 = srv.requests[1]
+    status, = developer_texts(req2["input"])
+    assert status.startswith("[harness] turn 1 | context 1,000 tokens") and "$0.0" in status
     assert any(i.get("type") == "reasoning" and i.get("encrypted_content") == "enc0" for i in req2["input"])
     assert not [i for i in req2["input"] if "id" in i]                       # output items go back without their IDs
     assert [i for i in transcript(h) if i.get("type") == "reasoning" and i.get("id")]   # the transcript keeps them
@@ -78,6 +78,87 @@ def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     assert m["finish_summary"] == "hello.txt written" and (h / "log" / "result.md").exists()
     assert m["version"] == freehand.__version__ and m["cost_known"] is True
     assert m["cost_usd"] == pytest.approx(2 * ((100 * 1e-5 + 900 * 1e-6) + 50 * 5e-5) + 1e-5, rel=0.05)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_responses_status_is_only_in_continuation_requests(tmp_path, enabled):
+    srv = FakeResponses([[call("bash", 1, command="echo first")], [call("bash", 2, command="echo second")],
+                         [say("done")], [call("bash", 3, command="echo third")], [say("next answer")]])
+    try:
+        h = make_session(tmp_path, srv.url, status_line=enabled)
+        mod = load_runtime(h)
+        a = mod.Agent(h)
+        a.start()
+        legacy = a.provider.note("[harness] turn 9 | context 1,000 tokens | from an older session")
+        a.items.append(legacy)
+        assert a.submit("do both") == ("replied", "done")
+        resumed = mod.Agent(h)
+        assert resumed.start()
+        assert resumed.submit("new question") == ("replied", "next answer")
+    finally:
+        srv.close()
+    inputs = [r["input"] for r in srv.requests]
+    prefix = [legacy]
+    # Turns 1, 2 and 4 called a tool. Turn 3 handed back to the person before the restart.
+    for turn, items in enumerate(inputs):
+        assert items[:len(prefix)] == prefix
+        notes = developer_texts(items[1:])
+        if enabled and turn in (1, 2, 4):
+            assert len(notes) == 1 and notes[0].startswith(f"[harness] turn {turn} |")
+            assert developer_texts(items[-1:]) == notes
+            prefix = items[:-1]
+        else:
+            assert not notes
+            prefix = items
+    assert [i["encrypted_content"] for i in inputs[2] if i["type"] == "reasoning"] == ["enc0", "enc1"]
+    assert [i["call_id"] for i in inputs[2] if i["type"] == "function_call_output"] == ["call_bash_1", "call_bash_2"]
+    assert [i["content"][0]["text"] for i in prefix if i.get("role") == "user"] == ["do both", "new question"]
+    assert developer_texts(transcript(h)) == developer_texts([legacy])
+    assert meta(h)["transcript_edits"] == 0
+
+
+@pytest.mark.parametrize("stop", ["before_replace", "after_tool", "after_answer"])
+def test_resumed_status_matches_the_last_published_transcript(tmp_path, monkeypatch, stop):
+    second = say("finished") if stop == "after_answer" else call("bash", 2, command="echo second")
+    srv = FakeResponses([[call("bash", 1, command="echo first")], [second], [say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        replace = mod.os.replace
+
+        def interrupt_write(src, dst):
+            if dst == h / "transcript.json" and agent.meta["turn"] == 2:
+                if stop != "before_replace":
+                    replace(src, dst)
+                # Simulate process death without giving the loop a chance to tidy up or save metadata.
+                raise SystemExit("abrupt stop")
+            replace(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mod.os, "replace", interrupt_write)
+            with pytest.raises(SystemExit, match="abrupt stop"):
+                agent.run()
+        resumed = mod.Agent(h)
+        if stop == "after_answer":
+            assert resumed.start()
+            assert resumed.submit("new question") == ("replied", "ok")
+        else:
+            assert resumed.run() == 0
+    finally:
+        srv.close()
+    sent = srv.requests[2]["input"]
+    results = [i["call_id"] for i in sent if i["type"] == "function_call_output"]
+    assert results == (["call_bash_1", "call_bash_2"] if stop == "after_tool" else ["call_bash_1"])
+    if stop == "after_answer":
+        assert any(i.get("role") == "assistant" and i["content"][0]["text"] == "finished" for i in sent)
+        assert not developer_texts(sent)
+    else:
+        status, = developer_texts(sent)
+        assert status.startswith(f"[harness] turn {len(results)} |")
+    assert not developer_texts(transcript(h))
+    state = meta(h)
+    assert state["turn"] == state["model_calls"] == (2 if stop == "before_replace" else 3)
 
 
 def test_max_turns_limits_each_headless_run_after_resume(tmp_path):
@@ -98,7 +179,10 @@ def test_max_turns_limits_each_headless_run_after_resume(tmp_path):
     m = meta(h)
     assert m["status"] == "done" and m["finish_summary"] == "done"
     assert m["turn"] == m["model_calls"] == len(srv.requests) == 5
-    assert any("[harness] turn 5" in text for text in developer_texts(transcript(h)))
+    for turn, request in enumerate(srv.requests[1:], 1):
+        status, = developer_texts(request["input"])
+        assert status.startswith(f"[harness] turn {turn} |")
+    assert not developer_texts(transcript(h))
     assert (h / "log" / "outputs" / "t004_c1.txt").exists()
 
 
@@ -156,24 +240,47 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
     sent = srv.requests[0]["instructions"]
     assert "{transcript_path}" not in sent and "{image_part}" not in sent
     assert f"Your editable context is stored in {h / 'transcript.json'}." in sent
+    assert '`{"items": [...]}` in conversation order' in sent
+    assert "{transcript_schema}" not in sent
+    assert "function_call_output (output). Calls and results share call_id." in sent
     assert "Write code for readability and maintainability." in sent
     assert "Make side effects clear at the call site." in sent
     assert "readers who haven't seen the plan" in sent
     assert "review your changes as a whole" in sent
     assert "misleading or outdated names" in sent
-    assert "Keep final answers concise and self-contained." in sent
-    assert "Preserve useful visual comparisons." in " ".join(sent.split())
-    assert "<details>" not in sent
+    assert "remnants of earlier approaches." in sent
+    assert "verify the result" not in sent
     assert "Manage your context as a working document." in sent
     assert "Keep tool calls and results paired." in sent
-    assert "Preserve the facts, constraints, decisions and source excerpts you expect to need again." in sent
+    unwrapped = " ".join(sent.split())
+    assert "consider all remaining work, not just your next few actions" in unwrapped
+    assert "Preserve source code, tests and diffs verbatim, including file paths and line numbers" in unwrapped
+    assert "while you still expect to edit, compare or review them" in unwrapped
+    assert "Leave useful tool results intact or extract the relevant sections verbatim" in unwrapped
+    assert "summarize the changes, decisions and verification results" in unwrapped
+    assert "discard the source material you no longer need" in unwrapped
+    assert "Avoid discarding information only to retrieve it again." in unwrapped
+    assert "[tool 35.1]" in sent and 'context.output("35.1")' in sent
+    assert "Start each trim with `context.beginTrim()`" in sent
+    assert "one bash call" in sent and "Python tool" not in sent and "```python" not in sent
+    assert """```bash
+python3 "$FREEHAND_CONTEXT" <<'PY'
+context.beginTrim()
+context.remove("12.1", "12.2")""" in sent
+    assert 'context.replace(["13.1", "14.1"]' in sent
+    assert 'source = context.output("15.1").splitlines(keepends=True)' in sent
+    assert r'context.replace("15.1", "parser.py:41-60\n" + "".join(source[40:60]))' in sent
+    assert "context.save()\nPY\n```" in sent
+    assert "context.cancel()" in sent
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
-    assert "If tracking a plan in context, prefer appending progress updates" in sent
-    assert (f"To view an image, add it as an input_image part to {h / 'transcript.json'}; "
-            "you will see it on the next turn.") in sent
+    assert "If tracking a plan in context" not in sent
+    assert 'context.view("before.png", "after.png")' in sent
+    assert "an input_image part on the next turn" in unwrapped and "context.images()" in sent
+    assert 'context.remove("35.1.2")' in sent and 'keep_images=["35.1.2"]' in sent
     assert "Tool: bash." in sent and not re.search(r"\bfinish\b", sent)
     assert "When the task is done, reply without calling a tool" in sent
+    assert sent.rstrip().endswith("say what was produced and where.")
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
     assert "setsid" not in json.dumps(srv.requests[0]["tools"])     # not on macOS; nohup is everywhere
 
@@ -236,7 +343,7 @@ def test_unknown_model_shows_no_cost_and_known_model_uses_builtin_price(tmp_path
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
-    status = [t for t in developer_texts(transcript(h)) if "[harness] turn 1" in t][0]
+    status, = developer_texts(srv.requests[1]["input"])
     assert "$" not in status and meta(h)["cost_known"] is False and meta(h)["cost_usd"] == 0
 
     srv = FakeResponses(script)
@@ -252,7 +359,7 @@ def test_unknown_model_shows_no_cost_and_known_model_uses_builtin_price(tmp_path
 def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_path):
     def compact_and_try_self_edit(body):
         # Keep the complete first stage; replace only the second stage with a summary.
-        keep = len(srv.requests[1]["input"])
+        keep = len(srv.requests[1]["input"]) - 1  # the trailing status is not in transcript.json
         command = "\n".join([
             "python3 - <<'PY'",
             "import json, os",
@@ -288,7 +395,7 @@ def test_context_suffix_edit_preserves_prefix_without_reloading_framework(tmp_pa
 
     assert result.returncode == 0, result.stderr
     assert len(srv.requests) == 4
-    prefix = srv.requests[1]["input"]
+    prefix = srv.requests[1]["input"][:-1]
     sent = srv.requests[3]["input"]
     assert sent[:len(prefix)] == prefix
     assert sent[len(prefix)]["content"][0]["text"] == "Stage two complete; hello.txt verified."
@@ -565,8 +672,9 @@ def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
-    inputs = [request["input"] for request in srv.requests]
-    assert len(inputs) == 3
+    first, *later = [request["input"] for request in srv.requests]
+    assert len(later) == 2
+    inputs = [first, *(sent[:-1] for sent in later)]        # the status line at the end is not kept
     images = []
     for i, (previous, sent) in enumerate(zip(inputs, inputs[1:])):
         assert sent[:len(previous)] == previous
@@ -580,7 +688,8 @@ def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):
     assert meta(h)["transcript_edits"] == 2 and meta(h)["status"] == "done"
     edits = [json.loads(ln) for ln in (h / "log" / "journal.jsonl").read_text().splitlines() if '"transcript_edit"' in ln]
     assert [e["viewed"] for e in edits] == [[{"kb": 0, "w": 0, "h": 0}], None]
-    assert not any("after trim:" in t for t in developer_texts(transcript(h)))
+    status, = developer_texts(srv.requests[2]["input"][-1:])
+    assert status.startswith("[harness] turn 2 |") and "after trim:" not in status
 
 
 def test_the_first_request_after_a_trim_reports_even_net_growth_once(tmp_path):
@@ -596,7 +705,7 @@ def test_the_first_request_after_a_trim_reports_even_net_growth_once(tmp_path):
         "PY",
     ])
     srv = FakeResponses([[call("bash", 1, command="python3 -c \"print('x' * 4000)\"")], [call("bash", 2, command=trim)],
-                         [call("bash", 3, command="true")], [say("ok")]])
+                         [call("bash", 3, command="true")], [call("bash", 4, command="true")], [say("ok")]])
     try:
         h = make_session(tmp_path, srv.url)
         assert load_runtime(h).Agent(h).run() == 0
@@ -604,7 +713,7 @@ def test_the_first_request_after_a_trim_reports_even_net_growth_once(tmp_path):
         srv.close()
     assert meta(h)["transcript_edits"] == 1
     # The fake's input grows by one token per call even though the edit cut a long tool result.
-    reports = [t for t in developer_texts(transcript(h)) if "after trim:" in t]
+    reports = [t for r in srv.requests for t in developer_texts(r["input"]) if "after trim:" in t]
     assert len(reports) == 1 and reports[0].startswith("[harness] turn 3 ")
     assert reports[0].endswith("min elapsed | after trim: context +1 net; 102 uncached this call")
     assert reports[0] in developer_texts(srv.requests[3]["input"])
@@ -796,6 +905,7 @@ def test_a_reply_without_a_tool_call_ends_a_headless_run(tmp_path):
         srv.close()
     m = meta(h)
     assert m["status"] == "done" and m["finish_summary"] == "all done" and len(srv.requests) == 2
+    assert "pending_status_line" not in m
 
 
 def test_a_reply_cut_off_by_the_output_limit_does_not_end_the_run(tmp_path):
@@ -808,9 +918,9 @@ def test_a_reply_cut_off_by_the_output_limit_does_not_end_the_run(tmp_path):
             pass
 
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             status, text = answers[len(hits)]
-            hits.append(text)
+            hits.append(body["input"])
             reply(self, 200, {"id": f"r{len(hits)}", "status": status, "model": "fake", "output": [say(text)],
                               "incomplete_details": {"reason": "max_output_tokens"} if status == "incomplete" else None,
                               "usage": {"input_tokens": 10, "output_tokens": 1}})
@@ -823,7 +933,8 @@ def test_a_reply_cut_off_by_the_output_limit_does_not_end_the_run(tmp_path):
         server.shutdown()
         server.server_close()
     m = meta(h)
-    assert hits == ["half a", "whole answer"] and m["status"] == "done" and m["finish_summary"] == "whole answer"
+    assert len(hits) == 2 and m["status"] == "done" and m["finish_summary"] == "whole answer"
+    assert any(t.startswith("[harness] turn 1 |") for t in developer_texts(hits[1]))
 
 
 def test_view_image_is_no_longer_a_tool(tmp_path):

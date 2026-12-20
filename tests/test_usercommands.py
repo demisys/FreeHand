@@ -1,8 +1,8 @@
 """Slash commands that are messages: the person's own, the project's (when trusted), skills, /init and /review."""
 from __future__ import annotations
 
-import os
 import io
+import os
 
 from rich.console import Console
 

@@ -69,8 +69,8 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. They may wa
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "request_user_input", "next_question", "send_reasoning", "python_repl", "image_max_bytes",
-                 "context_window", "max_output_tokens", "model_options", "service_tier",
+                 "tool_descriptions", "request_user_input", "next_question", "send_reasoning", "python_repl",
+                 "image_max_bytes", "context_window", "max_output_tokens", "model_options", "service_tier",
                  "cache_instructions", "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -200,6 +200,8 @@ def read_settings() -> dict[str, Any]:
     if not isinstance(data, dict):
         raise SettingsError(f"{path} must hold a JSON object ({{...}}), not {type(data).__name__}. Fix it, or move "
                             "the file away to start from the defaults.")
+    if "tool_descriptions" in data and type(data["tool_descriptions"]) is not bool:
+        raise SettingsError(f"{path}: tool_descriptions must be true or false")
     from freehand.runtime.compaction import validate
     try:
         validate(data.get("compaction"))
@@ -751,9 +753,11 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    if settings is None:
+        settings = load_settings()
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
@@ -774,6 +778,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
     config.update({k: v for k, v in settings.items() if k in USER_SETTINGS and (same or k not in PROVIDER_SETTINGS)})
     config.update(route or {})
+    config.setdefault("tool_descriptions", interactive)
     if interactive:
         config.update(max_turns=None, reasoning_summary="auto")   # no turn cap: the person can interrupt any time
         # Someone is watching: tell them what is happening unless they said no. Headless runs keep the runtime's off.
@@ -798,6 +803,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
            orca: bool = False) -> Path:
+    # Previews can fall back to defaults during recovery. A live client must never start on a fallback endpoint.
+    settings = read_settings()
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -812,7 +819,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         # ACP does not advertise which Markdown extensions a client renders.
         prompt += DETAILS_NOTE + ORCA_NOTE
     (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    config = new_config(cwd, interactive=interactive, overrides=overrides, settings=settings)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -1053,6 +1060,7 @@ def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None, users: int
     meta["has_user_turn"] = users > 0
     meta["transcript_edit_pending"] = False
     meta.pop("compaction_usage", None)
+    meta.pop("pending_status_line", None)
     if "python_state" in meta:
         meta["python_state"] = bool(record and record.get("python_state"))
 
@@ -1207,7 +1215,7 @@ def auto_title(d: Path) -> str | None:
         h = Path(td) / "title"
         h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
-                    "progress_updates": False, "python_repl": "off"})
+                    "progress_updates": False, "tool_descriptions": False, "python_repl": "off"})
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8", newline="\n")
         agent = Agent(h)
