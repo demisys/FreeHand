@@ -31,6 +31,10 @@ def example_frame(python_repl: str) -> tuple[str, str]:
             "\n\n```bash\npython3 \"$FREEHAND_CONTEXT\" <<'PY'", "PY\n```")
 
 
+def valid_call_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _parts(item: Item) -> list[Item]:
     if item.get("tool_calls"):
         return item["tool_calls"]
@@ -70,11 +74,11 @@ def _pairs(items: list[Item]) -> Iterator[tuple[str, Item, Item, str]]:
             if kind in RESPONSE_CALLS or kind == "tool_use" or item.get("tool_calls"):
                 key = part.get("call_id" if kind in RESPONSE_CALLS else "id")
                 # A reused ID is only unambiguous after the previous call has been answered.
-                if key:
+                if valid_call_id(key):
                     pending[key] = None if key in pending else part
                 continue
             key, match = _result(part)
-            call = pending.pop(key, None) if key else None
+            call = pending.pop(key, None) if valid_call_id(key) else None
             if call and match:
                 yield match[1], call, part, match.string[:match.start()]
 

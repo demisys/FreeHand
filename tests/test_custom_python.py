@@ -7,7 +7,7 @@ from fake_providers import _Server
 from fake_ws import FakeResponsesWS
 from fakes import FakeResponses, call, custom, make_session, run_runner, say, send_json, stream_events, transcript
 from freehand import control, session
-from freehand.runtime import compaction, providers
+from freehand.runtime import compaction, context_edit, providers
 from freehand.runtime.agent import Agent, tool_specs
 from test_progress_updates import agent
 
@@ -133,9 +133,45 @@ def test_custom_rejects_mismatched_formats_invalid_inputs_and_incomplete_source(
         srv.close()
 
 
+@pytest.mark.parametrize("limit,expected,requests", [(0.004, "stopped_max_cost", 1), (None, "replied", 2)])
+@pytest.mark.parametrize("raw", [True, False])
+def test_invalid_completed_call_counts_against_budget_before_retry(tmp_path, raw, limit, expected, requests):
+    item = custom(1, "print(1)") if raw else call("bash", 1, command="echo one")
+    srv = FakeResponses([[{**item, "call_id": ""}], [say("done")]])
+    a = agent(tmp_path, srv, **(RAW if raw else {}), max_cost_usd=limit, stream=False)
+    a._sleep = lambda seconds: None
+    try:
+        assert a.submit("test")[0] == expected
+        assert len(srv.requests) == a.meta["model_calls"] == requests
+        assert a.meta["input_tokens"] == (1000 if limit else 2001)
+        assert a.meta["output_tokens"] == 50 * requests
+        assert not a.meta.get("tool_calls")
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("transport", ["json", "sse", "websocket"])
+@pytest.mark.parametrize("raw", [True, False])
+def test_responses_refusal_precedes_call_validation(tmp_path, transport, raw):
+    refusal = {**say(""), "content": [{"type": "refusal", "refusal": "Declined."}]}
+    item = custom(1, "print(1)") if raw else call("bash", 1, command="echo one")
+    ws = transport == "websocket"
+    srv = (FakeResponsesWS if ws else FakeResponses)([[refusal, {**item, "call_id": None}], [say("retried")]])
+    a = agent(tmp_path, srv, **(RAW if raw else {}), stream=transport != "json", mid_turn_steering=ws)
+    a.steerable = ws
+    a._sleep = lambda seconds: None
+    try:
+        status, _ = a.submit("test")
+        assert status == "stopped_refusal" and len(srv.creates if ws else srv.requests) == 1
+        assert not any(i.get("type") in providers.RESPONSE_CALLS for i in a.items)
+    finally:
+        srv.close()
+
+
 @pytest.mark.parametrize("ws", [False, True], ids=["sse", "websocket"])
 @pytest.mark.parametrize("fault", ["incomplete-event", "incomplete-item", "different-source", "duplicate-done",
-                                    "conflicting-done", "duplicate-id"])
+                                  "conflicting-done", "duplicate-id", "duplicate-item-id", "terminal-conflict",
+                                  "terminal-refusal", "input-matches", "input-conflict", "input-wrong-id"])
 def test_streamed_custom_source_must_be_complete_and_run_once(tmp_path, monkeypatch, ws, fault):
     code = 'with open("marker", "a") as f: f.write("x")'
     item = custom(1, code)
@@ -143,22 +179,32 @@ def test_streamed_custom_source_must_be_complete_and_run_once(tmp_path, monkeypa
     def events(response):
         for event in stream_events(response):
             if event.get("item") == item:
+                if fault.startswith("input-"):
+                    yield {"type": "response.custom_tool_call_input.done", "output_index": event["output_index"],
+                           "item_id": "other" if fault == "input-wrong-id" else item["id"],
+                           "input": "print(0)" if fault == "input-conflict" else code}
                 if fault == "duplicate-done":
                     yield event
                 if fault == "conflicting-done":
                     yield {**event, "item": {**item, "input": "print(123)"}}
                 if fault == "duplicate-id":
                     yield {**event, "output_index": event["output_index"] + 1, "item": {**item, "id": "ctc_other"}}
+                if fault == "duplicate-item-id":
+                    yield {**event, "output_index": event["output_index"] + 1, "item": {**item, "call_id": "other"}}
             if event["type"] == "response.completed" and item in response["output"]:
                 if fault == "incomplete-event":
                     event["type"] = "response.incomplete"
-                else:
+                elif fault not in ("duplicate-id", "duplicate-item-id"):
                     final = dict(item)
                     if fault == "incomplete-item":
                         final["status"] = "incomplete"
                     if fault == "different-source":
                         final["input"] += " + 1"
                     event["response"]["output"] = [final if i == item else i for i in response["output"]]
+                    if fault == "terminal-conflict":
+                        event["response"]["output"].append({**item, "input": "print(0)"})
+                    if fault == "terminal-refusal":
+                        event["response"]["output"].append({**say(""), "content": [{"type": "refusal"}]})
             yield event
 
     monkeypatch.setattr("fake_ws.stream_events" if ws else "fakes.stream_events", events)
@@ -167,9 +213,13 @@ def test_streamed_custom_source_must_be_complete_and_run_once(tmp_path, monkeypa
     a.steerable = ws
     a._sleep = lambda seconds: None
     try:
-        assert a.submit("test") == ("replied", "done")
+        status, reply = a.submit("test")
+        if fault == "terminal-refusal":
+            assert status == "stopped_refusal" and len(srv.creates if ws else srv.requests) == 1
+        else:
+            assert (status, reply) == ("replied", "done")
         marker = tmp_path / "work/marker"
-        if fault == "duplicate-done":
+        if fault in ("duplicate-done", "input-matches"):
             assert marker.read_text() == "x"
             assert sum(i["type"] == "custom_tool_call" for i in a.items) == 1
         else:
@@ -196,7 +246,8 @@ def test_malformed_custom_identity_is_retried_without_running_or_replaying(tmp_p
         srv.close()
 
 
-def test_old_malformed_custom_pair_does_not_break_resume(tmp_path):
+@pytest.mark.parametrize("use", ["compact", "convert", "trim"])
+def test_old_malformed_custom_pair_does_not_break_resume(tmp_path, use):
     a = Agent(make_session(tmp_path, "http://127.0.0.1:1"))
     a.start()
     a.items = [a.provider.note("before"), {**custom(1, "print(42)"), "call_id": []},
@@ -208,6 +259,16 @@ def test_old_malformed_custom_pair_does_not_break_resume(tmp_path):
     assert resumed.start()
     assert resumed.provider.body(resumed, False)["input"] == [a.items[0], a.items[-1]]
     assert resumed.items == a.items
+    if use == "compact":
+        assert compaction.boundaries(resumed.items + [say("ok")])[-1] == len(resumed.items)
+    elif use == "convert":
+        resumed.switch_api("other", providers.CHAT)
+        assert [i["role"] for i in resumed.items] == ["user", "user"]
+        resumed.switch_api("original", providers.RESPONSES)
+        assert not resumed.provider.open_calls(resumed.items)
+    else:
+        malformed = [{**i, "call_id": [1]} for i in resumed.items[1:3]]
+        assert context_edit.rewrite(malformed, {}, set()) == malformed
 
 
 def test_custom_trim_in_copied_runtime(tmp_path):

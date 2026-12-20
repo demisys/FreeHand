@@ -43,13 +43,13 @@ from typing import Any, Callable, Iterator
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth
     from .calltrace import mark_cache_points
-    from .context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content
+    from .context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content, valid_call_id
     from .images import image_mime
     from .python_repl import python_only
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
-    from context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content  # noqa: E402
+    from context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content, valid_call_id  # noqa: E402
     from images import image_mime  # noqa: E402
     from python_repl import python_only  # noqa: E402
 
@@ -105,42 +105,90 @@ def iter_sse(lines: Any) -> Iterator[tuple[str | None, str]]:
         yield event, "\n".join(data)
 
 
-def _stream_result(kind: str, event: dict[str, Any], items: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
-    """Reconcile the two sources of completed items identically on SSE and WebSocket."""
-    final = dict(event.get("response") or {})
-    if kind == "response.incomplete":
-        final["status"] = "incomplete"
-    if not items:
-        return final
+def refusal_details(response: dict[str, Any]) -> Any:
+    """A refusal is terminal even when another part of the response is unusable."""
+    if response.get("refusal") is not None:
+        return response["refusal"]
+    for item in response.get("output") or []:
+        if isinstance(item, dict) and item.get("type") == "message" and any(
+                isinstance(p, dict) and p.get("type") == "refusal" for p in item.get("content") or []):
+            return {"type": "refusal"}
+    return None
 
-    # Some services omit the final output. If they send both copies of executable source, neither may
-    # contradict the other. Repeated delivery of the same done event is not a second invocation.
-    terminal = final.get("output") or []
-    output: list[dict[str, Any]] = []
-    previous = None
-    for index, item in sorted(items, key=lambda pair: pair[0]):
-        if index == previous and "custom_tool_call" in (item.get("type"), output[-1].get("type")):
-            if item != output[-1]:
-                raise StreamInterrupted("conflicting tool calls at the same output index")
-            continue
-        if terminal and item.get("type") == "custom_tool_call":
-            other = terminal[index] if 0 <= index < len(terminal) else None
-            fields = ("type", "call_id", "name", "input")
-            if not isinstance(other, dict) or any(other.get(k) != item.get(k) for k in fields):
-                raise StreamInterrupted("inconsistent custom tool call in the final response")
-            if other.get("status", "completed") != "completed":
-                item = {**item, "status": "incomplete"}
-        output.append(item)
-        previous = index
-    final["output"] = output
-    return final
+
+class _ResponseStream:
+    """Collect completed items for one Responses reply, shared by SSE and WebSocket."""
+
+    def __init__(self) -> None:
+        self.items: dict[int, dict[str, Any]] = {}
+        self.inputs: list[dict[str, Any]] = []
+        self.conflict = False
+        self.refused = False
+
+    def add(self, kind: str, event: dict[str, Any]) -> None:
+        if kind == "response.custom_tool_call_input.done":
+            self.inputs.append(event)
+        elif kind == "response.output_item.done":
+            item = event.get("item")
+            index = event.get("output_index", len(self.items))
+            if not isinstance(item, dict):
+                self.conflict = True
+                return
+            if refusal_details({"output": [item]}) is not None:
+                self.refused = True
+            if type(index) is not int or index < 0:
+                self.conflict = True
+            elif index in self.items:
+                # An identical redelivery is not another invocation.
+                if item != self.items[index]:
+                    self.conflict = True
+            else:
+                self.items[index] = item
+
+    def finish(self, kind: str, event: dict[str, Any]) -> dict[str, Any]:
+        final = dict(event.get("response") or {})
+        if kind == "response.incomplete":
+            final["status"] = "incomplete"
+        if refusal_details(final) is not None:
+            return final
+        if self.refused:
+            return {**final, "refusal": {"type": "refusal"}, "output": list(self.items.values())}
+
+        # Some services only send the terminal output, others only the done events. When both are
+        # present, a valid Python prefix must never take precedence over conflicting final source.
+        terminal = final.get("output") or []
+        if not self.items:
+            self.items = dict(enumerate(terminal))
+        elif terminal:
+            stated = {i: it for i, it in enumerate(terminal)
+                      if isinstance(it, dict) and it.get("type") == "custom_tool_call"}
+            calls = {i: it for i, it in self.items.items() if it.get("type") == "custom_tool_call"}
+            if stated.keys() != calls.keys():
+                self.conflict = True
+            for i in stated.keys() & calls.keys():
+                call, other = calls[i], stated[i]
+                if any(call.get(k) != other.get(k) for k in ("call_id", "name", "input")):
+                    self.conflict = True
+                if "id" in call and "id" in other and call["id"] != other["id"]:
+                    self.conflict = True
+                if other.get("status", "completed") != "completed":
+                    self.items[i] = {**call, "status": "incomplete"}
+        for done in self.inputs:
+            index = done.get("output_index")
+            item = self.items.get(index) if type(index) is int else None
+            if (not isinstance(item, dict) or item.get("type") != "custom_tool_call"
+                    or done.get("input") != item.get("input") or done.get("item_id") != item.get("id")):
+                self.conflict = True
+        # Keep the usage of a finished but unusable response for the normal bounded empty-reply path.
+        final["output"] = [] if self.conflict else [self.items[i] for i in sorted(self.items)]
+        return final
 
 
 def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
     """Assemble a streamed Responses API call into the response object a non-streamed call returns.
     Output items come from `response.output_item.done` (complete items, including encrypted reasoning); the final
     `response.completed` (or `response.incomplete`) supplies status and usage. Anything else is a failure."""
-    items: list[tuple[int, dict[str, Any]]] = []
+    stream = _ResponseStream()
     for event, data in iter_sse(lines):
         if data.strip() == "[DONE]":
             break
@@ -151,10 +199,9 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
         kind = d.get("type") or event or ""
         if listener:
             listener(kind, d)
-        if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
-            items.append((int(d.get("output_index", len(items))), d["item"]))
-        elif kind in ("response.completed", "response.incomplete"):
-            return _stream_result(kind, d, items)
+        stream.add(kind, d)
+        if kind in ("response.completed", "response.incomplete"):
+            return stream.finish(kind, d)
         elif kind == "response.failed":
             err = (d.get("response") or {}).get("error") or {}
             raise StreamFailure(err.get("code"), json.dumps({"error": err}))
@@ -285,22 +332,25 @@ def python_tool_format(cfg: dict[str, Any]) -> str:
     return "function"
 
 
-def _valid_id(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
-
-
-def _checked_calls(response: dict[str, Any]) -> dict[str, Any]:
-    # Without an unambiguous identity we cannot send a result, even a refusal. Reject the entire reply
-    # before dispatching any side effects so the normal transport retry can obtain a usable one.
+def _valid_calls(output: list[dict[str, Any]]) -> bool:
+    # A result can only be paired unambiguously with one call in this response.
     seen = set()
-    for item in response.get("output") or []:
+    item_ids = set()
+    for item in output:
+        if not isinstance(item, dict):
+            return False
         if item.get("type") not in RESPONSE_CALLS:
             continue
+        item_id = item.get("id")
+        if item_id is not None:
+            if not valid_call_id(item_id) or item_id in item_ids:
+                return False
+            item_ids.add(item_id)
         call_id = item.get("call_id")
-        if not _valid_id(call_id) or not _valid_id(item.get("name")) or call_id in seen:
-            raise StreamInterrupted("invalid or duplicate tool call identity in response")
+        if not valid_call_id(call_id) or not valid_call_id(item.get("name")) or call_id in seen:
+            return False
         seen.add(call_id)
-    return response
+    return True
 
 
 def _response_arguments(item: dict[str, Any]) -> str:
@@ -337,7 +387,7 @@ class Responses:
         pending = {}
         for item in items:
             kind, call_id = item.get("type"), item.get("call_id")
-            if not _valid_id(call_id):
+            if not valid_call_id(call_id):
                 continue
             if kind in RESPONSE_CALLS:
                 pending[kind + "_output", call_id] = item
@@ -373,8 +423,16 @@ class Responses:
         kept: list[dict[str, Any]] = []
         calls = []
         text = ""
-        for it in resp.get("output") or []:
+        output = resp.get("output") or []
+        # Completed attempts incur usage, even if none of their calls can be safely dispatched. Use the
+        # bounded empty-reply retry after accounting and refusal handling, not a transport retry.
+        if not _valid_calls(output):
+            return [i for i in output if isinstance(i, dict) and i.get("role") == "user"], [], ""
+        for it in output:
             t = it.get("type")
+            if t in RESPONSE_RESULTS:
+                # Only the local executor can supply the result of a tool call.
+                continue
             if t == "reasoning":
                 if keep_reasoning and it.get("encrypted_content"):
                     kept.append({k: it[k] for k in ("type", "id", "summary", "encrypted_content", "content") if k in it})
@@ -434,7 +492,7 @@ class Responses:
         """What of the transcript can go out. With store=false a reasoning item verifies only by its encrypted content,
         so one without it (cut off, or written by hand) would fail every later request; it stays in the transcript."""
         return [it for it in items if not (it.get("type") == "reasoning" and not it.get("encrypted_content"))
-                and (it.get("type") not in RESPONSE_CALLS + RESPONSE_RESULTS or _valid_id(it.get("call_id")))]
+                and (it.get("type") not in RESPONSE_CALLS + RESPONSE_RESULTS or valid_call_id(it.get("call_id")))]
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
@@ -480,7 +538,7 @@ class Responses:
         if self.steerable(agent):
             ws = _wsclient()
             try:
-                return _checked_calls(self.send_ws(agent, url, headers, body))
+                return self.send_ws(agent, url, headers, body)
             except ws.HandshakeError as exc:
                 if exc.status in (401, 429) or exc.status >= 500:
                     raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
@@ -494,9 +552,8 @@ class Responses:
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
         # read_stream returns only a completed or incomplete response; a service that ignored "stream" (or a JSON
         # route) answers with one object, which must be one too.
-        check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")
-                         and isinstance(d.get("output", []), list))
-        return _checked_calls(out)
+        return check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")
+                                and isinstance(d.get("output", []), list))
 
 
     def steerable(self, agent: Any) -> bool:
@@ -554,7 +611,7 @@ class Responses:
 
             output: list[dict[str, Any]] = []
             consumed: list[str] = []
-            items: list[tuple[int, dict[str, Any]]] = []
+            stream = _ResponseStream()
             last: dict[str, Any] | None = None
             streaming = True                                  # a response of the chain is under way
             agent._resp = ws
@@ -599,12 +656,11 @@ class Responses:
                                 early, state["early"] = state["early"], []
                                 for text in early:
                                     send_steer(text)
-                            items, streaming = [], True
+                            stream, streaming = _ResponseStream(), True
                         agent._on_stream(kind, d)
-                        if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
-                            items.append((int(d.get("output_index", len(items))), d["item"]))
-                        elif kind in ("response.completed", "response.incomplete"):
-                            final = _stream_result(kind, d, items)
+                        stream.add(kind, d)
+                        if kind in ("response.completed", "response.incomplete"):
+                            final = stream.finish(kind, d)
                             agent.observe_usage(final.get("usage") or {}, requested_at_ms)
                             output.extend(final.get("output") or [])
                             if last is not None:
@@ -618,8 +674,10 @@ class Responses:
                             raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), json.dumps(d))
                     if not streaming and (ended or kind.startswith("response.steer.")):
                         with lock:
-                            calls = any(it.get("type") in RESPONSE_CALLS for it in last.get("output") or [])
-                            if calls or not (state["pending"] or state["accepted"]):
+                            calls = any(isinstance(it, dict) and it.get("type") in RESPONSE_CALLS
+                                        for it in last.get("output") or [])
+                            waiting = state["pending"] or state["accepted"]
+                            if calls or refusal_details(last) is not None or not waiting:
                                 state["current"], state["open"] = None, False   # what is left waits in the inbox
                                 break
                             # else a steer is still to be answered, or its continuation is still to come
@@ -2089,7 +2147,7 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
     """*items* in the transcript format of *dst*, or None when *src* or *dst* is unknown."""
     if src == dst and src in PROVIDERS:
         return items
-    to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,
+    to_resp = {RESPONSES: Responses.sendable, ANTHROPIC: to_responses,
                CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
     from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
                  CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)

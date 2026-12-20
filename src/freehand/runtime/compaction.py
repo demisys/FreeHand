@@ -11,9 +11,9 @@ import json
 from typing import Any
 
 try:
-    from .context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, result_refs, view_owners
+    from .context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, result_refs, valid_call_id, view_owners
 except ImportError:
-    from context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, result_refs, view_owners
+    from context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, result_refs, valid_call_id, view_owners
 
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
 PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
@@ -203,8 +203,8 @@ def boundaries(items: list[dict[str, Any]], start: int = 0) -> list[int]:
             for owner in view_owners(item):
                 while valid and valid[-1] > results_at.get(owner, i):
                     valid.pop()
-        pending.update(calls)
-        pending.difference_update(results)
+        pending.update(key for key in calls if valid_call_id(key))
+        pending.difference_update(key for key in results if valid_call_id(key))
     return [] if pending else valid
 
 

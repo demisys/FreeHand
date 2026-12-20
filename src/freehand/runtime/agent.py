@@ -1134,14 +1134,7 @@ class Agent:
         """A response that a safety classifier stopped ends the turn: none of it is
         kept in the transcript or run, and the request is not retried or sent to another model. Returns what the
         person is told, or None when the response is not a refusal."""
-        details = resp.get("refusal")
-        output = resp.get("output")
-        if details is None and isinstance(output, list):
-            for item in output:
-                if item.get("type") == "message" and any(
-                        part.get("type") == "refusal" for part in item.get("content") or []):
-                    details = {"type": "refusal"}
-                    break
+        details = _providers.refusal_details(resp)
         if details is None:
             return None
         category = details.get("category") if isinstance(details, dict) else None
