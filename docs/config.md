@@ -489,8 +489,9 @@ file tools alongside Bash, with the same implementation as the Python helpers:
 - `edit_file` takes `path` and an ordered, nonempty `edits` list. Each entry has `old_text`, `new_text` and
   optional `replace_all`. Nonempty old text must match exactly once unless replacing all. All replacements are
   checked in memory before saving once.
-- `apply_patch` takes a `patch` string. Use one section per path. In an update, each `@@` hunk must match
-  uniquely in order. Prefix unchanged lines with a space, removed lines with `-` and added lines with `+`.
+- `apply_patch` takes a `patch` string. Use one section per path. An update requires at least one edit hunk.
+  Separate hunks with `@@`; the first `@@` in each update is optional. Each hunk must match exactly and uniquely
+  in order. Prefix unchanged lines with a space, removed lines with `-` and added lines with `+`.
   `*** Delete File: path` takes no body. For example:
 
 ```text
@@ -503,6 +504,23 @@ file tools alongside Bash, with the same implementation as the Python helpers:
 +Changed the timeout.
 *** End Patch
 ```
+
+To move a file while editing it, put `*** Move to: new_path` directly after `*** Update File: old_path`.
+The destination must not exist. Neither path may appear in another section. The Python helper takes the same
+patch string as the native tool:
+
+```python
+apply_patch("""*** Begin Patch
+*** Update File: app.py
+*** Move to: src/app.py
+-timeout = 10
++timeout = 20
+*** End Patch""")
+```
+
+A move publishes the edited file in the destination directory before removing the source. This requires hard
+link support in the destination directory. If removing the source fails, both files remain.
+See [Codex tool comparisons](codex-tools.md) for differences from the Codex CLI.
 
 The tools handle regular UTF-8 text files, not symlinks or binary data. They preserve existing permissions,
 BOM and LF/CRLF style. All changes are validated before publishing any file. Replacement is atomic **per file**;

@@ -889,7 +889,8 @@ function addTool(name, args) {
   const python = name === "python";
   const command = String((python ? args.code : args.command) ?? "");
   const file = ["write_file", "edit_file", "apply_patch"].includes(name);
-  const path = args.path || String(args.patch ?? "").match(/^\*\*\* (?:Update|Add|Delete) File: (.+)$/m)?.[1];
+  const header = /^\*\*\* (?:Update|Add|Delete) File: (.+)(?:\r?\n\*\*\* Move to: (.+))?/m.exec(args.patch ?? "");
+  const path = args.path || (header?.[2] ? `${header[1]} → ${header[2]}` : header?.[1]);
   const description = python ? pythonTitle(args, false)
     : file ? toolDescription(args) || [name, path].filter(Boolean).join(": ")
     : name === "bash" ? toolDescription(args) : "";

@@ -174,6 +174,98 @@ def test_patch_preflight_is_all_files_or_none(tmp_path, patch):
     assert file.read_text() == before and (tmp_path / "old").exists() and not (tmp_path / "sub").exists()
 
 
+def test_first_hunk_header_optional_per_update(tmp_path):
+    (tmp_path / "a").write_text("first\nold\nlast\n")
+    (tmp_path / "b").write_text("old\n")
+    patch = """*** Begin Patch
+*** Update File: a
+ first
+-old
++new
+@@
+-last
++end
+*** Update File: b
+-old
++updated
+*** End Patch"""
+    apply_patch(patch, root=tmp_path)
+    assert (tmp_path / "a").read_text() == "first\nnew\nend\n"
+    assert (tmp_path / "b").read_text() == "updated\n"
+
+
+@pytest.mark.parametrize("body, error", [("-old\n+new", "not unique"), ("-old \n+new", "not found"),
+                                        ("-old\n+new\n*** End of File\n+later", "expected @@")])
+def test_implicit_first_hunk_still_requires_exact_unique_match_and_later_headers(tmp_path, body, error):
+    path = tmp_path / "file"
+    path.write_text("old\nold\n")
+    with pytest.raises(ValueError, match=error):
+        apply_patch(f"*** Begin Patch\n*** Update File: file\n{body}\n*** End Patch", root=tmp_path)
+    assert path.read_text() == "old\nold\n"
+
+
+MOVE = """*** Begin Patch
+*** Update File: old name
+*** Move to: sub/new name
+-old
++new
+*** End Patch"""
+
+
+def test_patch_move_keeps_format_permissions_and_reports_both_paths(tmp_path):
+    source = tmp_path / "old name"
+    source.write_bytes(codecs.BOM_UTF8 + b"keep\r\nold\r\nlast")
+    source.chmod(0o751)
+    change = apply_patch(MOVE, root=tmp_path)
+    dest = tmp_path / "sub/new name"
+    assert not source.exists() and dest.read_bytes() == codecs.BOM_UTF8 + b"keep\r\nnew\r\nlast"
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o751
+    assert change.files == ("old name", "sub/new name")
+    assert change.diff.startswith("--- old name\n+++ sub/new name\n") and "-old\n+new" in change.diff
+    assert list(dest.parent.iterdir()) == [dest]
+
+
+def test_patch_move_with_unchanged_text_is_still_a_move(tmp_path):
+    source = tmp_path / "old name"
+    source.write_text("old")
+    change = apply_patch(MOVE.replace("-old\n+new", "@@\n-old\n+old"), root=tmp_path)
+    assert not source.exists() and (tmp_path / "sub/new name").read_text() == "old"
+    assert change.files == ("old name", "sub/new name")
+    assert "old name" in change.diff and "sub/new name" in change.diff
+
+
+@pytest.mark.parametrize("bad", [MOVE.replace("sub/new name", dest) for dest in ("", "./old name", "taken", "link")]
+                         + [MOVE.replace("-old\n+new\n", ""), MOVE.replace("Update", "Delete"),
+                            MOVE.replace("*** End Patch", "*** Add File: sub/./new name\n+extra\n*** End Patch"),
+                            MOVE.replace("*** End Patch", "*** Delete File: missing\n*** End Patch")])
+def test_move_preflight_protects_all_paths(tmp_path, bad):
+    (tmp_path / "old name").write_text("old")
+    (tmp_path / "taken").write_text("keep")
+    (tmp_path / "link").symlink_to("missing")
+    bad = bad.replace("*** Begin Patch", "*** Begin Patch\n*** Add File: first\n+first")
+    with pytest.raises((OSError, ValueError)):
+        apply_patch(bad, root=tmp_path)
+    assert (tmp_path / "old name").read_text() == "old" and (tmp_path / "taken").read_text() == "keep"
+    assert (tmp_path / "link").is_symlink() and not (tmp_path / "missing").exists()
+    assert not (tmp_path / "first").exists() and not (tmp_path / "sub").exists()
+
+
+def test_move_never_clobbers_a_late_destination_or_loses_source(tmp_path, monkeypatch):
+    (tmp_path / "old name").write_text("old")
+    dest = tmp_path / "sub/new name"
+    link = os.link
+
+    def race(staged, target):
+        dest.write_text("concurrent")
+        link(staged, target)
+
+    monkeypatch.setattr(os, "link", race)
+    with pytest.raises(FileExistsError):
+        apply_patch(MOVE, root=tmp_path)
+    assert (tmp_path / "old name").read_text() == "old" and dest.read_text() == "concurrent"
+    assert list(dest.parent.iterdir()) == [dest]
+
+
 def test_patch_preserves_unicode_separators_in_untouched_text(tmp_path):
     path = tmp_path / "data"
     prefix = "header\u2028value\fend\r\n"

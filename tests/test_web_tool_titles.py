@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 import browser_ui as ui
 import test_web_timeline as timeline
 
@@ -147,17 +149,22 @@ def test_rejected_python_reset_uses_first_source_line_not_a_reset_title(page):
     assert page.eval(f"{STEP}.querySelector('.raw-command').textContent") == args["code"]
 
 
-def test_file_card_shows_path_and_diff_without_raw_payload_live_and_replayed(page):
+@pytest.mark.parametrize("name,args,title,dest", [
+    ("edit_file", {"path": "app.txt", "edits": [{"old_text": "old", "new_text": "<script>"}]},
+     "edit_file: app.txt", "app.txt"),
+    ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: app.txt\n*** Move to: new.txt\n"
+                              "-old\n+<script>\n*** End Patch"}, "apply_patch: app.txt → new.txt", "new.txt"),
+])
+def test_file_card_shows_path_and_diff_without_raw_payload_live_and_replayed(page, name, args, title, dest):
     user = {"type": "user", "text": "Edit the file", "n": 0}
-    step = {"type": "tool_start", "name": "edit_file", "args": {
-        "path": "app.txt", "edits": [{"old_text": "old", "new_text": "<script>"}]}}
-    result = {"ok": True, "output": "--- app.txt\n+++ app.txt\n@@ -1 +1 @@\n-old\n+<script>"}
+    step = {"type": "tool_start", "name": name, "args": args}
+    result = {"ok": True, "output": f"--- app.txt\n+++ {dest}\n@@ -1 +1 @@\n-old\n+<script>"}
     page.eval(f"setState({{busy:true,model:'fake',project:null}}); show({json.dumps(user)}); "
               f"show({json.dumps(step)}); show({json.dumps(dict(result, type='tool_end'))})")
     for replay in (False, True):
         if replay:
             page.eval(f"drawHistory({json.dumps([user, dict(step, type='tool', done=True, **result)])})")
-        assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == "edit_file: app.txt"
+        assert page.eval(f"{STEP}.querySelector('.cmd').textContent") == title
         assert page.eval(f"{STEP}.querySelector('.tool-output').textContent") == result["output"]
         assert not page.eval(f"{STEP}.querySelector('script, .raw-command') !== null")
         assert not page.eval(f"{STEP}.open")

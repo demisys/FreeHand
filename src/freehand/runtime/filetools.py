@@ -105,6 +105,7 @@ class _File:
     after: str | None
     bom: bool
     newline: str
+    move_to: _File | None = None
 
     @classmethod
     def read(cls, path: Path, name: str, expected: str | None = None) -> _File:
@@ -129,18 +130,27 @@ class _File:
     def diff(self) -> str:
         before = self.name if self.before is not None else "/dev/null"
         after = self.name if self.after is not None else "/dev/null"
+        if self.move_to:
+            after = self.move_to.name
         old = _lines(self.before or "")
         new = _lines(self.after or "")
         lines = difflib.unified_diff(old, new, before, after, n=2)
         text = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
         if text:
             return text.replace("\r\n", "\n").rstrip("\n")
+        if self.move_to:
+            return f"Moved {before} to {after}"
         return f"{self.name}: {'created' if self.before is None else 'deleted'} empty file"
 
 
 def _commit(files: list[_File]) -> Changes:
-    changed = [f for f in files if f.before != f.after]
-    result = Changes(tuple(f.name for f in changed), "\n".join(f.diff() for f in changed) or "No changes")
+    changed = [f for f in files if f.move_to or f.before != f.after]
+    touched = []
+    for f in changed:
+        touched.append(f)
+        if f.move_to:
+            touched.append(f.move_to)
+    result = Changes(tuple(f.name for f in touched), "\n".join(f.diff() for f in changed) or "No changes")
     # Finish validation and stage every write before publishing any file. Renames are atomic per file,
     # not a filesystem transaction: a later I/O error can still leave earlier renames in place.
     with ExitStack() as cleanup:
@@ -149,20 +159,25 @@ def _commit(files: list[_File]) -> Changes:
             if f.after is None:
                 continue
             data = f.encode()
-            f.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=f.path.parent, prefix=".freehand-")
+            parent = (f.move_to or f).path.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=parent, prefix=".freehand-")
             staged[f.path] = Path(tmp)
             cleanup.callback(staged[f.path].unlink, missing_ok=True)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
             if f.mode is not None:
                 os.chmod(tmp, f.mode)
-        for f in changed:
+        for f in touched:
             current = _File.read(f.path, f.name)
             if (current.before, current.mode, current.bom) != (f.before, f.mode, f.bom):
                 raise ValueError(f"{f.name}: file changed while preparing the edit")
         for f in changed:
-            if f.after is None:
+            if f.move_to:
+                # Publish without replacing a late arrival. Keep the source until the destination exists.
+                os.link(staged[f.path], f.move_to.path)
+                f.path.unlink()
+            elif f.after is None:
                 f.path.unlink()
             else:
                 os.replace(staged[f.path], f.path)
@@ -243,6 +258,8 @@ def _update(f: _File, lines: list[str]) -> str:
     i = 0
     if not lines:
         raise ValueError(f"{f.name}: missing update hunks")
+    if lines[0].startswith((" ", "+", "-")):
+        lines.insert(0, "@@")
     while i < len(lines):
         header = lines[i]
         if header != "@@" and not header.startswith("@@ "):
@@ -294,27 +311,40 @@ def apply_patch(patch: str, *, root: str | Path = ".") -> Changes:
     """Preflight a *** Begin Patch / *** End Patch block, then publish atomically per file.
 
     *** Add File: path uses +lines; *** Delete File: path has no body. *** Update File: path uses
-    @@ hunks with exact, unique lines prefixed by space (context), - (remove), + (insert).
+    optional *** Move to: new_path then exact, unique hunks prefixed by space (context), - (remove),
+    + (insert). Separate hunks with @@; the first @@ is optional.
     """
     lines = _lf(patch).strip("\n").split("\n")
     if lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch" or len(lines) < 3:
         raise ValueError("expected a non-empty *** Begin Patch ... *** End Patch block")
-    files = []
     seen = set()
+
+    def read_path(name: str) -> _File:
+        path = Path(root) / name
+        key = path.resolve()
+        if key in seen:
+            raise ValueError(f"{name}: duplicate path; combine hunks in one update")
+        seen.add(key)
+        return _File.read(path, name)
+
+    files = []
     i = 1
     while i < len(lines) - 1:
         header = re.fullmatch(r"\*\*\* (Add|Delete|Update) File: (.+)", lines[i])
         if not header:
             raise ValueError(f"expected Add, Delete or Update File at patch line {i + 1}")
         action, name = header.groups()
-        path = Path(root) / name
-        key = path.resolve()
-        if key in seen:
-            raise ValueError(f"{name}: duplicate path; combine hunks in one update")
-        seen.add(key)
-        f = _File.read(path, name)
+        f = read_path(name)
         files.append(f)
         i += 1
+        if action == "Update" and lines[i].startswith("*** Move to: "):
+            destination = lines[i].removeprefix("*** Move to: ")
+            if not destination.strip():
+                raise ValueError(f"{name}: missing move destination")
+            f.move_to = read_path(destination)
+            if f.move_to.before is not None:
+                raise FileExistsError(destination)
+            i += 1
         first = i
         while i < len(lines) - 1 and (not lines[i].startswith("*** ") or lines[i] == "*** End of File"):
             i += 1
@@ -337,8 +367,10 @@ def apply_patch(patch: str, *, root: str | Path = ".") -> Changes:
 
 
 PATCH_FORMAT = ("Use *** Begin Patch / *** End Patch with *** Add File: path (+lines), *** Delete File: path, "
-                "or *** Update File: path (@@ hunks; prefix exact context with space, removals with -, additions "
-                "with +). Each hunk must match uniquely in order. One section per path.")
+                "or *** Update File: path. To move while editing, put *** Move to: new_path immediately after the "
+                "Update header (destination must not exist). Separate hunks with @@ (first @@ optional). Prefix "
+                "exact context with a space, removals with -, additions with +. Each hunk must match uniquely in "
+                "order. One section per path.")
 
 
 def valid_config(value: Any) -> bool:

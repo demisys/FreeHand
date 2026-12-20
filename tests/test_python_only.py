@@ -35,6 +35,7 @@ def test_python_only_across_providers(tmp_path, mode, provider):
                 assert name in spec["description"]
             assert "read_file('app.py', 40, 80, numbered=True)" in spec["description"]
             assert "expected=source.text" in spec["description"]
+            assert 'apply_patch("""*** Begin Patch\n' in spec["description"]
         assert (tmp_path / "work/count").read_text() == "42\n" and not (tmp_path / "work/bad").exists()
         assert a.meta["python_calls"] == 2 and a.meta["bash_calls"] == 0
         results = [e for e in control.history(a.h) if e["type"] == "tool"]
@@ -97,6 +98,16 @@ read_file('value', 2, 2, numbered=True)'''
     assert "read_file(path, start=1, end=None, *, numbered=False)" in spec["description"]
 
 
+def test_python_patch_example_runs_verbatim(live):
+    spec, = live.tools
+    _, marker, body = spec["description"].partition('apply_patch("""')
+    assert marker and "*** Move to:" in spec["description"]
+    example = marker + body.split('""")', 1)[0] + '""")'
+    code = "write_file('app.py', 'def timeout():\\n    return 10\\n')\n" + example
+    assert "-    return 10\n+    return 20" in live.tool_python({"code": code}, 1)
+    assert (Path(live.cfg["workdir"]) / "app.py").read_text() == "def timeout():\n    return 20\n"
+
+
 def test_unassigned_results_survive_truncation_and_later_commands(live, monkeypatch):
     monkeypatch.setenv("EXCLUDED", "must not reach shell")
     live.cfg["tool_output_max_chars"] = 200
@@ -148,6 +159,7 @@ def test_hybrid_globals_are_opt_in(live, enabled):
     assert live.tool_python({"code": code}, 1).startswith(str([enabled] * len(names)))
     assert [s["name"] for s in live.tools] == ["bash", "python"] + (native if enabled else [])
     assert ("read_file(" in live.tools[1]["description"]) == enabled
+    assert ('apply_patch("""' in live.tools[1]["description"]) == enabled
 
 
 def test_parallel_shell_results_have_independent_history(live):

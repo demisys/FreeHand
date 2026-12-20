@@ -67,6 +67,19 @@ def test_file_tools_and_stable_references_across_providers(tmp_path, provider, d
         srv.close()
 
 
+def test_native_patch_moves_an_edited_file_and_shows_both_paths(tmp_path):
+    a = Agent(tmp_path / "session")
+    a.cfg.update(file_tools={"enabled": True}, workdir=str(tmp_path))
+    spec = next(s for s in a.tools if s["name"] == "apply_patch")
+    assert "*** Move to:" in spec["description"] and 'apply_patch("""' not in spec["description"]
+    (tmp_path / "count").write_text("2\n")
+    args = {"patch": PATCH.replace("@@", "*** Move to: sub/value")}
+    assert export.command_source("apply_patch", args) == "count → sub/value"
+    result = a.tool_file("apply_patch", args, 1)
+    assert "--- count\n+++ sub/value" in result and "-2\n+3" in result
+    assert not (tmp_path / "count").exists() and (tmp_path / "sub/value").read_text() == "3\n"
+
+
 def test_gate_hooks_and_truncation(tmp_path):
     a = Agent(tmp_path / "session")
     a.cfg.update(file_tools={"enabled": True}, workdir=str(tmp_path), tool_output_max_chars=200)

@@ -354,7 +354,8 @@ def tool_specs(user: str = "root", python_repl: str = "off", *,
                 "unless replace_all. Both accept the previous full text to reject stale writes: "
                 "source = read_file('app.py'); edit_file('app.py', 'old', 'new', expected=source.text). "
                 "apply_patch(patch) validates all files first. "
-                + _filetools.PATCH_FORMAT)
+                + _filetools.PATCH_FORMAT + ' Example:\napply_patch("""*** Begin Patch\n*** Update File: app.py\n'
+                '@@\n def timeout():\n-    return 10\n+    return 20\n*** End Patch""")')
     if file_tools and not only:
         specs.extend(_filetools.specs())
     if not tool_descriptions:

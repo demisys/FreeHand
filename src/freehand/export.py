@@ -205,7 +205,9 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
 def command_source(name: str, args: dict[str, Any]) -> str:
     if name in FILE_TOOLS:
         if name == "apply_patch":
-            return ", ".join(re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", str(args.get("patch")), re.M))
+            patch = str(args.get("patch")).replace("\r\n", "\n")
+            headers = r"^\*\*\* (?:Add|Update|Delete) File: (.+)(?:\n\*\*\* Move to: (.+))?"
+            return ", ".join(f"{src} → {dst}" if dst else src for src, dst in re.findall(headers, patch, re.M))
         return str(args.get("path") or "")
     return str(args.get("code" if name == "python" else "command") or args.get("_truncated") or "")
 
