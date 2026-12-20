@@ -81,6 +81,18 @@ def live(tmp_path):
         a.close_python()
 
 
+@pytest.mark.parametrize("mode", ["stateful-only", "stateless-only"])
+def test_read_file_is_a_python_helper_only(live, mode):
+    live.cfg.update(python_repl=mode)
+    code = r'''write_file('value', 'first\nsecond\nthird\n')
+source = read_file('value')
+edit_file('value', 'second', 'changed', expected=source.text)
+read_file('value', 2, 2, numbered=True)'''
+    assert live.tool_python({"code": code}, 1).startswith("2: changed\n[exit 0")
+    assert live.tool_python({"code": "read_file('value', -1)"}, 2).startswith("third\n[exit 0")
+    assert [s["name"] for s in live.tools] == ["python"]
+
+
 def test_unassigned_results_survive_truncation_and_later_commands(live, monkeypatch):
     monkeypatch.setenv("EXCLUDED", "must not reach shell")
     live.cfg["tool_output_max_chars"] = 200
@@ -126,10 +138,11 @@ def test_timeout_discards_worker_and_helpers_are_recreated(live):
 @pytest.mark.parametrize("enabled", [False, True])
 def test_hybrid_globals_are_opt_in(live, enabled):
     live.cfg.update(python_repl="stateful", file_tools={"enabled": enabled})
-    names = ["bash", "write_file", "edit_file", "apply_patch"]
+    native = ["write_file", "edit_file", "apply_patch"]
+    names = ["bash", "read_file", *native]
     code = f"[name in globals() for name in {json.dumps(names)}]"
-    assert live.tool_python({"code": code}, 1).startswith(str([enabled] * 4))
-    assert [s["name"] for s in live.tools] == ["bash", "python"] + (names[1:] if enabled else [])
+    assert live.tool_python({"code": code}, 1).startswith(str([enabled] * len(names)))
+    assert [s["name"] for s in live.tools] == ["bash", "python"] + (native if enabled else [])
 
 
 def test_parallel_shell_results_have_independent_history(live):

@@ -418,10 +418,23 @@ last shell result from Python call `[tool 35.1]`, or `bash.get("35.1", 0)` the f
 temporary file for the interpreter's lifetime, independent of transcript trimming and display truncation. This uses
 disk space proportional to captured output. A reset clears the history along with the variables.
 
+`read_file(path, start=1, end=None, *, numbered=False)` reads a regular UTF-8 file. Relative paths use the
+interpreter's current directory. Line numbers are one-based and inclusive. Negative numbers count from the end
+(`-1` is the last line). Zero is invalid. Ranges are clipped to the file; an empty range returns empty text.
+
 ```python
-from pathlib import Path
-source = Path("app.py").read_text(encoding="utf-8")
-edit_file("app.py", "old_name", "new_name", expected=source)
+head = read_file("app.py", end=40)
+tail = read_file("app.py", -20)
+read_file("app.py", 40, 80, numbered=True)
+```
+
+As the final expression, the result displays the selected text. `numbered=True` prefixes each displayed line
+with its original line number, without changing `.text` or `.lines()`. `.text` omits the UTF-8 BOM and converts
+CRLF to LF. `.lines()` returns a list without line endings. Use the **whole file's** `.text` for `expected=`:
+
+```python
+source = read_file("app.py")
+edit_file("app.py", "old_name", "new_name", expected=source.text)
 edit_file("app.py", [("x = 1", "x = 2"), ("y = 2", "y = 3")])
 write_file("notes.txt", "done\n", mode="append")
 ```

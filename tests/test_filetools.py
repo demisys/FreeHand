@@ -1,11 +1,46 @@
-"""Offline tests for the editing API used in both the host and the workspace interpreter."""
+"""Offline tests for the file helpers used in the host and the workspace interpreter."""
 import codecs
 import os
 import stat
 
 import pytest
 
-from freehand.runtime.filetools import apply_patch, edit_file, write_file
+from freehand.runtime.filetools import apply_patch, edit_file, read_file, write_file
+
+
+def test_read_file_ranges_and_display(tmp_path):
+    path = tmp_path / "a file"
+    path.write_bytes("first\r\nα\u2028β\f\n\nlast".encode())
+    head = read_file(path, end=2)
+    assert head.text == "first\nα\u2028β\f\n"
+    assert repr(head) == "first\nα\u2028β\f"
+    middle = read_file(path, 2, 3, numbered=True)
+    assert repr(middle) == "2: α\u2028β\f\n3: "
+    assert middle.text == "α\u2028β\f\n\n"
+    assert middle.lines() == ["α\u2028β\f", ""]
+    assert repr(read_file(path, -2, numbered=True)) == "3: \n4: last"
+    assert read_file(path, -3, -2).text == middle.text
+    assert read_file(path, 2, -1).text == "α\u2028β\f\n\nlast"
+    assert read_file(path, -2, 3).text == "\n"
+    assert read_file(path, -100, 100).text == read_file(path).text
+    assert read_file(path, 5).text == read_file(path, 3, 2).text == read_file(path, end=-5).text == ""
+
+
+def test_read_file_empty_and_missing(tmp_path):
+    path = tmp_path / "empty"
+    with pytest.raises(FileNotFoundError):
+        read_file(path)
+    path.touch()
+    result = read_file(path, -1, numbered=True)
+    assert result.text == repr(result) == "" and result.lines() == []
+
+
+@pytest.mark.parametrize("kwargs", [{"start": 0}, {"end": 0}, {"start": True}, {"end": 2.5}, {"numbered": "no"}])
+def test_read_file_rejects_invalid_arguments(tmp_path, kwargs):
+    path = tmp_path / "file"
+    path.touch()
+    with pytest.raises(ValueError):
+        read_file(path, **kwargs)
 
 
 @pytest.mark.parametrize("newline", ["\r\n", "\n"])
@@ -14,12 +49,14 @@ def test_utf8_bom_mode_and_line_endings(tmp_path, newline, bom):
     path = tmp_path / "file"
     path.write_bytes(bom + f"a{newline}b{newline}".encode())
     path.chmod(0o751)
-    change = edit_file(path, "a\nb", "α\nβ", expected=path.read_text())
+    source = read_file(path, numbered=True)
+    assert source.text == "a\nb\n" and source.lines() == ["a", "b"]
+    change = edit_file(path, "a\nb", "α\nβ", expected=source.text)
     assert change.files == (str(path),) and "-a\n-b\n+α\n+β" in change.diff
     assert path.read_bytes() == bom + f"α{newline}β{newline}".encode()
     write_file(path, "c\nd\n", mode="append")
     assert path.read_bytes() == bom + f"α{newline}β{newline}c{newline}d{newline}".encode()
-    write_file(path, "z\n", expected=path.read_text(encoding="utf-8-sig"))
+    write_file(path, "z\n", expected=path.read_text(encoding="utf-8"))
     assert path.read_bytes() == bom + f"z{newline}".encode()
     assert stat.S_IMODE(path.stat().st_mode) == 0o751
     assert list(tmp_path.iterdir()) == [path]
@@ -67,11 +104,15 @@ def test_reject_non_text_and_symlinks(tmp_path):
     for data in (b"\xff", b"data\x00"):
         target.write_bytes(data)
         with pytest.raises(ValueError):
+            read_file(target)
+        with pytest.raises(ValueError):
             write_file(target, "b")
         assert target.read_bytes() == data
     target.write_text("a")
     link = tmp_path / "link"
     link.symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        read_file(link)
     with pytest.raises(ValueError, match="symlink"):
         edit_file(link, "a", "b")
     assert link.is_symlink() and target.read_text() == "a"

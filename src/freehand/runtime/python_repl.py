@@ -201,7 +201,7 @@ def _serve(channel: socket.socket, helpers: bool) -> None:
     bash = None
     if helpers:
         files = runpy.run_path(str(Path(__file__).with_name("filetools.py")))
-        main.__dict__.update({name: files[name] for name in files["NAMES"]})
+        main.__dict__.update({name: files[name] for name in files["PYTHON_HELPERS"]})
         bash = main.bash = Bash()
     owner = os.getpid()
     context = None

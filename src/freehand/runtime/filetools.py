@@ -8,13 +8,16 @@ import os
 import re
 import stat
 import tempfile
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 
 NAMES = ("write_file", "edit_file", "apply_patch")
+PYTHON_HELPERS = ("read_file", *NAMES)
 
 
 @dataclass(frozen=True)
@@ -37,6 +40,62 @@ def _lf(text: str) -> str:
     return text.replace("\r\n", "\n")
 
 
+def _regular_mode(path: Path, name: str) -> int:
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"{name}: not a regular file (symlinks are not supported)")
+    return stat.S_IMODE(mode)
+
+
+@dataclass(frozen=True)
+class ReadResult:
+    text: str
+    _number_from: int | None
+
+    def lines(self) -> list[str]:
+        """Return the selected lines without numbers or terminators."""
+        return [line.removesuffix("\n") for line in _lines(self.text)]
+
+    def __repr__(self) -> str:
+        if self._number_from is None:
+            return self.text.removesuffix("\n")
+        return "\n".join(f"{n}: {line}" for n, line in enumerate(self.lines(), self._number_from))
+
+
+def _read_range(stream: BinaryIO, start: int, end: int | None) -> tuple[int, bytes]:
+    if start == 1 and end in (None, -1):
+        return 1, stream.read()
+    if start < 0:
+        # Keep only the requested tail, including original line numbers for display.
+        tail = deque(enumerate(stream, 1), maxlen=-start)
+        start = tail[0][0] if tail else 1
+        lines = (line for _, line in tail)
+    else:
+        lines = islice(stream, start - 1, None)
+    if end is not None and end > 0:
+        lines = islice(lines, max(0, end - start + 1))
+    elif end is not None and end < -1:
+        # An inclusive end of -1 already includes the last line.
+        lines = list(lines)[:end + 1]
+    return start, b"".join(lines)
+
+
+def read_file(path: str | Path, start: int = 1, end: int | None = None, *, numbered: bool = False) -> ReadResult:
+    """Read UTF-8 lines, one-based and inclusive (-1 is last). Numbering affects display only, not .text or .lines()."""
+    if type(start) is not int or start == 0:
+        raise ValueError("start must be a nonzero integer")
+    if end is not None and (type(end) is not int or end == 0):
+        raise ValueError("end must be a nonzero integer or None")
+    if type(numbered) is not bool:
+        raise ValueError("numbered must be true or false")
+    path = Path(path)
+    _regular_mode(path, str(path))
+    with path.open("rb") as stream:
+        first, data = _read_range(stream, start, end)
+    text = _lf(data.decode("utf-8-sig" if first == 1 else "utf-8"))
+    return ReadResult(text, first if numbered else None)
+
+
 @dataclass
 class _File:
     path: Path
@@ -50,20 +109,18 @@ class _File:
     @classmethod
     def read(cls, path: Path, name: str, expected: str | None = None) -> _File:
         try:
-            mode = path.lstat().st_mode
+            mode = _regular_mode(path, name)
         except FileNotFoundError:
             if expected is not None:
                 raise ValueError(f"{name}: expected an existing file") from None
             return cls(path, name, None, None, None, False, "\n")
-        if not stat.S_ISREG(mode):
-            raise ValueError(f"{name}: not a regular file (symlinks are not supported)")
         data = path.read_bytes()
         text = data.decode("utf-8-sig")
         normalized = _lf(text)
         if expected is not None and normalized != _lf(expected).removeprefix("\ufeff"):
             raise ValueError(f"{name}: contents differ from expected text; read the file again")
         newline = "\r\n" if text.partition("\n")[0].endswith("\r") else "\n"
-        return cls(path, name, stat.S_IMODE(mode), text, text, data.startswith(codecs.BOM_UTF8), newline)
+        return cls(path, name, mode, text, text, data.startswith(codecs.BOM_UTF8), newline)
 
     def encode(self) -> bytes:
         assert self.after is not None
