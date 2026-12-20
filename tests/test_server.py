@@ -1263,12 +1263,17 @@ def test_queue_waits_for_the_turn_but_steer_reaches_its_next_step(project, monke
         project.events(sid, seen)
         assert project.request(at + "/message", {"text": "start"})[0] == 200
         assert entered.wait(10)
+        change = {"key": "tool_descriptions", "value": False}
+        assert project.request(at + "/config", change)[1]["state"]["pending"] == {"tool_descriptions": False}
         assert project.request(at + "/message", {"text": "follow-up", "mode": mode})[1] == {"result": "queued"}
         release.set()
         wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the follow-up")
         second = json.dumps(srv.requests[1]["input"])
         assert ("follow-up" in second) == (mode == "steer")
         assert len(srv.requests) == (3 if mode == "queue" else 2)
+        required = ["description" in r["tools"][0]["parameters"]["required"] for r in srv.requests]
+        assert required == ([True, True, False] if mode == "queue" else [True, True])
+        assert c.state()["tool_descriptions"] is False
         users = [e for e in seen if e["type"] == "user"]
         assert bool(users[-1].get("queued")) == (mode == "steer")
         if mode == "queue":

@@ -74,7 +74,7 @@ def test_runtime_default_and_invalid_description_setting(tmp_path):
     assert "description" in a.tools[0]["parameters"]["required"]
     path.write_text(json.dumps({"tool_descriptions": "false"}))
     a.load_config()
-    assert "tool_descriptions must be true or false" in a.notes[-1]
+    assert "tool_descriptions must be true or false" in (a.log_dir / "harness.log").read_text()
     assert "description" in a.tools[0]["parameters"]["required"]
 
 

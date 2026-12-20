@@ -972,12 +972,15 @@ class Agent:
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             _compaction.validate(data.get("compaction"))
-            for key in ("progress_updates", "tool_descriptions"):
-                if key in data and type(data[key]) is not bool:
-                    raise ValueError(f"{key} must be true or false")
+            if "progress_updates" in data and type(data["progress_updates"]) is not bool:
+                raise ValueError("progress_updates must be true or false")
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
+        if "tool_descriptions" in data and type(data["tool_descriptions"]) is not bool:
+            # On first load, discarding the whole config would lose the saved endpoint and project trust decision.
+            self.log("tool_descriptions must be true or false; keeping the previous value (off on first load)")
+            data["tool_descriptions"] = self.cfg["tool_descriptions"]
         if data.get("python_repl", "off") not in ("off", "stateful", "stateless"):
             self.log("python_repl must be off, stateful or stateless; Python tool disabled")
             data["python_repl"] = "off"

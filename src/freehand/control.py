@@ -245,10 +245,37 @@ def _restore_when_idle(method: Callable) -> Callable:
     return restore
 
 
+class CommunicationDefaults:
+    """Of the settings chosen in this service, only the latest choice for each key can update new sessions."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.pending: dict[str, Path] = {}
+
+    def defer(self, key: str, owner: Path) -> None:
+        with self.lock:
+            self.pending[key] = owner
+
+    def save(self, key: str, value: bool | None, *, deferred_by: Path | None = None) -> None:
+        with self.lock:
+            if deferred_by is not None and self.pending.get(key) != deferred_by:
+                return
+            if value is None:
+                with session._settings_lock():
+                    data = session.read_settings()
+                    data.pop(key, None)
+                    session.write_settings(data)
+            else:
+                session.save_setting(key, value)
+            self.pending.pop(key, None)
+
+
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path, *, persist_user_defaults: bool = True) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, *, persist_user_defaults: bool = True,
+                 defaults: CommunicationDefaults | None = None) -> None:
         self.dir, self.cwd = session_dir, cwd
         self.persist_user_defaults = persist_user_defaults
+        self.defaults = defaults or CommunicationDefaults()
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
@@ -688,6 +715,8 @@ class Controller:
                 if not self.turn(message, images):
                     break
                 with self.lock:
+                    # A queued message starts a new turn even though the worker never goes idle.
+                    self._apply_communication_settings()
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
                     mode = "steer"
@@ -731,8 +760,14 @@ class Controller:
                     self.emit({**stopped, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
 
+    def _apply_communication_settings(self) -> None:
+        for key in COMMUNICATION_SETTINGS:
+            if key in self.pending:
+                self._apply_setting(key, self.pending.pop(key), deferred=True)
+
     def apply_pending(self) -> str | None:
-        """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
+        """Apply changes after the last turn, including when interrupted or compacting."""
+        self._apply_communication_settings()
         pending, self.pending = self.pending, {}
         for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
             if key == "reasoning_effort":
@@ -1149,8 +1184,7 @@ class Controller:
                 "path": str(self.dir / "transcript.json")}
 
     def configure(self, key: str, value: Any) -> None:
-        """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
-        works, it is set when the turn is over: a turn does not change model halfway."""
+        """Validate a session setting now, but never change the model or its instructions halfway through a turn."""
         if key == "reasoning_effort":
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)
@@ -1170,8 +1204,13 @@ class Controller:
             raise ControlError(f"{key} cannot be set here.")
         with self.lock:
             if self.busy:
+                if self.persist_user_defaults and key in COMMUNICATION_SETTINGS:
+                    self.defaults.defer(key, self.dir)
                 self.pending[key] = value
                 return
+            self._apply_setting(key, value)
+
+    def _apply_setting(self, key: str, value: Any, *, deferred: bool = False) -> None:
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
@@ -1194,5 +1233,7 @@ class Controller:
         if self.persist_user_defaults:
             if key in ("model", "reasoning_effort"):
                 session.save_session_setting(self.agent.cfg, key, value)
+            elif key in COMMUNICATION_SETTINGS:
+                self.defaults.save(key, value, deferred_by=self.dir if deferred else None)
             else:
                 session.save_setting(key, value)

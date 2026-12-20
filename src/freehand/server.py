@@ -36,7 +36,8 @@ from pathlib import Path
 from typing import Any
 
 from freehand import __version__, connections, export, mcp, modelicons, session, ui, usercommands, workbench
-from freehand.control import COMMUNICATION_SETTINGS, IMAGES_MAX, ControlError, Controller, history
+from freehand.control import (COMMUNICATION_SETTINGS, IMAGES_MAX, CommunicationDefaults, ControlError, Controller,
+                              history)
 from freehand.html_preview import HTML_FILES, HTMLPreviews
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import plan_signs
@@ -238,6 +239,7 @@ class Hub:
         self.token = secrets.token_urlsafe(24)
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
+        self.defaults = CommunicationDefaults()
         self.lock = threading.Lock()
         self._signin_lock = threading.Lock()
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
@@ -307,7 +309,8 @@ class Hub:
                 d = session.sessions_dir() / sid
                 if "/" in sid or sid in (".", "..") or not (d / "session.json").is_file():
                     raise ApiError(404, "No such session.")
-                self.controllers[sid] = Controller(d, Path(session.info(d).get("cwd") or self.cwd))
+                cwd = Path(session.info(d).get("cwd") or self.cwd)
+                self.controllers[sid] = Controller(d, cwd, defaults=self.defaults)
             return self.controllers[sid]
 
     def listed_sessions(self) -> list[dict[str, Any]]:
@@ -751,7 +754,7 @@ class Hub:
         if str(cwd) in ((session.load_settings().get("web_projects") or {}).get("hidden") or []):
             self.list_project(cwd, True)              # worked in again: it is a project of the sidebar again
         with self.lock:
-            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]))
+            self.controllers[d.name] = Controller(d, Path(session.info(d)["cwd"]), defaults=self.defaults)
             return self.controllers[d.name]
 
 
@@ -1140,7 +1143,9 @@ class Handler(BaseHTTPRequestHandler):
             if (key not in SETTINGS or value not in SETTINGS[key]
                     or (key in COMMUNICATION_SETTINGS and value is not None and type(value) is not bool)):
                 raise ApiError(400, f"{key} cannot be set to that here.")
-            if value is None:
+            if key in COMMUNICATION_SETTINGS:
+                hub.defaults.save(key, value)
+            elif value is None:
                 kept = session.read_settings()
                 kept.pop(key, None)
                 session.write_settings(kept)

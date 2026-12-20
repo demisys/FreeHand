@@ -197,6 +197,8 @@ def read_settings() -> dict[str, Any]:
     if not isinstance(data, dict):
         raise SettingsError(f"{path} must hold a JSON object ({{...}}), not {type(data).__name__}. Fix it, or move "
                             "the file away to start from the defaults.")
+    if "tool_descriptions" in data and type(data["tool_descriptions"]) is not bool:
+        raise SettingsError(f"{path}: tool_descriptions must be true or false")
     from freehand.runtime.compaction import validate
     try:
         validate(data.get("compaction"))
