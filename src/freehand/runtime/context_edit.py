@@ -37,6 +37,26 @@ def _parts(item: Item) -> list[Item]:
     return [item]
 
 
+def _result(part: Item) -> tuple[str | None, re.Match[str] | None]:
+    if part.get("type") == "function_call_output":
+        key, text = part.get("call_id"), part.get("output")
+    elif part.get("type") == "tool_result":
+        key, text = part.get("tool_use_id"), part.get("content")
+    elif part.get("role") == "tool":
+        key, text = part.get("tool_call_id"), part.get("content")
+    else:
+        return None, None
+    return key, _LABEL.search(text) if isinstance(text, str) else None
+
+
+def result_refs(item: Item) -> Iterator[str]:
+    for part in _parts(item):
+        if isinstance(part, dict):
+            _, match = _result(part)
+            if match:
+                yield match[1]
+
+
 def _pairs(items: list[Item]) -> Iterator[tuple[str, Item, Item, str]]:
     # Calls can precede a whole run of results, and another turn can reuse a provider's ID.
     pending: dict[str, Item | None] = {}
@@ -51,18 +71,10 @@ def _pairs(items: list[Item]) -> Iterator[tuple[str, Item, Item, str]]:
                 if key:
                     pending[key] = None if key in pending else part
                 continue
-            if kind == "function_call_output":
-                key, text = part.get("call_id"), part.get("output")
-            elif kind == "tool_result":
-                key, text = part.get("tool_use_id"), part.get("content")
-            elif part.get("role") == "tool":
-                key, text = part.get("tool_call_id"), part.get("content")
-            else:
-                continue
-            call = pending.pop(key, None)
-            match = _LABEL.search(text) if isinstance(text, str) else None
+            key, match = _result(part)
+            call = pending.pop(key, None) if key else None
             if call and match:
-                yield match[1], call, part, text[:match.start()]
+                yield match[1], call, part, match.string[:match.start()]
 
 
 def _summary(result: Item, text: str) -> Item:
@@ -114,11 +126,15 @@ def _view_spans(parts: list[Item]) -> Iterator[tuple[int, int, Item]]:
         yield i - int(labelled), i + 1, info
 
 
-def only_views(item: Item) -> bool:
-    """A view shares its tool's compaction group. Mixed messages can still start a user request."""
+def view_owners(item: Item) -> set[str]:
+    """Only standalone views follow their tools. Mixed messages can still start a user request."""
     parts = item.get("content")
-    return (isinstance(parts, list) and bool(parts)
-            and sum(end - start for start, end, _ in _view_spans(parts)) == len(parts))
+    if item.get("role") != "user" or not isinstance(parts, list):
+        return set()
+    spans = list(_view_spans(parts))
+    if sum(end - start for start, end, _ in spans) != len(parts):
+        return set()
+    return {info["ref"].rsplit(".", 1)[0] for _, _, info in spans}
 
 
 def _trim_images(items: list[Item], owners: set[str], remove: set[str], keep: set[str]) -> list[Item]:

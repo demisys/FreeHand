@@ -11,9 +11,9 @@ import json
 from typing import Any
 
 try:
-    from .context_edit import only_views
+    from .context_edit import result_refs, view_owners
 except ImportError:
-    from context_edit import only_views
+    from context_edit import result_refs, view_owners
 
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
 PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
@@ -174,13 +174,14 @@ def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
 
 
 def user_start(item: dict[str, Any]) -> bool:
-    return (item.get("role") == "user" and not calls_and_results(item)[1] and not only_views(item)
+    return (item.get("role") == "user" and not calls_and_results(item)[1] and not view_owners(item)
             and not text(item.get("content")).startswith(("[harness]", PREFIX)))
 
 
 def boundaries(items: list[dict[str, Any]], start: int = 0) -> list[int]:
-    """Safe places to cut, without separating a call from any of its results."""
+    """Safe places to cut, without separating a call from its results or views."""
     pending: set[str] = set()
+    results_at: dict[str, int] = {}
     valid = []
     for i, item in enumerate(items):
         calls, results = calls_and_results(item)
@@ -189,8 +190,19 @@ def boundaries(items: list[dict[str, Any]], start: int = 0) -> list[int]:
         # Responses separates one assistant output into reasoning, text and call items; keep that group whole.
         continuation = (before.get("type") in ("reasoning", "function_call") or
                         before.get("role") == "assistant")
-        if i >= start and not pending and not results and (user_start(item) or (assistant and not continuation)):
+        if results:
+            results_at.update((ref, i) for ref in result_refs(item))
+        elif user_start(item):
+            results_at.clear()
+            if i >= start and not pending:
+                valid.append(i)
+        elif assistant and not continuation and i >= start and not pending:
             valid.append(i)
+        elif item.get("role") == "user":
+            # A sibling's tool summary can introduce a boundary between a result and its snapshots.
+            for owner in view_owners(item):
+                while valid and valid[-1] > results_at.get(owner, i):
+                    valid.pop()
         pending.update(calls)
         pending.difference_update(results)
     return [] if pending else valid

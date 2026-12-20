@@ -10,7 +10,7 @@ import pytest
 
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
 from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text
-from freehand.runtime import compaction as c, providers
+from freehand.runtime import compaction as c, context_edit, providers
 
 
 def user(text):
@@ -353,6 +353,26 @@ def test_only_marked_views_follow_the_tool_group_through_compaction(provider):
     assert c.prepare(items[:4], 1)["kept"] == kept
 
 
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+def test_sibling_summary_cannot_split_a_view_from_its_owner(provider):
+    info = {"ref": "1.1.1", "name": "a.png"}
+    view = user(context_edit.image_label(info))
+    view["content"].append({"type": "input_image", "image_url": "data:image/png;base64,YWJj", "_context_image": info})
+    api = providers.Responses()
+    items = [user("inspect"), call("bash", 1, command="view"), call("bash", 2, command="other"),
+             api.tool_result("call_bash_1", "ok\n[tool 1.1]"), api.tool_result("call_bash_2", "other\n[tool 1.2]"),
+             view, user("next request")]
+    native = providers.convert(items, providers.RESPONSES, provider)
+    edited = context_edit.rewrite(native, {"1.2": "short"}, set())
+    starts = c.boundaries(edited)
+    _, kept = c.manual_edit(edited, starts, '{"summary":"checked", "keep":[2]}')
+    assert "[tool 1.1]" in str(kept) and "_context_image" in str(kept)
+    assert "next request" not in str(kept)
+    suffix = c.prepare(edited, 100)["kept"]
+    assert "_context_image" in str(suffix) and "[tool 1.1]" in str(suffix)
+    assert "[Tool summary] short" in str(edited)
+
+
 def test_compaction_notifications_survive_history_and_html_export(tmp_path):
     from freehand import control, export, ui
     server = FakeResponses([[say("checkpoint")], [say("finished")]])
@@ -555,6 +575,44 @@ def test_rejected_request_after_manual_compaction_keeps_follow_ups(tmp_path, sen
         else:
             assert items[:len(original)] == original
     assert not a.edited_pending
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_restart_after_compaction_acceptance_does_not_replay_the_saved_follow_up_twice(tmp_path, queued):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    a.call_model = lambda: {"status": "completed", "output": [say('{"keep":[],"summary":"checkpoint"}')]}
+    assert a.compact()
+    a.call_model = lambda: {"status": "completed", "output": [call("bash", 1, command="echo working")]}
+
+    def stop(kind, data):
+        if kind == "tool_start":
+            # Bypass interrupt cleanup, just as if the process died immediately after acceptance.
+            raise SystemExit("abrupt stop")
+
+    a.observer = stop
+    if queued:
+        a.queue_message("queued before acceptance")
+    with pytest.raises(SystemExit, match="abrupt stop"):
+        a.submit("follow-up")
+
+    resumed = mod.Agent(a.h)
+    assert resumed.start()
+    requests = []
+
+    def respond():
+        requests.append(copy.deepcopy(resumed.items))
+        if len(requests) == 1:
+            raise mod.ModelError(400, "invalid message history")
+        return {"status": "completed", "output": [say("recovered")]}
+
+    resumed.call_model = respond
+    # Two identical submissions are still two separate messages.
+    assert resumed.submit("follow-up") == ("replied", "recovered")
+    assert len(requests) == 2
+    for items in (requests[1], transcript(a.h)):
+        users = [c.text(i["content"]) for i in items if i.get("role") == "user"]
+        assert users == [c.PREFIX + "checkpoint" + c.SUFFIX, "follow-up",
+                         *(["queued before acceptance"] if queued else []), "follow-up"]
 
 
 @pytest.mark.parametrize("operation", ["compact", "submit"])

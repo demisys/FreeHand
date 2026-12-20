@@ -251,8 +251,17 @@ def test_view_owns_only_its_images_across_parallel_calls_and_trims(tmp_path, pro
     assert len(edits[0]["viewed"]) == 4 and all(e["viewed"] is None for e in edits[1:])
 
 
-def test_window_fallback_keeps_the_whole_view_batch_with_its_tool(tmp_path):
-    srv = FakeResponses([[cell(1, 'context.view(*(["a.png"] * 18))')], [say("checkpoint")], [say("done")]])
+@pytest.mark.parametrize("sibling", [False, True])
+def test_window_fallback_keeps_the_whole_view_batch_with_its_tool(tmp_path, sibling):
+    view = cell(1, 'context.view(*(["a.png"] * 18))\nprint("z" * 1500)')
+    tools = [view, call("bash", 2, command="echo sibling")] if sibling else [view]
+    replies = iter([tools, [cell(3, 'context.replace("1.2", "checked")\ncontext.save()')], [say("done")]]
+                   if sibling else [tools, [say("done")]])
+
+    def respond(request):
+        return next(replies) if request["tools"] else [say("checkpoint")]
+
+    srv = FakeResponses([respond] * 6)
     a = agent(tmp_path, srv, python_repl="stateless", context_window=32768)
     (tmp_path / "work" / "a.png").write_bytes(PNG)
     try:
@@ -261,9 +270,11 @@ def test_window_fallback_keeps_the_whole_view_batch_with_its_tool(tmp_path):
         a.close_python()
         srv.close()
     assert not srv.requests[1]["tools"]
-    sent = srv.requests[2]["input"]
+    sent = srv.requests[-1]["input"]
+    if sibling:
+        assert "[Tool summary] checked" in json.dumps(sent)
     assert len(images(sent)) == 18
-    assert "[tool 1.1]" in results(sent)[0] and "[image 1.1.1]" in json.dumps(sent)
+    assert any("[tool 1.1]" in output for output in results(sent)) and "[image 1.1.1]" in json.dumps(sent)
 
 
 def nested_view(provider):

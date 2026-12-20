@@ -1083,10 +1083,15 @@ class Agent:
             shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
 
     def rollback_items(self, last_good: Path) -> list[dict[str, Any]]:
-        # Only the compacted prefix was unverified. Input added since then isn't in last_good.
-        items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+        checkpoint = json.loads(last_good.read_text(encoding="utf-8"))
+        items = checkpoint["items"]
         boundary = self.meta.get("pending_compaction_items")
         if boundary is not None:
+            # A restart between acceptance and the end-of-turn save can leave the old boundary in meta.
+            # The checkpoint already includes that saved prefix, but not messages submitted since then.
+            saved = checkpoint.get("accepted_prefix", 0)
+            if saved > boundary and self.items[:saved] == items[:saved]:
+                boundary = saved
             items.extend(self.items[boundary:])
         return items
 
@@ -2100,7 +2105,11 @@ class Agent:
             if self.edited_pending:
                 # This response can edit the transcript again before the end-of-turn save. Checkpoint the
                 # accepted input, not transcript.json, which may already contain a newer edit.
-                write_json(self.state_dir / "transcript.last_good.json", {"items": self.items})
+                accepted: dict[str, Any] = {"items": self.items}
+                if "pending_compaction_items" in m:
+                    # Queued input may be in the accepted request but not yet in transcript.json.
+                    accepted["accepted_prefix"] = self.saved_len
+                write_json(self.state_dir / "transcript.last_good.json", accepted)
                 self.edited_pending = False
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
