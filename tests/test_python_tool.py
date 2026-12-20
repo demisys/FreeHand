@@ -46,7 +46,7 @@ def test_both_tools_reach_each_api_and_run_in_order(tmp_path, mode, provider):
            "openai-chat": lambda: FakeChat([{"tool_calls": tools}, {"content": "done"}]),
            "anthropic": lambda: FakeAnthropic([[tool_use(n, i, **a) for i, (n, a) in enumerate(tools)],
                                                [text("done")]])}[provider]()
-    a = agent(tmp_path, srv, provider, python_repl=mode)
+    a = agent(tmp_path, srv, provider, python_repl=mode, tool_descriptions=True)
     seen = []
     a.observer = lambda kind, data: seen.append((kind, data))
     try:
@@ -63,7 +63,8 @@ def test_both_tools_reach_each_api_and_run_in_order(tmp_path, mode, provider):
         specs = [s.get("function", s) for s in srv.requests[0]["tools"]]
         assert [s["name"] for s in specs] == ["bash", "python"]
         spec = specs[-1]
-        assert spec.get("parameters", spec.get("input_schema")) == tool_specs("user", mode)[1]["parameters"]
+        params = tool_specs("user", mode, tool_descriptions=True)[1]["parameters"]
+        assert spec.get("parameters", spec.get("input_schema")) == params
         assert ("persist" in spec["description"]) == (mode == "stateful")
         assert all(Path(e["output"]).exists() for k, e in seen if k == "tool_start")
         expected = "42\\n[exit 0" if mode == "stateful" else "NameError"

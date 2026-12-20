@@ -213,18 +213,26 @@ thresholds; at most three are sent until the next assistant update. Each user tu
 reasoning do not count as progress reports. Reminders do not start extra model calls, interrupt running tools or
 force the model to continue after a final reply. A long-running tool can delay the next opportunity to remind it.
 
-The bash tool's schema always has a required `description` string, whether or not progress updates are on: a
-brief, user-facing title in the person's language. The field asks for clear active voice, no repeated command text,
-flags or paths, brief descriptions for simple commands and enough context for pipes or unfamiliar options. Web and
-desktop show it during execution and in Activity. Older calls without a description still fall back to Working or the
-actual command. Inside expanded work, each step also uses the description as its title; opening that step
-reveals the full original command and output. Described steps start collapsed; failures still open automatically.
-The description never participates in command execution. The latest description stays visible between commands
-and model calls until a new description replaces it or the turn ends, so fast commands do not make it flash back
-to Working.
-No extra inference request is needed, and no reasoning summary is required.
-
 When disabled, neither the extra prompt nor new reminders are added; earlier conversation history is left intact.
+
+### Tool descriptions
+
+**Settings → General → Tool descriptions** asks the model for a short title in your language with each Bash or
+Python call. This uses output tokens on the existing call, not a separate model request. The setting is independent
+of [progress updates](#progress-updates) and reasoning summaries.
+
+Descriptions default to **on** in interactive sessions, including older interactive sessions, and **off** for
+headless runs (`freehand -p`) and the bare runtime. Set `"tool_descriptions": false` or `true` in
+`~/.freehand/config.json` to override both defaults for new sessions, or in a session's `config.json` before
+resuming it. In the settings panel, choose **This conversation and new ones** or **New conversations**. Changes to
+a working conversation take effect after its current turn. Other conversations keep their settings.
+
+When enabled, the tools require a `description` string. Web and desktop show it as the running status, in Activity
+and as the step title. Open the step for the original command or code and its output. The latest description stays
+visible until another replaces it or the turn ends. The description never participates in execution.
+
+Turning this off removes the argument and its instructions from both tool schemas. Calls without descriptions show
+**Working** and use the command or first line of Python code as the step title. Earlier descriptions stay in history.
 
 ### Optional next-question suggestions (web and desktop)
 
@@ -377,8 +385,9 @@ If no `python3` is found, the CLI can use its own Python. The bundled desktop ap
 A broken launcher or unsupported interpreter reports an error instead of silently switching environments.
 Packages must be installed for that interpreter. Activating a virtual environment in a Bash call does not change it.
 
-A call takes `code` and a user-facing `description`, with optional `timeout_s` and `reset`. The result combines
-stdout and stderr, displays the final expression unless it is `None`, and reports the exit status. Like Bash, it
+A call takes `code`, with optional `timeout_s` and `reset`. It also requires `description` when
+[tool descriptions](#tool-descriptions) are on. The result combines stdout and stderr, displays the final
+expression unless it is `None`, and reports the exit status. Like Bash, it
 uses `bash_timeout_s` (120 seconds by default) and `tool_output_max_chars` (40,000 by default). Full output is saved
 in the session's `log/outputs/` directory. Standard input is unavailable. Code, output and exceptions can appear
 in history and exports; don't put secrets in them.

@@ -1,4 +1,4 @@
-"""Interactive sessions default to progress updates unless told no; an open session changes after its turn."""
+"""Settings for interactive progress reports and tool descriptions take effect between turns."""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,7 @@ import pytest
 import test_server as api
 from freehand import session
 from freehand.runtime import progress
+from freehand.runtime.agent import Agent
 
 client = api.client
 
@@ -33,8 +34,6 @@ def test_default_is_on_and_new_sessions_inherit_the_explicit_choice(client, tmp_
 
 
 def test_headless_and_older_sessions_stay_off(tmp_path):
-    from freehand.runtime.agent import Agent
-
     d = session.create(tmp_path, interactive=False)
     assert "progress_updates" not in json.loads((d / "config.json").read_text())
     assert progress.PROMPT not in Agent(d).prompt
@@ -46,9 +45,10 @@ def test_headless_and_older_sessions_stay_off(tmp_path):
     assert progress.PROMPT not in Agent(d).prompt
 
 
+@pytest.mark.parametrize("key", ["progress_updates", "tool_descriptions"])
 @pytest.mark.parametrize("value", [1, 0, "true", "false", {}, []])
-def test_settings_reject_non_booleans(client, value):
-    assert client.request("/api/settings", {"key": "progress_updates", "value": value})[0] == 400
+def test_settings_reject_non_booleans(client, key, value):
+    assert client.request("/api/settings", {"key": key, "value": value})[0] == 400
 
 
 def test_current_session_can_enable_disable_and_resume_without_rewriting_prompt_file(client, tmp_path):
@@ -82,17 +82,75 @@ def test_busy_session_defers_prompt_change_until_the_turn_ends(client, tmp_path)
     assert progress.PROMPT not in c.agent.prompt and session.read_settings()["progress_updates"] is False
 
 
-def test_automatic_title_call_does_not_inherit_progress_instructions(client, tmp_path):
+def test_description_defaults_and_explicit_choices_for_new_sessions(client, tmp_path):
+    key = "tool_descriptions"
+    assert client.request("/api/settings")[1]["values"][key] is None
+    sid, original = create(client, tmp_path)
+    assert original.state()[key] is True
+    for value in (None, False, True, None):
+        status, saved = client.request("/api/settings", {"key": key, "value": value})
+        assert status == 200 and saved["values"][key] is value
+        _, c = create(client, tmp_path)
+        assert c.state()[key] is (value is not False)
+        assert ("description" in c.agent.tools[0]["parameters"]["required"]) is (value is not False)
+        headless = Agent(session.create(tmp_path, interactive=False))
+        headless.start()
+        assert ("description" in headless.tools[0]["parameters"]["properties"]) is (value is True)
+        assert client.request(f"/api/sessions/{sid}")[1]["state"][key] is True
+
+
+@pytest.mark.parametrize("interactive", [True, False])
+def test_older_sessions_use_their_original_mode_not_current_defaults(tmp_path, interactive):
+    d = session.create(tmp_path, interactive=interactive)
+    path = d / "config.json"
+    cfg = json.loads(path.read_text())
+    cfg.pop("tool_descriptions", None)
+    path.write_text(json.dumps(cfg))
+    session.save_setting("tool_descriptions", not interactive)
+    a = Agent(d)
+    a.start()
+    assert ("description" in a.tools[0]["parameters"]["required"]) is interactive
+    assert json.loads(path.read_text()) == cfg
+
+
+def test_busy_session_defers_description_change_and_resumes_without_changing_progress(client, tmp_path):
+    sid, c = create(client, tmp_path)
+    url = f"/api/sessions/{sid}/config"
+    key = "tool_descriptions"
+    assert client.request(url, {"key": key, "value": 1})[0] == 409
+    original = c.agent.prompt
+    with c.lock:
+        c.busy = True
+    status, result = client.request(url, {"key": key, "value": False})
+    assert status == 200 and result["state"]["pending"][key] is False
+    assert c.state()[key] is True and "description" in c.agent.tools[0]["parameters"]["required"]
+    assert key not in session.read_settings()
+    with c.lock:
+        c.busy = False
+    assert c.apply_pending() is None
+    assert c.state()[key] is False and session.read_settings()[key] is False
+    assert "description" not in c.agent.tools[0]["parameters"]["properties"]
+    c.agent.start()
+    assert c.state()[key] is False and c.agent.prompt == original
+    assert client.request(url, {"key": key, "value": True})[0] == 200
+    assert "description" in c.agent.tools[0]["parameters"]["required"]
+    assert c.state()["progress_updates"] is True and c.agent.prompt == original
+
+
+def test_automatic_title_call_does_not_inherit_progress_or_tool_descriptions(client, tmp_path):
     from fakes import FakeResponses, say
 
     srv = FakeResponses([[say("The result.")], [say("A useful title")]])
     try:
         session.save_setting("api_base", srv.url)
         session.save_setting("progress_updates", True)
+        session.save_setting("tool_descriptions", True)
         _, c = create(client, tmp_path)
         assert c.agent.submit("check this") == ("replied", "The result.")
         assert session.auto_title(c.dir) == "A useful title"
         assert progress.PROMPT in srv.requests[0]["instructions"]
         assert srv.requests[1]["instructions"] == session.TITLE_PROMPT
+        assert "description" in srv.requests[0]["tools"][0]["parameters"]["required"]
+        assert "description" not in srv.requests[1]["tools"][0]["parameters"]["properties"]
     finally:
         srv.close()

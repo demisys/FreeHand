@@ -5492,9 +5492,8 @@ async function openSettings(tab = null, adding = null) {
   // a question asked in place (a dialog cannot open over this one): what would be removed or replaced
   let confirming = null, notifyNote = "";
   window.freehandWorkbench?.resetModels(adding);
-  const progressSession = view.session;
-  const communicationScopes = {progress_updates: progressSession ? "current" : "defaults",
-    next_question: progressSession ? "current" : "defaults"};
+  const settingsSession = view.session;
+  const communicationScopes = {};
   const mcpDraft = { name: "", target: "", pairs: "" };
   await openDialog((box, done) => {
     const alive = () => dialog.open && dialogResolve === done;
@@ -5558,9 +5557,9 @@ async function openSettings(tab = null, adding = null) {
       defaults() {
         const v = data.values;
         pane.append(el("h3", "", "Conversation"));
-        const communicationSetting = (key, words) => {
-          const cls = key === "progress_updates" ? "progress" : "suggestion";
-          const current = communicationScopes[key] === "current" && progressSession === view.session && view.state;
+        const communicationSetting = (key, cls, words) => {
+          communicationScopes[key] ??= settingsSession ? "current" : "defaults";
+          const current = communicationScopes[key] === "current" && settingsSession === view.session && view.state;
           const has = (obj) => Object.prototype.hasOwnProperty.call(obj, key);
           const supported = has(v) && (!current || has(view.state));
           const on = current ? (view.state.pending?.[key] ?? view.state[key]) === true
@@ -5573,9 +5572,9 @@ async function openSettings(tab = null, adding = null) {
               if (enabled && words.warning && !await confirmDialog(words.question, words.warning, words.enable)) return;
               if (!alive()) return;
               if (current) {
-                if (view.session !== progressSession) return;
-                const result = await api(`/api/sessions/${progressSession}/config`, {key, value: enabled});
-                if (view.session === progressSession) setState(result.state);
+                if (view.session !== settingsSession) return;
+                const result = await api(`/api/sessions/${settingsSession}/config`, {key, value: enabled});
+                if (view.session === settingsSession) setState(result.state);
                 data.values[key] = enabled;
                 toast(result.state.busy ? "Applies after the current turn" : words.saved);
                 draw();
@@ -5612,7 +5611,7 @@ async function openSettings(tab = null, adding = null) {
           const row = card(words.title, detail, shown);
           row.classList.add(`${cls}-setting`);
           pane.append(row);
-          if (supported && progressSession && progressSession === view.session) {
+          if (supported && settingsSession && settingsSession === view.session) {
             const scope = el("select");
             for (const [value, label] of [["current", "This conversation and new ones"],
               ["defaults", "New conversations"]]) {
@@ -5624,21 +5623,28 @@ async function openSettings(tab = null, adding = null) {
             scope.setAttribute("aria-label", words.apply);
             scope.addEventListener("change", () => { communicationScopes[key] = scope.value; draw(); });
             const scopeCard = card(words.apply, "", scope);
-            scopeCard.classList.add(`${cls}-scope`);
+            scopeCard.classList.add("communication-scope", `${cls}-scope`);
             pane.append(scopeCard);
             if (current && Object.prototype.hasOwnProperty.call(view.state.pending || {}, key)) {
               pane.append(el("p", "lede", "Applies after the current turn"));
             }
           }
         };
-        communicationSetting("progress_updates", {
+        communicationSetting("progress_updates", "progress", {
           title: "Progress updates", default: true,
           saved: "Progress updates saved", apply: "Apply progress updates to",
           detail: "Brief updates before tools, at key findings and when work goes quiet. On by default.",
           restart: "Restart the local service to use progress updates. Reloading the window only refreshes "
             + "the interface.",
         });
-        communicationSetting("next_question", {
+        communicationSetting("tool_descriptions", "descriptions", {
+          title: "Tool descriptions", default: true,
+          saved: "Tool descriptions saved", apply: "Apply tool descriptions to",
+          detail: "The model describes each tool call using extra output tokens. On by default.",
+          restart: "Restart the local service to use tool descriptions. Reloading the window only refreshes "
+            + "the interface.",
+        });
+        communicationSetting("next_question", "suggestion", {
           title: "Next question", question: "Enable next-question suggestions?", enable: "Enable suggestions",
           saved: "Next-question suggestions saved", apply: "Apply next-question suggestions to",
           detail: "A suggested next message after a reply. Tab or → accepts; nothing is sent automatically. Off by default.",

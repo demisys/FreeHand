@@ -87,16 +87,17 @@ Commands and network → Python tool**. Undo, Revert, Put back and rewind discar
 - While the model works, its Working line stays at the foot of the turn and what it says comes in above it, the
   words at an even pace; when the turn ends, that folds into the line, which heads the turn as Worked for…, and
   the answer glides into place under it.
-- Bash commands and Python cells take a brief description, shown as the running status instead of Working and in
-  Activity. It does not depend on reasoning summaries; the command and
-  output are still available by expanding the work. The latest description stays through subsequent model calls,
-  until another description or the turn ends; turns without descriptions keep the usual fallback.
+- **Settings → General → Tool descriptions** asks the model for a brief title with each Bash command and Python
+  cell. It's on by default in conversations and uses extra output tokens, independently of **Progress updates**.
+  Choose **This conversation and new ones** or **New conversations**. Changes apply after the current turn.
+  The latest title appears in Activity and in place of Working until another description or the end of the turn.
+  Turning it off [removes the request for titles](config.md#tool-descriptions) but keeps earlier descriptions.
 - Web and desktop do not display intermediate reasoning summaries, either live or in historical work. Work uses
   tool descriptions instead. This does not disable model reasoning, change requests, or remove stored session data;
   the terminal's `/thinking` setting remains independent.
 - Inside expanded work, each Bash or Python step uses its description as the title. Open the step to inspect
   the original command or code and its output. Described steps start collapsed, including while running; failed
-  steps still open automatically. Older steps without descriptions continue to show the command as their title.
+  steps still open automatically. Steps without descriptions show the command or the first line of Python code.
 - Work does not show “Ran X commands” group headers or command totals after Working/Worked. Opening a turn
   goes directly to the readable steps; elapsed time remains visible.
 - Working/Worked summaries include failed and stopped command counts even when collapsed. A stopped command is

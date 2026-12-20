@@ -473,6 +473,7 @@ def test_print_mode_writes_the_summary_to_stdout(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert captured.out == "said hi\n" and " ├─ $ echo hi" in captured.err
     assert srv.requests[0]["model"] == "test-model"
+    assert "description" not in srv.requests[0]["tools"][0]["parameters"]["properties"]
     assert srv.requests[0]["input"][0]["content"][0]["text"].endswith("</context>\n\nsay hi\n")
 
 

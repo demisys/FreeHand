@@ -33,6 +33,7 @@ OUTPUT_MAX = 20000            # characters of a command's output sent to an inte
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
 IMAGES_MAX = 8
+COMMUNICATION_SETTINGS = ("progress_updates", "tool_descriptions", "next_question")
 
 
 
@@ -353,8 +354,8 @@ class Controller:
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
                 "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
-                "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
-                "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
+                "compaction": cfg.get("compaction"), "suggestion_turn": self.suggestion_turn,
+                **{key: cfg.get(key) is True for key in COMMUNICATION_SETTINGS},
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
@@ -1156,7 +1157,7 @@ class Controller:
             if value not in offered:
                 raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
                                    else f"The reasoning effort of {model} cannot be set.")
-        if key in ("progress_updates", "next_question"):
+        if key in COMMUNICATION_SETTINGS:
             if type(value) is not bool:
                 raise ControlError(f"{key} must be true or false.")
         elif key == "compaction":

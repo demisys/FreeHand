@@ -211,6 +211,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reasoning_summary": None,
     "service_tier": None,
     "progress_updates": False,
+    "tool_descriptions": False,
     "max_output_tokens": None,
     "parallel_tool_calls": True,
     "keep_reasoning_items": True,
@@ -249,6 +250,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
+        "tool_descriptions": "ask for a brief title with each tool call; interactive sessions default to true",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
@@ -280,7 +282,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 }
 
-def tool_specs(user: str = "root", python_repl: str = "off") -> list[dict[str, Any]]:
+
+def tool_specs(user: str = "root", python_repl: str = "off", *,
+               tool_descriptions: bool = False) -> list[dict[str, Any]]:
     """Fresh schemas for the tools available in this session."""
     specs = _tool_specs(user)
     params = specs[0]["parameters"]
@@ -325,6 +329,12 @@ def tool_specs(user: str = "root", python_repl: str = "off") -> list[dict[str, A
                 "required": ["code", "description"], "additionalProperties": False,
             },
         })
+    if not tool_descriptions:
+        # Omit the argument entirely so the model gets neither the instructions nor an optional field to fill.
+        for spec in specs:
+            params = spec["parameters"]
+            del params["properties"]["description"]
+            params["required"].remove("description")
     return specs
 
 
@@ -813,7 +823,8 @@ class Agent:
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user, self.cfg.get("python_repl", "off"))
+        return tool_specs(self.user, self.cfg.get("python_repl", "off"),
+                          tool_descriptions=self.cfg.get("tool_descriptions") is True)
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -961,8 +972,9 @@ class Agent:
             if not isinstance(data, dict):
                 raise ValueError("config.json must be a JSON object")
             _compaction.validate(data.get("compaction"))
-            if "progress_updates" in data and type(data["progress_updates"]) is not bool:
-                raise ValueError("progress_updates must be true or false")
+            for key in ("progress_updates", "tool_descriptions"):
+                if key in data and type(data[key]) is not bool:
+                    raise ValueError(f"{key} must be true or false")
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
@@ -971,6 +983,13 @@ class Agent:
             data["python_repl"] = "off"
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
+        # Interactive sessions predating the switch always requested descriptions. Bare runs have no session.json.
+        if "tool_descriptions" not in data and (self.h / "session.json").is_file():
+            try:
+                info = read_json(self.h / "session.json", {})
+            except (OSError, ValueError):
+                info = {}
+            cfg["tool_descriptions"] = isinstance(info, dict) and info.get("interactive") is True
         if not data.get("api_key_env"):
             # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
             cfg["api_key_env"] = None
