@@ -954,14 +954,14 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 out += [f"{fence}python", export.command_source("python", args), fence, ""]
             elif ev.get("tool") in export.FILE_TOOLS:
                 out += [f"`{ev['tool']}` {export.command_source(ev['tool'], args)}", ""]
-                if ev.get("not_run"):
-                    out += [str(ev["not_run"]), ""]
-                elif ev["tool"] == "apply_patch" and not ev.get("native"):
+                if ev["tool"] == "apply_patch" and not ev.get("native") and not ev.get("not_run"):
                     out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
             elif ev.get("tool") == "finish":
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
+            if ev.get("not_run"):
+                out += [str(ev["not_run"]), ""]
         elif kind == "tool_result" and ev.get("tool") in export.FILE_TOOLS and ev.get("output"):
             lines = export.command_output({"result": ev, "args": args}).splitlines()
             if len(lines) > max_output_lines:

@@ -105,6 +105,37 @@ def iter_sse(lines: Any) -> Iterator[tuple[str | None, str]]:
         yield event, "\n".join(data)
 
 
+def _stream_result(kind: str, event: dict[str, Any], items: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
+    """Reconcile the two sources of completed items identically on SSE and WebSocket."""
+    final = dict(event.get("response") or {})
+    if kind == "response.incomplete":
+        final["status"] = "incomplete"
+    if not items:
+        return final
+
+    # Some services omit the final output. If they send both copies of executable source, neither may
+    # contradict the other. Repeated delivery of the same done event is not a second invocation.
+    terminal = final.get("output") or []
+    output: list[dict[str, Any]] = []
+    previous = None
+    for index, item in sorted(items, key=lambda pair: pair[0]):
+        if index == previous and "custom_tool_call" in (item.get("type"), output[-1].get("type")):
+            if item != output[-1]:
+                raise StreamInterrupted("conflicting tool calls at the same output index")
+            continue
+        if terminal and item.get("type") == "custom_tool_call":
+            other = terminal[index] if 0 <= index < len(terminal) else None
+            fields = ("type", "call_id", "name", "input")
+            if not isinstance(other, dict) or any(other.get(k) != item.get(k) for k in fields):
+                raise StreamInterrupted("inconsistent custom tool call in the final response")
+            if other.get("status", "completed") != "completed":
+                item = {**item, "status": "incomplete"}
+        output.append(item)
+        previous = index
+    final["output"] = output
+    return final
+
+
 def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
     """Assemble a streamed Responses API call into the response object a non-streamed call returns.
     Output items come from `response.output_item.done` (complete items, including encrypted reasoning); the final
@@ -123,10 +154,7 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
             items.append((int(d.get("output_index", len(items))), d["item"]))
         elif kind in ("response.completed", "response.incomplete"):
-            final = dict(d.get("response") or {})
-            if items:
-                final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
-            return final
+            return _stream_result(kind, d, items)
         elif kind == "response.failed":
             err = (d.get("response") or {}).get("error") or {}
             raise StreamFailure(err.get("code"), json.dumps({"error": err}))
@@ -213,13 +241,22 @@ def _image_info(part: dict[str, Any]) -> dict[str, Any]:
 
 
 def _wire_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Image references live in the editable transcript, not the providers' content schemas."""
+    """Image references and converted call formats belong to the transcript, not the wire schemas."""
     def clean(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        if not any(isinstance(p, dict) and "_context_image" in p for p in parts):
+        if not any(isinstance(p, dict) and ("_context_image" in p or "_custom_tool" in p) for p in parts):
             return parts
-        return [{k: v for k, v in p.items() if k != "_context_image"} if isinstance(p, dict) else p for p in parts]
+        return [{k: v for k, v in p.items() if k not in ("_context_image", "_custom_tool")}
+                if isinstance(p, dict) else p for p in parts]
 
-    return [map_content(item, clean) for item in items]
+    out = []
+    for item in items:
+        item = map_content(item, clean)
+        if item.get("tool_calls"):
+            calls = clean(item["tool_calls"])
+            if calls is not item["tool_calls"]:
+                item = {**item, "tool_calls": calls}
+        out.append(item)
+    return out
 
 
 def _data_url(url: str) -> tuple[str, str] | None:
@@ -246,6 +283,24 @@ def python_tool_format(cfg: dict[str, Any]) -> str:
             and cfg.get("python_tool_format") == "custom"):
         return "custom"
     return "function"
+
+
+def _valid_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _checked_calls(response: dict[str, Any]) -> dict[str, Any]:
+    # Without an unambiguous identity we cannot send a result, even a refusal. Reject the entire reply
+    # before dispatching any side effects so the normal transport retry can obtain a usable one.
+    seen = set()
+    for item in response.get("output") or []:
+        if item.get("type") not in RESPONSE_CALLS:
+            continue
+        call_id = item.get("call_id")
+        if not _valid_id(call_id) or not _valid_id(item.get("name")) or call_id in seen:
+            raise StreamInterrupted("invalid or duplicate tool call identity in response")
+        seen.add(call_id)
+    return response
 
 
 def _response_arguments(item: dict[str, Any]) -> str:
@@ -282,6 +337,8 @@ class Responses:
         pending = {}
         for item in items:
             kind, call_id = item.get("type"), item.get("call_id")
+            if not _valid_id(call_id):
+                continue
             if kind in RESPONSE_CALLS:
                 pending[kind + "_output", call_id] = item
             elif kind in RESPONSE_RESULTS:
@@ -376,8 +433,8 @@ class Responses:
     def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """What of the transcript can go out. With store=false a reasoning item verifies only by its encrypted content,
         so one without it (cut off, or written by hand) would fail every later request; it stays in the transcript."""
-        return [it for it in items if not (isinstance(it, dict) and it.get("type") == "reasoning"
-                                           and not it.get("encrypted_content"))]
+        return [it for it in items if not (it.get("type") == "reasoning" and not it.get("encrypted_content"))
+                and (it.get("type") not in RESPONSE_CALLS + RESPONSE_RESULTS or _valid_id(it.get("call_id")))]
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
@@ -423,7 +480,7 @@ class Responses:
         if self.steerable(agent):
             ws = _wsclient()
             try:
-                return self.send_ws(agent, url, headers, body)
+                return _checked_calls(self.send_ws(agent, url, headers, body))
             except ws.HandshakeError as exc:
                 if exc.status in (401, 429) or exc.status >= 500:
                     raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
@@ -437,8 +494,9 @@ class Responses:
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
         # read_stream returns only a completed or incomplete response; a service that ignored "stream" (or a JSON
         # route) answers with one object, which must be one too.
-        return check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")
-                                and isinstance(d.get("output", []), list))
+        check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")
+                         and isinstance(d.get("output", []), list))
+        return _checked_calls(out)
 
 
     def steerable(self, agent: Any) -> bool:
@@ -546,10 +604,8 @@ class Responses:
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
                             items.append((int(d.get("output_index", len(items))), d["item"]))
                         elif kind in ("response.completed", "response.incomplete"):
-                            final = dict(d.get("response") or {})
+                            final = _stream_result(kind, d, items)
                             agent.observe_usage(final.get("usage") or {}, requested_at_ms)
-                            if items:
-                                final["output"] = [it for _, it in sorted(items, key=lambda p: p[0])]
                             output.extend(final.get("output") or [])
                             if last is not None:
                                 agent.account(last)               # an earlier response of the chain
@@ -1869,8 +1925,11 @@ def to_anthropic(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 inp = json.loads(_response_arguments(it))
             except ValueError:
                 inp = {}
-            push("assistant", [{"type": "tool_use", "id": _anthropic_id(it.get("call_id"), id_map),
-                                "name": it.get("name"), "input": inp if isinstance(inp, dict) else {}}])
+            block = {"type": "tool_use", "id": _anthropic_id(it.get("call_id"), id_map),
+                     "name": it.get("name"), "input": inp if isinstance(inp, dict) else {}}
+            if t == "custom_tool_call":
+                block["_custom_tool"] = True
+            push("assistant", [block])
         elif t in RESPONSE_RESULTS:
             o = it.get("output")
             push("user", [{"type": "tool_result", "tool_use_id": _anthropic_id(it.get("call_id"), id_map),
@@ -1905,10 +1964,31 @@ def _responses_parts(blocks: list[Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _restore_call(call: dict[str, Any], name: str, arguments: str, custom: set[str]) -> dict[str, Any]:
+    # Python function calls can also have just a code argument. Never infer the original form from its shape.
+    key = call.get("id")
+    if call.get("_custom_tool"):
+        try:
+            args = json.loads(arguments)
+        except (TypeError, ValueError):
+            args = None
+        if isinstance(args, dict) and set(args) == {"code"} and isinstance(args["code"], str):
+            custom.add(key)
+            return {"type": "custom_tool_call", "call_id": key, "name": name, "input": args["code"]}
+    return {"type": "function_call", "call_id": key, "name": name, "arguments": arguments}
+
+
+def _restore_result(key: str, output: str, custom: set[str]) -> dict[str, Any]:
+    kind = "custom_tool_call_output" if key in custom else "function_call_output"
+    custom.discard(key)  # A later turn can reuse the same ID for a different call.
+    return {"type": kind, "call_id": key, "output": output}
+
+
 def to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A Messages API transcript as Responses items. Thinking blocks only verify for the model that wrote them, so
     they are left out; an image inside a tool result follows the output as a user message."""
     out: list[dict[str, Any]] = []
+    custom: set[str] = set()
     for it in items:
         role, c = it.get("role"), it.get("content")
         if role == "system":
@@ -1924,8 +2004,7 @@ def to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     if texts:
                         out.append({"type": "message", "role": "assistant", "content": texts})
                         texts = []
-                    out.append({"type": "function_call", "call_id": b.get("id"), "name": b.get("name"),
-                                "arguments": json.dumps(b.get("input") or {})})
+                    out.append(_restore_call(b, b.get("name"), json.dumps(b.get("input") or {}), custom))
             if texts:
                 out.append({"type": "message", "role": "assistant", "content": texts})
         elif role == "user":
@@ -1935,7 +2014,7 @@ def to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     rc = b.get("content")
                     sub = _responses_parts(rc) if isinstance(rc, list) else []
                     text = _plain(rc) if isinstance(rc, list) else str(rc or "")
-                    out.append({"type": "function_call_output", "call_id": b.get("tool_use_id"), "output": text})
+                    out.append(_restore_result(b.get("tool_use_id"), text, custom))
                     images = [p for p in sub if p["type"] == "input_image"]
                     if images:
                         out.append({"type": "message", "role": "user", "content": images})
@@ -1957,6 +2036,8 @@ def responses_to_chat(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if t in RESPONSE_CALLS:
             call = {"id": it.get("call_id"), "type": "function",
                     "function": {"name": it.get("name") or "", "arguments": _response_arguments(it)}}
+            if t == "custom_tool_call":
+                call["_custom_tool"] = True
             if out and out[-1].get("role") == "assistant":
                 out[-1].setdefault("tool_calls", []).append(call)
             else:
@@ -1983,6 +2064,7 @@ def responses_to_chat(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def chat_to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """A Chat Completions transcript as Responses items. Vendor-specific reasoning fields are left out."""
     out: list[dict[str, Any]] = []
+    custom: set[str] = set()
     for it in items:
         role, c = it.get("role"), it.get("content")
         if role in ("system", "developer"):
@@ -1997,11 +2079,9 @@ def chat_to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 out.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
             for tc in it.get("tool_calls") or []:
                 fn = tc.get("function") or {}
-                out.append({"type": "function_call", "call_id": tc.get("id"), "name": fn.get("name"),
-                            "arguments": fn.get("arguments") or "{}"})
+                out.append(_restore_call(tc, fn.get("name"), fn.get("arguments") or "{}", custom))
         elif role == "tool":
-            out.append({"type": "function_call_output", "call_id": it.get("tool_call_id"),
-                        "output": c if isinstance(c, str) else _plain(c)})
+            out.append(_restore_result(it.get("tool_call_id"), c if isinstance(c, str) else _plain(c), custom))
     return out
 
 

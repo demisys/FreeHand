@@ -4,7 +4,8 @@ import json
 import pytest
 
 from fake_providers import _Server
-from fakes import FakeResponses, call, custom, make_session, run_runner, say, send_json, transcript
+from fake_ws import FakeResponsesWS
+from fakes import FakeResponses, call, custom, make_session, run_runner, say, send_json, stream_events, transcript
 from freehand import control, session
 from freehand.runtime import compaction, providers
 from freehand.runtime.agent import Agent, tool_specs
@@ -61,6 +62,27 @@ def test_custom_configuration_and_provider_switch(tmp_path):
     assert a.items[1] == {"role": "tool", "tool_call_id": tc["id"], "content": "ok"}
     a.switch_api("original", providers.RESPONSES)
     assert a.tools[0]["type"] == "custom" and not a.provider.open_calls(a.items)
+    assert a.provider.body(a, False)["input"] == [
+        {"type": "custom_tool_call", "call_id": "call_1", "name": "python", "input": 'print("ok")'},
+        {"type": "custom_tool_call_output", "call_id": "call_1", "output": "ok"},
+    ]
+
+
+@pytest.mark.parametrize("other", [providers.ANTHROPIC, providers.CHAT, providers.COPILOT])
+def test_mixed_python_history_keeps_its_original_format_across_apis(other):
+    api = providers.Responses()
+    items = [custom(1, "x = 1"), api.tool_result("call_1", "first", custom=True),
+             call("python", 2, code="x = 2"), api.tool_result("call_python_2", "second")]
+    converted = providers.convert(items, providers.RESPONSES, other)
+    wire = providers._wire_items(converted)
+    if other == providers.ANTHROPIC:
+        assert wire[0]["content"] == [
+            {"type": "tool_use", "id": "call_1", "name": "python", "input": {"code": "x = 1"}}]
+    else:
+        assert wire[0]["tool_calls"] == [{"type": "function", "id": "call_1", "function": {
+            "name": "python", "arguments": json.dumps({"code": "x = 1"})}}]
+    back = providers.convert(converted, other, providers.RESPONSES)
+    assert back == [{k: v for k, v in it.items() if k != "id"} for it in items]
 
 
 @pytest.mark.parametrize("mode,format_", [("off", "custom"), ("stateful", "custom"), ("stateless", "custom"),
@@ -104,9 +126,88 @@ def test_custom_rejects_mismatched_formats_invalid_inputs_and_incomplete_source(
             (item["type"] + "_output", item["call_id"]) for _, (item,) in replies[:-1]]
         assert all("not run" in r["output"] for r in results[:2])
         assert [e["status"] for e in control.history(a.h) if e["type"] == "tool"] == ["not run"] * 5
+        markdown = session.export_markdown(a.h)
+        assert markdown.count("the response was cut off before this call was complete; it was not run") == 2
     finally:
         a.close_python()
         srv.close()
+
+
+@pytest.mark.parametrize("ws", [False, True], ids=["sse", "websocket"])
+@pytest.mark.parametrize("fault", ["incomplete-event", "incomplete-item", "different-source", "duplicate-done",
+                                    "conflicting-done", "duplicate-id"])
+def test_streamed_custom_source_must_be_complete_and_run_once(tmp_path, monkeypatch, ws, fault):
+    code = 'with open("marker", "a") as f: f.write("x")'
+    item = custom(1, code)
+
+    def events(response):
+        for event in stream_events(response):
+            if event.get("item") == item:
+                if fault == "duplicate-done":
+                    yield event
+                if fault == "conflicting-done":
+                    yield {**event, "item": {**item, "input": "print(123)"}}
+                if fault == "duplicate-id":
+                    yield {**event, "output_index": event["output_index"] + 1, "item": {**item, "id": "ctc_other"}}
+            if event["type"] == "response.completed" and item in response["output"]:
+                if fault == "incomplete-event":
+                    event["type"] = "response.incomplete"
+                else:
+                    final = dict(item)
+                    if fault == "incomplete-item":
+                        final["status"] = "incomplete"
+                    if fault == "different-source":
+                        final["input"] += " + 1"
+                    event["response"]["output"] = [final if i == item else i for i in response["output"]]
+            yield event
+
+    monkeypatch.setattr("fake_ws.stream_events" if ws else "fakes.stream_events", events)
+    srv = (FakeResponsesWS if ws else FakeResponses)([[item], [say("done")]])
+    a = agent(tmp_path, srv, **RAW, mid_turn_steering=ws)
+    a.steerable = ws
+    a._sleep = lambda seconds: None
+    try:
+        assert a.submit("test") == ("replied", "done")
+        marker = tmp_path / "work/marker"
+        if fault == "duplicate-done":
+            assert marker.read_text() == "x"
+            assert sum(i["type"] == "custom_tool_call" for i in a.items) == 1
+        else:
+            assert not marker.exists() and not a.meta.get("python_calls")
+        assert not a.provider.open_calls(a.items)
+    finally:
+        a.close_python()
+        srv.close()
+
+
+@pytest.mark.parametrize("field,value", [("call_id", None), ("call_id", ""), ("call_id", []), ("name", {})])
+def test_malformed_custom_identity_is_retried_without_running_or_replaying(tmp_path, field, value):
+    bad = {**custom(1, 'write_file("bad", "not run")'), field: value}
+    srv = FakeResponses([[bad], [say("done")]])
+    a = agent(tmp_path, srv, **RAW, stream=False)
+    a._sleep = lambda seconds: None
+    try:
+        assert a.submit("test") == ("replied", "done")
+        assert not (tmp_path / "work/bad").exists() and not a.meta.get("python_calls")
+        assert srv.requests[1]["input"] == srv.requests[0]["input"]
+        assert Agent(a.h).start()
+    finally:
+        a.close_python()
+        srv.close()
+
+
+def test_old_malformed_custom_pair_does_not_break_resume(tmp_path):
+    a = Agent(make_session(tmp_path, "http://127.0.0.1:1"))
+    a.start()
+    a.items = [a.provider.note("before"), {**custom(1, "print(42)"), "call_id": []},
+               {"type": "custom_tool_call_output", "call_id": [], "output": "unknown tool python"},
+               a.provider.note("after")]
+    a.save_transcript()
+    a.save_meta()
+    resumed = Agent(a.h)
+    assert resumed.start()
+    assert resumed.provider.body(resumed, False)["input"] == [a.items[0], a.items[-1]]
+    assert resumed.items == a.items
 
 
 def test_custom_trim_in_copied_runtime(tmp_path):
