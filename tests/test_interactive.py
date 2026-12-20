@@ -247,6 +247,21 @@ def test_bash_tool_names_the_real_account(tmp_path):
 
 
 # ---- sessions --------------------------------------------------------------------------------------------------------- #
+def test_new_keeps_the_current_session_when_defaults_break_and_retries_after_repair(tmp_path):
+    settings = {"api_base": "http://127.0.0.1:1", "model": "offline"}
+    session.write_settings(settings)
+    original = session.create(tmp_path, interactive=True)
+    app = ui.Interactive(original, tmp_path)
+    session.write_settings({**settings, "tool_descriptions": "false"})
+    app.handle("/new")
+    assert app.dir == original and app.agent.cfg["api_base"] == settings["api_base"]
+    assert list(session.sessions_dir().iterdir()) == [original]
+    session.write_settings({**settings, "tool_descriptions": False})
+    app.handle("/new")
+    assert app.dir != original and app.agent.cfg["api_base"] == settings["api_base"]
+    assert app.agent.cfg["tool_descriptions"] is False
+
+
 def test_interactive_session_layout_and_user_settings(tmp_path):
     session.save_setting("model", "gpt-6.1-sol")
     session.save_setting("reasoning_effort", "medium")

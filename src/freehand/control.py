@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import export, hooks, inputs, session, ui
+from freehand import export, hooks, inputs, session, ui, workbench_state
 from freehand.runtime.agent import DISABLED_PYTHON, Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -245,37 +245,10 @@ def _restore_when_idle(method: Callable) -> Callable:
     return restore
 
 
-class CommunicationDefaults:
-    """Of the settings chosen in this service, only the latest choice for each key can update new sessions."""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.pending: dict[str, Path] = {}
-
-    def defer(self, key: str, owner: Path) -> None:
-        with self.lock:
-            self.pending[key] = owner
-
-    def save(self, key: str, value: bool | None, *, deferred_by: Path | None = None) -> None:
-        with self.lock:
-            if deferred_by is not None and self.pending.get(key) != deferred_by:
-                return
-            if value is None:
-                with session._settings_lock():
-                    data = session.read_settings()
-                    data.pop(key, None)
-                    session.write_settings(data)
-            else:
-                session.save_setting(key, value)
-            self.pending.pop(key, None)
-
-
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path, *, persist_user_defaults: bool = True,
-                 defaults: CommunicationDefaults | None = None) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, *, persist_user_defaults: bool = True) -> None:
         self.dir, self.cwd = session_dir, cwd
         self.persist_user_defaults = persist_user_defaults
-        self.defaults = defaults or CommunicationDefaults()
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
@@ -1205,7 +1178,7 @@ class Controller:
         with self.lock:
             if self.busy:
                 if self.persist_user_defaults and key in COMMUNICATION_SETTINGS:
-                    self.defaults.defer(key, self.dir)
+                    workbench_state.defer_default(key, self.dir.name)
                 self.pending[key] = value
                 return
             self._apply_setting(key, value)
@@ -1234,6 +1207,6 @@ class Controller:
             if key in ("model", "reasoning_effort"):
                 session.save_session_setting(self.agent.cfg, key, value)
             elif key in COMMUNICATION_SETTINGS:
-                self.defaults.save(key, value, deferred_by=self.dir if deferred else None)
+                workbench_state.save_default(key, value, deferred_by=self.dir.name if deferred else None)
             else:
                 session.save_setting(key, value)

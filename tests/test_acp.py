@@ -140,6 +140,24 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
     assert not json.loads((session.sessions_dir() / sid / "config.json").read_text())["project_instructions"]
 
 
+def test_new_session_refuses_invalid_defaults_edited_after_initialization(peers, tmp_path):
+    endpoint = "http://127.0.0.1:1"
+    session.save_setting("api_base", endpoint)
+    session.set_trust(tmp_path, True)
+    valid = session.read_settings()
+    peer = peers()
+    peer.initialize()
+    session.write_settings({**valid, "tool_descriptions": "false"})
+    reply = peer.response(peer.send("session/new", {"cwd": str(tmp_path), "mcpServers": []}))
+    assert reply.get("error", {}).get("code") == -32602
+    assert not list(session.sessions_dir().glob("*"))
+    session.write_settings({**valid, "tool_descriptions": False})
+    sid = peer.new(tmp_path)
+    cfg = json.loads((session.sessions_dir() / sid / "config.json").read_text())
+    assert cfg["api_base"] == endpoint and cfg["project_instructions"] is True
+    assert cfg["tool_descriptions"] is False
+
+
 def test_only_new_orca_sessions_get_details_and_orchestration_notes(peers, tmp_path):
     editor = peers()
     editor.request("initialize", {"protocolVersion": 1, "clientInfo": {"name": "editor", "version": "1"}})

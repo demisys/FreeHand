@@ -162,7 +162,8 @@ def test_busy_session_defers_description_change_and_resumes_without_changing_pro
     assert c.state()["progress_updates"] is True and c.agent.prompt == original
 
 
-def test_newer_defaults_only_choice_survives_a_pending_session_change(client, tmp_path):
+@pytest.mark.parametrize("another_service", [False, True])
+def test_newer_defaults_only_choice_survives_a_pending_session_change(client, tmp_path, another_service):
     key = "tool_descriptions"
     session.save_setting(key, True)
     sid, c = create(client, tmp_path)
@@ -170,7 +171,12 @@ def test_newer_defaults_only_choice_survives_a_pending_session_change(client, tm
         c.busy = True
     status, result = client.request(f"/api/sessions/{sid}/config", {"key": key, "value": False})
     assert status == 200 and result["state"]["pending"][key] is False
-    assert client.request("/api/settings", {"key": key, "value": True})[0] == 200
+    writer = api.Client(tmp_path) if another_service else client
+    try:
+        assert writer.request("/api/settings", {"key": key, "value": True})[0] == 200
+    finally:
+        if another_service:
+            writer.close()
     with c.lock:
         c.busy = False
         assert c.apply_pending() is None
