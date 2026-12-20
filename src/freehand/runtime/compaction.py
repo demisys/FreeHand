@@ -10,6 +10,11 @@ import hashlib
 import json
 from typing import Any
 
+try:
+    from .context_edit import only_views
+except ImportError:
+    from context_edit import only_views
+
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
 PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
 SUFFIX = "\n</summary>"
@@ -169,7 +174,7 @@ def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
 
 
 def user_start(item: dict[str, Any]) -> bool:
-    return (item.get("role") == "user" and not calls_and_results(item)[1]
+    return (item.get("role") == "user" and not calls_and_results(item)[1] and not only_views(item)
             and not text(item.get("content")).startswith(("[harness]", PREFIX)))
 
 

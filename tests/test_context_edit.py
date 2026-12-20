@@ -251,6 +251,90 @@ def test_view_owns_only_its_images_across_parallel_calls_and_trims(tmp_path, pro
     assert len(edits[0]["viewed"]) == 4 and all(e["viewed"] is None for e in edits[1:])
 
 
+def test_window_fallback_keeps_the_whole_view_batch_with_its_tool(tmp_path):
+    srv = FakeResponses([[cell(1, 'context.view(*(["a.png"] * 18))')], [say("checkpoint")], [say("done")]])
+    a = agent(tmp_path, srv, python_repl="stateless", context_window=32768)
+    (tmp_path / "work" / "a.png").write_bytes(PNG)
+    try:
+        assert a.submit("inspect " + "x" * 4000) == ("replied", "done")
+    finally:
+        a.close_python()
+        srv.close()
+    assert not srv.requests[1]["tools"]
+    sent = srv.requests[2]["input"]
+    assert len(images(sent)) == 18
+    assert "[tool 1.1]" in results(sent)[0] and "[image 1.1.1]" in json.dumps(sent)
+
+
+def nested_view(provider):
+    info = {"ref": "8.1.1", "name": "a.png"}
+    label = {"type": "input_text", "text": context_edit.image_label(info)}
+    # A direct edit moved the view to another tool's result, next to an unmarked copy.
+    output = [label, image_part(PNG), label, {**image_part(PNG), "_context_image": info}]
+    api = providers.Responses()
+    items = [call("bash", 1, command="view"), api.tool_result("call_bash_1", "ok\n[tool 8.1]"),
+             call("bash", 2, command="other"), api.tool_result("call_bash_2", output)]
+    return providers.convert(items, providers.RESPONSES, provider)
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.ANTHROPIC])
+def test_nested_view_metadata_stays_local(tmp_path, provider):
+    srv = scripted(provider, [("done", [])])
+    a = agent(tmp_path, srv, provider)
+    a.items = nested_view(provider)
+    try:
+        assert a.submit("please check") == ("replied", "done")
+    finally:
+        srv.close()
+    sent = json.dumps(srv.requests[0])
+    assert "_context_image" not in sent
+    assert sent.count(image_part(PNG)["image_url"].split(",")[1]) == 2
+    assert "_context_image" in json.dumps(transcript(a.h))
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.ANTHROPIC])
+@pytest.mark.parametrize("target", ["8.1.1", "8.1"])
+def test_nested_view_inventory_and_removal_keep_other_result_parts(tmp_path, monkeypatch, provider, target):
+    monkeypatch.setenv("FREEHAND_SESSION", str(tmp_path))
+    (tmp_path / "transcript.json").write_text(json.dumps({"items": nested_view(provider)}))
+    editor = context_edit.Context()
+    editor._start_cell("9.1")
+    assert editor.images() == [{"ref": "8.1.1", "name": "a.png"}]
+    editor.remove(target)
+    editor.save()
+    assert editor.images() == []
+    items = transcript(tmp_path)
+    result = items[-1]
+    parts = result["output"] if provider == providers.RESPONSES else result["content"][0]["content"]
+    assert len(parts) == 2 and parts[0]["text"] == "[image 8.1.1] a.png" and "_context_image" not in parts[1]
+    assert ("[tool 8.1]" in json.dumps(items)) == (target == "8.1.1")
+    assert not providers.get(provider).open_calls(items)
+
+
+def test_later_call_can_remove_a_pending_view_without_renumbering(tmp_path):
+    srv = FakeResponses([
+        [cell(1, 'context.view("a.png", "a.png")'),
+         cell(2, 'context.remove(context.images()[0]["ref"], "1.1.9")\ncontext.save()'),
+         cell(3, 'context.cancel()\ncontext.remove(context.images()[0]["ref"])\ncontext.save()')],
+        [cell(4, 'print(context.images())')],
+        [say("done")],
+    ])
+    a = agent(tmp_path, srv, python_repl="stateful")
+    (tmp_path / "work" / "a.png").write_bytes(PNG)
+    try:
+        assert a.submit("inspect") == ("replied", "done")
+    finally:
+        a.close_python()
+        srv.close()
+    sent = srv.requests[1]["input"]
+    assert images(sent) == [image_part(PNG)]
+    viewed, error = results(sent)
+    assert "[tool 1.1]" in viewed and "1.1.9" in error and "[tool 1.2]" in error
+    assert "[image 1.1.2]" in json.dumps(sent) and "[image 1.1.1]" not in json.dumps(sent)
+    inventory = results(srv.requests[2]["input"])[-1]
+    assert "'1.1.2'" in inventory and "'1.1.1'" not in inventory
+
+
 def test_bash_view_is_atomic_and_trims_with_its_tool_in_copied_runtime(tmp_path):
     srv = FakeResponses([
         [shell(1, 'context.view("a.png", "bad.png")')],

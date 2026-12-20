@@ -43,10 +43,12 @@ from typing import Any, Callable, Iterator
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth
     from .calltrace import mark_cache_points
+    from .context_edit import map_content
     from .images import image_mime
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
+    from context_edit import map_content  # noqa: E402
     from images import image_mime  # noqa: E402
 
 COPILOT = "copilot"
@@ -210,14 +212,12 @@ def _image_info(part: dict[str, Any]) -> dict[str, Any]:
 
 def _wire_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Image references live in the editable transcript, not the providers' content schemas."""
-    out = []
-    for item in items:
-        parts = item.get("content")
-        if isinstance(parts, list) and any(isinstance(p, dict) and "_context_image" in p for p in parts):
-            item = {**item, "content": [{k: v for k, v in p.items() if k != "_context_image"}
-                                        if isinstance(p, dict) else p for p in parts]}
-        out.append(item)
-    return out
+    def clean(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not any(isinstance(p, dict) and "_context_image" in p for p in parts):
+            return parts
+        return [{k: v for k, v in p.items() if k != "_context_image"} if isinstance(p, dict) else p for p in parts]
+
+    return [map_content(item, clean) for item in items]
 
 
 def _data_url(url: str) -> tuple[str, str] | None:

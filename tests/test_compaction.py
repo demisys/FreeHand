@@ -334,6 +334,25 @@ def test_parallel_tool_calls_cannot_be_cut_between_results(provider):
     assert not providers.get(provider).open_calls(result["kept"])
 
 
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+def test_only_marked_views_follow_the_tool_group_through_compaction(provider):
+    api = providers.get(provider)
+    info = {"ref": "1.1.1", "name": "a.png"}
+    part = {"type": "input_image", "image_url": "data:image/png;base64,YWJj"}
+    label = {"type": "input_text", "text": "[image 1.1.1] a.png"}
+    view = {**part, "_context_image": info}
+    tool = [call("bash", 1, command="view"),
+            {"type": "function_call_output", "call_id": "call_bash_1", "output": "ok\n[tool 1.1]"}]
+    items = [api.user([{"type": "input_text", "text": "check"}]),
+             *providers.convert(tool, providers.RESPONSES, provider), api.user([label, view]),
+             api.user([label, part]), api.user([label, view, {"type": "input_text", "text": "follow-up"}])]
+    starts = c.boundaries(items)
+    assert starts == [0, 1, 4, 5]
+    _, kept = c.manual_edit(items, starts, '{"summary": "checked", "keep": [2]}')
+    assert kept == items[1:4]
+    assert c.prepare(items[:4], 1)["kept"] == kept
+
+
 def test_compaction_notifications_survive_history_and_html_export(tmp_path):
     from freehand import control, export, ui
     server = FakeResponses([[say("checkpoint")], [say("finished")]])

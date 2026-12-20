@@ -7,7 +7,7 @@ import re
 import runpy
 import sys
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 
 Item = dict[str, Any]
@@ -78,23 +78,56 @@ def image_label(info: Item) -> str:
     return f"[image {info['ref']}] {info['name']}"
 
 
-def _views(item: Item) -> Iterator[tuple[int, Item]]:
+def map_content(item: Item, edit: Callable[[list[Item]], list[Item]]) -> Item:
+    """Visit native message and result parts, never arbitrary tool inputs or argument dictionaries."""
+    key = "output" if item.get("type") == "function_call_output" else "content"
+    parts = item.get(key)
+    if not isinstance(parts, list):
+        return item
+    kept = edit(parts)
+    for i, part in enumerate(kept):
+        if isinstance(part, dict) and part.get("type") == "tool_result":
+            result = map_content(part, edit)
+            if result is not part:
+                if kept is parts:
+                    kept = parts.copy()
+                kept[i] = result
+    if kept is parts:
+        return item
+    # Removing the last image must not leave its enclosing call unanswered.
+    if not kept and (item.get("type") in ("tool_result", "function_call_output") or item.get("role") == "tool"):
+        return {**item, key: ""}
+    return {**item, key: kept}
+
+
+def _view_spans(parts: list[Item]) -> Iterator[tuple[int, int, Item]]:
     # A person's attachment can have exactly the same caption and bytes. Only view() marks its own parts.
-    if item.get("role") == "user" and isinstance(item.get("content"), list):
-        for i, part in enumerate(item["content"]):
-            if isinstance(part, dict) and part.get("type") in ("input_image", "image_url", "image"):
-                info = part.get("_context_image")
-                if isinstance(info, dict) and _IMAGE_REF.fullmatch(str(info.get("ref"))):
-                    yield i, info
+    for i, part in enumerate(parts):
+        if not isinstance(part, dict) or part.get("type") not in ("input_image", "image_url", "image"):
+            continue
+        info = part.get("_context_image")
+        if not isinstance(info, dict) or not _IMAGE_REF.fullmatch(str(info.get("ref"))):
+            continue
+        caption = parts[i - 1] if i else None
+        labelled = (isinstance(caption, dict) and caption.get("type") in ("input_text", "text")
+                    and "name" in info and caption.get("text") == image_label(info))
+        yield i - int(labelled), i + 1, info
+
+
+def only_views(item: Item) -> bool:
+    """A view shares its tool's compaction group. Mixed messages can still start a user request."""
+    parts = item.get("content")
+    return (isinstance(parts, list) and bool(parts)
+            and sum(end - start for start, end, _ in _view_spans(parts)) == len(parts))
 
 
 def _trim_images(items: list[Item], owners: set[str], remove: set[str], keep: set[str]) -> list[Item]:
     missing = remove | keep
     seen: set[str] = set()
-    out = []
-    for item in items:
+
+    def trim(parts: list[Item]) -> list[Item]:
         drop = set()
-        for i, info in _views(item):
+        for start, end, info in _view_spans(parts):
             ref = info["ref"]
             if ref.rsplit(".", 1)[0] not in owners and ref not in remove:
                 continue
@@ -102,18 +135,15 @@ def _trim_images(items: list[Item], owners: set[str], remove: set[str], keep: se
                 raise ValueError(f"Duplicate image reference {ref}")
             seen.add(ref)
             missing.discard(ref)
-            if ref in keep:
-                continue
-            drop.add(i)
-            caption = item["content"][i - 1] if i else None
-            if isinstance(caption, dict) and caption.get("text") == image_label(info):
-                drop.add(i - 1)
-        if drop:
-            kept = [p for i, p in enumerate(item["content"]) if i not in drop]
-            if not kept:
-                continue
-            item = {**item, "content": kept}
-        out.append(item)
+            if ref not in keep:
+                drop.update(range(start, end))
+        return [p for i, p in enumerate(parts) if i not in drop] if drop else parts
+
+    out = []
+    for item in items:
+        edited = map_content(item, trim)
+        if edited is item or edited.get("content") != []:
+            out.append(edited)
     if missing:
         raise ValueError("Unknown image reference(s): " + ", ".join(sorted(missing)))
     return out
@@ -220,7 +250,14 @@ class Context:
     def images(self) -> list[Item]:
         """List retained view() snapshots, without their image data."""
         data = self._read()
-        saved = [info for item in data["items"] for _, info in _views(item)]
+        saved = []
+
+        def collect(parts: list[Item]) -> list[Item]:
+            saved.extend(info for _, _, info in _view_spans(parts))
+            return parts
+
+        for item in data["items"]:
+            map_content(item, collect)
         return saved + [p["_context_image"] for p in data.get("_context_views", [])]
 
     def output(self, ref: str) -> str:
@@ -258,9 +295,16 @@ class Context:
 
     def save(self) -> None:
         data = self._read()
-        if any(p["_context_image"]["ref"].startswith(self._ref + ".") for p in data.get("_context_views", [])):
+        pending = data.get("_context_views", [])
+        if any(p["_context_image"]["ref"].startswith(self._ref + ".") for p in pending):
             raise ValueError("View images in a separate call from trimming")
-        data["items"] = rewrite(data["items"], self._changes, self._editors, self._keep_images)
+        # Earlier calls this turn can already be listed by images(), before their tool pairs are saved.
+        changes = self._changes.copy()
+        if pending:
+            data["_context_views"] = [p for p in pending if p["_context_image"]["ref"] not in changes]
+            for part in pending:
+                changes.pop(part["_context_image"]["ref"], None)
+        data["items"] = rewrite(data["items"], changes, self._editors, self._keep_images)
         # The current turn, including this call, is still in the agent's memory. Multiple saves can share a turn.
         turn = self._ref.split(".")[0]
         editors = self._editors | {self._ref} | set(data.get("_context_editors", []))
