@@ -31,8 +31,10 @@ def test_python_only_across_providers(tmp_path, mode, provider):
             spec, = [s.get("function", s) for s in request["tools"]]
             assert spec["name"] == "python"
             assert spec.get("parameters", spec.get("input_schema"))["required"] == ["code", "description"]
-            for name in ("bash(", "write_file(", "edit_file(", "apply_patch("):
+            for name in ("bash(", "read_file(", "write_file(", "edit_file(", "apply_patch("):
                 assert name in spec["description"]
+            assert "read_file('app.py', 40, 80, numbered=True)" in spec["description"]
+            assert "expected=source.text" in spec["description"]
         assert (tmp_path / "work/count").read_text() == "42\n" and not (tmp_path / "work/bad").exists()
         assert a.meta["python_calls"] == 2 and a.meta["bash_calls"] == 0
         results = [e for e in control.history(a.h) if e["type"] == "tool"]
@@ -90,7 +92,9 @@ edit_file('value', 'second', 'changed', expected=source.text)
 read_file('value', 2, 2, numbered=True)'''
     assert live.tool_python({"code": code}, 1).startswith("2: changed\n[exit 0")
     assert live.tool_python({"code": "read_file('value', -1)"}, 2).startswith("third\n[exit 0")
-    assert [s["name"] for s in live.tools] == ["python"]
+    spec, = live.tools
+    assert spec["name"] == "python"
+    assert "read_file(path, start=1, end=None, *, numbered=False)" in spec["description"]
 
 
 def test_unassigned_results_survive_truncation_and_later_commands(live, monkeypatch):
@@ -143,6 +147,7 @@ def test_hybrid_globals_are_opt_in(live, enabled):
     code = f"[name in globals() for name in {json.dumps(names)}]"
     assert live.tool_python({"code": code}, 1).startswith(str([enabled] * len(names)))
     assert [s["name"] for s in live.tools] == ["bash", "python"] + (native if enabled else [])
+    assert ("read_file(" in live.tools[1]["description"]) == enabled
 
 
 def test_parallel_shell_results_have_independent_history(live):

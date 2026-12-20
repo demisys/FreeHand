@@ -343,10 +343,17 @@ def tool_specs(user: str = "root", python_repl: str = "off", *,
                 "output and reports its exit code. Assign it to reuse .stdout, .stderr, .returncode, .lines() or "
                 ".json(); check=True raises on failure. bash.last holds the last result. "
                 + ("bash.get('35.1', index=-1) retrieves a result from a previous cell. " if mode == "stateful" else "")
-                + "write_file(path, content, mode='overwrite' or 'append'), edit_file(path, old, new, "
+                + "read_file(path, start=1, end=None, *, numbered=False) reads UTF-8 lines (1-based, inclusive; "
+                "-1 is the last line). Examples: read_file('app.py', end=40) for the first 40 lines, "
+                "read_file('app.py', -20) for the last 20, read_file('app.py', 40, 80, numbered=True) for "
+                "lines 40–80. As the last expression it displays the selected text. Numbering affects only "
+                "the display, not .text or .lines() (lines without terminators). "
+                "write_file(path, content, mode='overwrite' or 'append'), edit_file(path, old, new, "
                 "replace_all=False) "
                 "or edit_file(path, [(old, new), ...]) save UTF-8 atomically and return diffs. Matches must be unique "
-                "unless replace_all. Both accept expected=previous_text. apply_patch(patch) validates all files first. "
+                "unless replace_all. Both accept the previous full text to reject stale writes: "
+                "source = read_file('app.py'); edit_file('app.py', 'old', 'new', expected=source.text). "
+                "apply_patch(patch) validates all files first. "
                 + _filetools.PATCH_FORMAT)
     if file_tools and not only:
         specs.extend(_filetools.specs())
