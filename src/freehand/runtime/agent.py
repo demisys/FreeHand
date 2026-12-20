@@ -2097,7 +2097,11 @@ class Agent:
                 return "error", self.failure_text(exc)
             except _auth.NeedLogin as exc:
                 return "error", f"{exc}"
-            self.edited_pending = False      # the API accepted what we sent
+            if self.edited_pending:
+                # This response can edit the transcript again before the end-of-turn save. Checkpoint the
+                # accepted input, not transcript.json, which may already contain a newer edit.
+                write_json(self.state_dir / "transcript.last_good.json", {"items": self.items})
+                self.edited_pending = False
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
             self.account(resp)

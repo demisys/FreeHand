@@ -359,6 +359,36 @@ def test_bash_view_is_atomic_and_trims_with_its_tool_in_copied_runtime(tmp_path)
     assert "[Tool summary] looks right" in json.dumps(done) and meta(h)["transcript_edits"] == 2
 
 
+@pytest.mark.parametrize("view", [True, False], ids=["view", "summary"])
+def test_rejecting_a_consecutive_edit_restores_the_last_accepted_one(tmp_path, view):
+    def python(code):
+        return {"tool_calls": [("python", {"code": code})]}
+
+    if view:
+        script = [python('context.view("a.png")')]
+    else:
+        script = [{"tool_calls": [("bash", {"command": "echo original"}), ("bash", {"command": "echo sibling"})]},
+                  python('context.replace("1.2", "fact")\ncontext.save()')]
+    trim = python('context.remove("1.1")\ncontext.save()')
+    srv = FakeChat([*script, trim, ("error", 400, {"error": {"message": "invalid messages"}}), trim,
+                    {"content": "done"}])
+    a = agent(tmp_path, srv, providers.CHAT, python_repl="stateless")
+    (tmp_path / "work" / "a.png").write_bytes(PNG)
+    try:
+        assert a.submit("inspect") == ("replied", "done")
+    finally:
+        a.close_python()
+        srv.close()
+    accepted, rejected, restored, retried = [r["messages"] for r in srv.requests[-4:]]
+    assert "[tool 1.1]" in json.dumps(accepted) and "[tool 1.1]" not in json.dumps(rejected)
+    assert restored[:-1] == accepted and "HTTP 400" in restored[-1]["content"]
+    assert "[tool 1.1]" not in json.dumps(retried) and "Unknown" not in json.dumps(retried)
+    if view:
+        assert images(accepted) and not images(retried)
+    else:
+        assert "[Tool summary] fact" in json.dumps(retried) and "sibling" not in json.dumps(retried)
+
+
 def test_view_survives_cancel_restart_provider_switch_and_rejected_trim(tmp_path):
     srv = FakeResponses([
         [cell(1, 'context.view("a.png")')],
