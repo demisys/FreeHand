@@ -17,6 +17,7 @@ from typing import Any, Iterable, Iterator
 from freehand import __version__, session
 from freehand.runtime import osutil
 from freehand.runtime.agent import DISABLED_PYTHON, command_tail, image_mime
+from freehand.runtime.filetools import NAMES as FILE_TOOLS
 
 MAX_OUTPUT_LINES = 400
 
@@ -130,13 +131,17 @@ def asked_count(d: Path) -> int:
 
 def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int = 0, *,
              image_offset: int | None = None) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, python, not_run, apply_patch, view_image, finish, edit,
-    interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before.
+    """Entries: user, shared, assistant, reasoning, bash, python, not_run, file tools, view_image, finish, edit,
+    interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back
+    before.
     Pass the number of images preceding this page as image_offset to include attachment paths."""
     entries = _timeline(d, journal(d) if events is None else events)
     if image_offset is not None:
         entries = _with_pictures(d, entries, image_offset)
     for e in after_rewinds(_shift_checkpoints(entries), first):
+        if e["kind"] == "apply_patch" and not e.get("native") and not (e.get("result") or {}).get("output"):
+            # Older sessions stored the patch only in the call. A native call can lack a result if interrupted.
+            e["legacy_patch"] = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
         if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
             # Requests blocked by a hook, validation or interruption did not confirm a reset.
             e["args"].pop("reset", None)
@@ -226,16 +231,18 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             if len(raw) == 3000 and known is None:
                 known = _known_calls(d)
             args = _args(raw, known)
-            if ev.get("tool") == DISABLED_PYTHON:
+            if ev.get("not_run") or ev.get("tool") == DISABLED_PYTHON:
                 # No command result follows a disabled call. Older journals kept the label but not the diagnostic.
-                yield {"kind": "not_run", "name": DISABLED_PYTHON, "args": args, "ts": ev.get("ts"),
+                yield {"kind": "not_run", "name": ev["tool"], "args": args, "ts": ev.get("ts"),
                        "output": str(ev.get("not_run") or "The Python tool was disabled.")}
             elif ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),
                        "ts": ev.get("ts")}
-            elif ev.get("tool") in ("bash", "python", "apply_patch", "view_image", "request_user_input"):
+            elif ev.get("tool") in ("bash", "python", "view_image", "request_user_input", *FILE_TOOLS):
                 # Arbitrary tool names must not become timeline kinds such as not_run or rewind.
                 pending = {"kind": ev["tool"], "args": args, "result": None, "called": ev.get("ts")}
+                if ev.get("native"):
+                    pending["native"] = True
         elif kind == "tool_result":
             if pending and pending["kind"] == ev.get("tool"):
                 pending["result"] = ev
@@ -273,6 +280,12 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
 
 
 def command_source(name: str, args: dict[str, Any]) -> str:
+    if name in FILE_TOOLS:
+        if name == "apply_patch":
+            patch = str(args.get("patch")).replace("\r\n", "\n")
+            headers = r"^\*\*\* (?:Add|Update|Delete) File: (.+)(?:\n\*\*\* Move to: (.+))?"
+            return ", ".join(f"{src} → {dst}" if dst else src for src, dst in re.findall(headers, patch, re.M))
+        return str(args.get("path") or "")
     return str(args.get("code" if name == "python" else "command") or args.get("_truncated") or "")
 
 
@@ -285,8 +298,10 @@ def command_status(result: dict[str, Any]) -> str:
 def command_output(entry: dict[str, Any]) -> str:
     """The full output, without the command or Python marker the file starts with."""
     result = entry.get("result") or {}
+    if not result.get("output"):
+        return ""
     try:
-        path = Path(str(result.get("output")))
+        path = Path(result["output"])
         size = result.get("output_bytes")
         if isinstance(size, int) and size >= 0:
             with path.open("rb") as log:
@@ -295,6 +310,8 @@ def command_output(entry: dict[str, Any]) -> str:
             text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
         return ""
+    if result.get("tool") in FILE_TOOLS:
+        return text
     command = entry["args"].get("command")
     prefix = f"$ {command}\n" if isinstance(command, str) else None
     return text[len(prefix):] if prefix and text.startswith(prefix) else text.split("\n", 1)[-1]
@@ -527,7 +544,7 @@ def export_html(d: Path) -> str:
         cfg = json.loads(osutil.read_text((d / "config.json")))
     except (OSError, ValueError):
         cfg = {}
-    title = s.get("title") or d.name
+    session_title = html.escape(s.get("title") or d.name)
     cwd = Path(str(s.get("cwd") or "/"))
 
     def rel(path: str) -> str:
@@ -583,16 +600,29 @@ def export_html(d: Path) -> str:
             took = f"{r['duration_s']}s" if r.get("duration_s") is not None else ""
             failed = bool(r) and not ok                      # one that was interrupted did not fail
             step(not failed, _tool(title, took if ok else side, body, failed, code=not said and k == "bash"))
-        elif k == "apply_patch":
+        elif k in FILE_TOOLS and "legacy_patch" not in e:
             r = e.get("result") or {}
-            patch = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
+            ok = r.get("exit_code") == 0
+            title = command_source(k, e["args"])
+            lines = command_output(e).splitlines()
+            if len(lines) > MAX_OUTPUT_LINES:
+                lines = lines[:MAX_OUTPUT_LINES] + [f"… {len(lines) - MAX_OUTPUT_LINES} more lines"]
+            side = "" if ok else command_status(r) if r else "interrupted"
+            failed = bool(r) and not ok
+            step(not failed, _tool(f"{k}: {title}", side, _diff("\n".join(lines)), failed))
+        elif "legacy_patch" in e:
+            r = e.get("result") or {}
+            patch = e["legacy_patch"]
             files = r.get("files") or [ln.split(":", 1)[1].strip() for ln in patch.splitlines()
                                         if ln.startswith(("*** Update File:", "*** Add File:", "*** Delete File:"))]
             adds = sum(1 for ln in patch.splitlines() if ln.startswith("+"))
             dels = sum(1 for ln in patch.splitlines() if ln.startswith("-"))
-            ok = r.get("ok", True) is not False
-            body = _diff(patch) + ("" if ok else f'<pre class="out">{html.escape(str(r.get("error", "")))}</pre>')
-            step(ok, _tool("Edit " + ", ".join(rel(f) for f in files), f"+{adds} −{dels}", body, not ok))
+            failed = bool(r) and r.get("ok") is False
+            body = _diff(patch)
+            if r.get("error"):
+                body += f'<pre class="out">{html.escape(str(r["error"]))}</pre>'
+            side = f"+{adds} −{dels}" if r and not failed else "failed" if failed else "interrupted"
+            step(not failed, _tool("Edit " + ", ".join(rel(f) for f in files), side, body, failed))
         elif k == "view_image":
             r = e.get("result") or {}
             path = Path(str(r.get("path") or e["args"].get("path") or ""))
@@ -636,11 +666,11 @@ def export_html(d: Path) -> str:
     started = str(s.get("created") or "").replace("T", " ")[:16]
     about = [str(cfg.get("model") or ""), str(cfg.get("reasoning_effort") or ""), str(s.get("cwd") or ""), started]
     facts = [" · ".join(filter(None, line)) for line in (about, stats)]
-    head = (f"<header><h1>{html.escape(title)}</h1>"
+    head = (f"<header><h1>{session_title}</h1>"
             + "".join(f'<div class="meta">{html.escape(line)}</div>' for line in facts if line) + "</header>")
     return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            f"<title>{html.escape(title)} · Freehand</title><style>{CSS}</style></head><body><main>{head}"
+            f"<title>{session_title} · Freehand</title><style>{CSS}</style></head><body><main>{head}"
             + "\n".join(out)
             + f"<footer>Exported from Freehand {__version__} on {time.strftime('%Y-%m-%d %H:%M')} · session "
               f"{html.escape(d.name)}</footer></main></body></html>\n")

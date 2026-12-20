@@ -11,9 +11,9 @@ import json
 from typing import Any
 
 try:
-    from .context_edit import result_refs, view_owners
+    from .context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, result_refs, valid_call_id, view_owners
 except ImportError:
-    from context_edit import result_refs, view_owners
+    from context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, result_refs, valid_call_id, view_owners
 
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
 PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
@@ -157,9 +157,9 @@ def context_tokens(agent: Any) -> int:
 
 def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
     calls, results = [], []
-    if item.get("type") == "function_call":
+    if item.get("type") in RESPONSE_CALLS:
         calls.append(item.get("call_id"))
-    if item.get("type") == "function_call_output":
+    if item.get("type") in RESPONSE_RESULTS:
         results.append(item.get("call_id"))
     if item.get("role") == "tool":
         results.append(item.get("tool_call_id"))
@@ -187,9 +187,9 @@ def boundaries(items: list[dict[str, Any]], start: int = 0) -> list[int]:
     for i, item in enumerate(items):
         calls, results = calls_and_results(item)
         before = items[i - 1] if i else {}
-        assistant = item.get("role") == "assistant" or item.get("type") in ("reasoning", "function_call")
+        assistant = item.get("role") == "assistant" or item.get("type") in ("reasoning", *RESPONSE_CALLS)
         # Responses separates one assistant output into reasoning, text and call items; keep that group whole.
-        continuation = (before.get("type") in ("reasoning", "function_call") or
+        continuation = (before.get("type") in ("reasoning", *RESPONSE_CALLS) or
                         before.get("role") == "assistant")
         if results:
             results_at.update((ref, i) for ref in result_refs(item))
@@ -204,8 +204,8 @@ def boundaries(items: list[dict[str, Any]], start: int = 0) -> list[int]:
             for owner in view_owners(item):
                 while valid and valid[-1] > results_at.get(owner, i):
                     valid.pop()
-        pending.update(calls)
-        pending.difference_update(results)
+        pending.update(key for key in calls if valid_call_id(key))
+        pending.difference_update(key for key in results if valid_call_id(key))
     return [] if pending else valid
 
 
@@ -280,7 +280,9 @@ def serialize(items: list[dict[str, Any]], provider: Any) -> str:
             continue
         if kind == "function_call":
             lines.append(f"[Assistant tool call]: {item.get('name')}({item.get('arguments') or '{}'})")
-        elif kind == "function_call_output":
+        elif kind == "custom_tool_call":
+            lines.append(f"[Assistant tool call]: {item.get('name')}\n{item.get('input')}")
+        elif kind in RESPONSE_RESULTS:
             output = item.get("output")
             output = output if isinstance(output, str) else text(output)
             if len(output) > 2000:

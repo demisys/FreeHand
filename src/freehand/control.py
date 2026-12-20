@@ -23,7 +23,8 @@ from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, export, hooks, inputs, questions, session, ui, workbench_state
 from freehand.runtime import imagefiles, osutil
-from freehand.runtime.agent import DISABLED_PYTHON, Agent, Cancelled, Resume, SessionBusy, image_part
+from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, image_part
+from freehand.runtime.context_edit import RESPONSE_CALLS, RESPONSE_RESULTS
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -269,14 +270,14 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
         elif k == "not_run":
             out.append({"type": "tool", "name": e["name"], "args": e["args"], "at": e.get("ts"), "done": True,
                         "ok": False, "status": "not run", "output": clip(e["output"])})
-        elif k in ("bash", "python", "apply_patch", "view_image", "request_user_input"):
+        elif k in ("bash", "python", "view_image", "request_user_input", *export.FILE_TOOLS):
             r = e.get("result") or {}
             args = e["args"]
             if "_truncated" in args:
                 args = {"code" if k == "python" else "command": args["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts")}
-            if k in ("bash", "python") and r:
+            if r and (k in ("bash", "python") or (k in export.FILE_TOOLS and r.get("output"))):
                 _, ok, status = ui.bash_parts(export.command_tail(r))
                 entry.update(output=clip(export.command_output(e).rstrip("\n")), ok=ok, status=status)
             elif k == "request_user_input" and r:
@@ -286,6 +287,13 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
                 entry["asked_at"] = e.get("called")          # the wait for an answer is not the model's work
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
+            if "legacy_patch" in e:
+                text = e["legacy_patch"]
+                if r.get("ok") is False:
+                    entry.update(ok=False, status="failed")
+                    if r.get("error"):
+                        text += "\n" + str(r["error"])
+                entry["output"] = clip(text)
             out.append(entry)
     return out
 
@@ -302,9 +310,9 @@ def item_summary(item: Any) -> dict[str, Any]:
         types = {b.get("type") for b in blocks if isinstance(b, dict)}
         if typ == "reasoning" or types & {"thinking", "redacted_thinking"} and not types & {"text", "tool_use"}:
             kind = "reasoning"
-        elif typ == "function_call" or role == "assistant" and (item.get("tool_calls") or "tool_use" in types):
+        elif typ in RESPONSE_CALLS or role == "assistant" and (item.get("tool_calls") or "tool_use" in types):
             kind = "call"
-        elif typ == "function_call_output" or role == "tool" or "tool_result" in types:
+        elif typ in RESPONSE_RESULTS or role == "tool" or "tool_result" in types:
             kind = "result"
         elif role == "user":
             kind = "user"
@@ -319,6 +327,8 @@ def item_summary(item: Any) -> dict[str, Any]:
                 texts.append(str(b.get("text") or b.get("content") or source))
         texts.append(str(item.get("output") or ""))
         texts += [str(part.get("text") or "") for part in item.get("summary") or [] if isinstance(part, dict)]
+        if typ == "custom_tool_call":
+            texts.append(str(item.get("input") or ""))
         functions = [item] if typ == "function_call" else []
         functions.extend(c.get("function") for c in item.get("tool_calls") or [] if isinstance(c, dict))
         for function in functions:
@@ -667,11 +677,11 @@ class Controller:
                 self.tail.set()
             output, ok, status = str(data["result"]), True, ""
             event: dict[str, Any] = {"type": "tool_end", "name": data["name"]}
-            if data["name"] in ("bash", "python"):
+            if data["name"] in ("bash", "python", *export.FILE_TOOLS):
                 output, ok, status = ui.bash_parts(output)
                 if data["name"] == "python" and status not in ("not run", "stopped"):
                     event["reset"] = data["args"].get("reset") is True
-            elif data["name"] == DISABLED_PYTHON:
+            elif str(data["name"]).endswith(" (disabled)"):
                 ok, status = False, "not run"
             elif data["name"] == "request_user_input":
                 event["answers"] = questions.answered(output)

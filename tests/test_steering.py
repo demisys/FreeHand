@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from fake_ws import FakeResponsesWS
-from fakes import call, load_runtime, make_session, say, transcript
+from fakes import call, custom, load_runtime, make_session, say, transcript
 
 
 def steerable_agent(tmp_path, url, **config):
@@ -110,17 +110,20 @@ def test_message_during_websocket_setup_precedes_a_later_live_steer(tmp_path, mo
         srv.close()
 
 
-def test_a_message_steered_at_a_tool_call_waits_for_the_next_call(tmp_path):
-    srv = FakeResponsesWS([{"output": [call("bash", 1, command="echo hi")], "hold": True, "continue": None},
-                           [say("Done, and noted.")]])
+@pytest.mark.parametrize("item,config", [
+    (call("bash", 1, command="echo hi"), {}),
+    (custom(1, "print('hi')"), {"python_repl": "stateless-only", "python_tool_format": "custom"}),
+])
+def test_a_message_steered_at_a_tool_call_waits_for_the_next_call(tmp_path, item, config):
+    srv = FakeResponsesWS([{"output": [item], "hold": True, "continue": None}, [say("Done, and noted.")]])
     try:
-        h, agent = steerable_agent(tmp_path, srv.url)
+        h, agent = steerable_agent(tmp_path, srv.url, **config)
         status, reply = run_and_steer(agent, srv, "run it", "also note this")
     finally:
         srv.close()
     assert status == "replied" and reply == "Done, and noted."
     second = json.dumps(srv.creates[1]["input"])
-    assert "also note this" in second and second.index("function_call_output") < second.index("also note this")
+    assert "also note this" in second and second.index(item["type"] + "_output") < second.index("also note this")
     assert agent.take_inbox() == []
 
 

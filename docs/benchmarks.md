@@ -123,6 +123,10 @@ Compare three settings of [`python_repl`](config.md#experimental-python-tool) wi
 | `stateful` | Experimental: Bash and a persistent interpreter |
 | `stateless` | Control: Bash and the same Python tool with a fresh interpreter per call |
 
+To try only the Python tool in Harbor, set `mode=stateful-only` or `mode=stateless-only`. Both include shell and
+file helpers as Python globals. The offline comparison groups these separately; calls to `bash()` inside Python
+are Python code, not native Bash calls. The local pilot below still schedules the original three modes.
+
 Start with one small data investigation, one ordinary code change and one task that edits a previously imported
 module. Run each in a fresh workspace for every mode. For example, with this checkout installed alongside Harbor,
 run the following once per combination, varying `task` and `mode`:
@@ -133,6 +137,12 @@ mode=stateful
 harbor run -p "$task" -a freehand.integrations.harbor:FreehandAgent -m gpt-6-astra \
   --ak reasoning_effort=high --ak python_repl="$mode"
 ```
+
+For a [raw Python](config.md#raw-python-on-responses) comparison, use the same Python-only mode for both runs
+and add `--ak python_tool_format=custom` to one and `--ak python_tool_format=function` to the other. Pass
+`--ak parallel_tool_calls=false --ak tool_descriptions=false` to both. `scripts/compare-python.py` reports
+raw calls separately under `stateful-only-custom` or `stateless-only-custom` and groups runs that changed
+formats under `mixed`.
 
 These are **billable API runs**, not ChatGPT subscription requests. Keep the model version, effort, budgets,
 container image and task inputs fixed. Randomize the order within each task and repetition. Don't tell the model

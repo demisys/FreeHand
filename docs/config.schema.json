@@ -264,8 +264,17 @@
       "description": "Default shell command timeout in seconds.", "type": "number", "minimum": 0, "default": 120
     },
     "python_repl": {
-      "description": "Experimental Python tool alongside bash.", "enum": ["off", "stateful", "stateless"],
-      "default": "off"
+      "description": "Experimental Python tool alongside bash, or instead of it (-only).",
+      "enum": ["off", "stateful", "stateless", "stateful-only", "stateless-only"], "default": "off"
+    },
+    "python_tool_format": {
+      "description": "How Python-only sessions on Responses receive code: JSON arguments or raw text (experimental).",
+      "enum": ["function", "custom"], "default": "function"
+    },
+    "file_tools": {
+      "description": "Offer write_file, edit_file and apply_patch as tools (experimental).", "type": "object",
+      "properties": { "enabled": { "type": "boolean", "default": false } },
+      "required": ["enabled"], "additionalProperties": false
     },
     "shell_environment_policy": {
       "description": "Environment passed to subprocesses.", "type": "object",

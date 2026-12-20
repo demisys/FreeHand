@@ -300,6 +300,7 @@ visible until another replaces it or the turn ends. The description never partic
 
 Turning this off removes the argument and its instructions from both tool schemas. Calls without descriptions show
 **Working** and use the command or first line of Python code as the step title. Earlier descriptions stay in history.
+The experimental [raw Python format](#raw-python-on-responses) always uses this fallback.
 
 ### Questions from the model
 
@@ -440,13 +441,13 @@ yours, say so: `"api_key_env": "OPENAI_API_KEY"`.
 
 ### Experimental Python tool
 
-Bash is always available. To add a native `python` tool for **new sessions**, choose **Settings → General →
+To select a Python mode for **new sessions**, choose **Settings → General →
 Commands and network → Python tool (experimental)** in the browser or desktop app, or add this to
 `~/.freehand/config.json`:
 
 ```json
 {
-  "python_repl": "stateful"
+  "python_repl": "stateful-only"
 }
 ```
 
@@ -455,6 +456,13 @@ Commands and network → Python tool (experimental)** in the browser or desktop 
 | `"off"` (default) | Bash alone, with the original prompt and tool definition |
 | `"stateful"` | Bash and Python; imports and variables persist between calls and messages in a live session |
 | `"stateless"` | The same two tools, but a fresh interpreter for every Python call |
+| `"stateful-only"` | Only Python, with a persistent interpreter and the shell and file helpers below |
+| `"stateless-only"` | Only Python, with the same helpers in a fresh interpreter for each call |
+
+Python-only modes do not register or execute separate Bash or file tools, even if `file_tools.enabled` is true.
+They ignore `tools`, `tool_choice`, `functions` and `function_call` in Chat Completions `request_extra`.
+`freehand check` uses Python instead of Bash in these modes.
+This is a choice of interface, not a sandbox. No IPython, shell magic or other package is required.
 
 Python starts on the first call in the session working directory. It uses `python3` (3.9 or later) on the
 filtered `PATH`, not the login shell's `PATH`. Relative entries are resolved from the working directory.
@@ -462,12 +470,79 @@ If no `python3` is found, the CLI can use its own Python. The bundled desktop ap
 A broken launcher or unsupported interpreter reports an error instead of silently switching environments.
 Packages must be installed for that interpreter. Activating a virtual environment in a Bash call does not change it.
 
-A call takes `code`, with optional `timeout_s` and `reset`. It also requires `description` when
-[tool descriptions](#tool-descriptions) are on. The result combines stdout and stderr, displays the final
-expression unless it is `None`, and reports the exit status. Like Bash, it
+By default (`"python_tool_format": "function"`), a call takes `code`, with optional `timeout_s` and `reset`.
+It also requires `description` when [tool descriptions](#tool-descriptions) are on. The result combines stdout
+and stderr, displays the final expression unless it is `None`, and reports the exit status. Like Bash, it
 uses `bash_timeout_s` (120 seconds by default) and `tool_output_max_chars` (40,000 by default). Full output is saved
 in the session's `log/outputs/` directory. Standard input is unavailable. Code, output and exceptions can appear
 in history and exports; don't put secrets in them.
+
+#### Raw Python on Responses
+
+To try generating Python directly instead of encoding it in JSON arguments, set both options in
+`~/.freehand/config.json` for new sessions, or in a session's `config.json` before resuming it:
+
+```json
+{
+  "python_repl": "stateful-only",
+  "python_tool_format": "custom"
+}
+```
+
+This requires an `openai-responses` endpoint and model that support custom tools. It also works with
+`"stateless-only"`. Other providers and modes keep the normal function format. If a Responses endpoint rejects
+custom tools, switch back to `"function"`; Freehand does not retry with a different tool format.
+
+The tool input is plain Python source. It uses the same interpreter and helpers, but there are no separate
+`timeout_s`, `reset` or `description` arguments. The configured `bash_timeout_s` applies to every cell.
+Freehand disables parallel tool calls for this format and does not run code from incomplete calls or responses.
+
+#### Shell and file helpers
+
+Both Python-only modes include these globals. In the two Bash + Python modes, enable
+[File tools](#file-tools) to add the same globals alongside the native tools.
+
+```python
+changes = bash("git status --porcelain", check=True)
+changes.lines()[:10]
+```
+
+`bash(command, cwd=None, check=False)` runs a new login shell in the interpreter's current directory unless
+`cwd` overrides it. It returns `.stdout` and `.stderr` as separate strings and `.returncode` as an integer.
+`.lines()` and `.json()` split or parse stdout. As a cell's final expression, the result displays stdout then
+stderr and sets the cell's exit code. Assign it to work on the full result without printing it. Use `check=True`
+to raise on failure even in the middle of a cell. The cell's timeout covers all commands in it.
+
+`bash.last` holds the last result even if it wasn't assigned. In stateful mode, `bash.get("35.1")` retrieves the
+last shell result from Python call `[tool 35.1]`, or `bash.get("35.1", 0)` the first. Outputs are kept in a private
+temporary file for the interpreter's lifetime, independent of transcript trimming and display truncation. This uses
+disk space proportional to captured output. A reset clears the history along with the variables.
+
+`read_file(path, start=1, end=None, *, numbered=False)` reads a regular UTF-8 file. Relative paths use the
+interpreter's current directory. Line numbers are one-based and inclusive. Negative numbers count from the end
+(`-1` is the last line). Zero is invalid. Ranges are clipped to the file; an empty range returns empty text.
+
+```python
+head = read_file("app.py", end=40)
+tail = read_file("app.py", -20)
+read_file("app.py", 40, 80, numbered=True)
+```
+
+As the final expression, the result displays the selected text. `numbered=True` prefixes each displayed line
+with its original line number, without changing `.text` or `.lines()`. `.text` omits the UTF-8 BOM and converts
+CRLF to LF. `.lines()` returns a list without line endings. Use the **whole file's** `.text` for `expected=`:
+
+```python
+source = read_file("app.py")
+edit_file("app.py", "old_name", "new_name", expected=source.text)
+edit_file("app.py", [("x = 1", "x = 2"), ("y = 2", "y = 3")])
+write_file("notes.txt", "done\n", mode="append")
+```
+
+`edit_file` and `write_file` accept `expected=previous_text` to reject stale input. `edit_file` accepts
+`replace_all=True` for all occurrences. These and `apply_patch(patch)` return an object with `.files` and `.diff`;
+as a final expression it displays the diff. Failures raise exceptions. Each call is independent: an exception
+won't undo earlier calls in the cell. See [File tools](#file-tools) for matching and patch syntax.
 
 #### What persists
 
@@ -502,6 +577,59 @@ The worker is a separate process, **not a sandbox**. It has the same user permis
 shell-quoted `python3 -c …` representation of each cell. Code runs directly in Python. A rejected call does not
 run or reset the interpreter. A hook sees the source, not each action within the cell: shell patterns cannot
 enforce restrictions on Python operations or subprocesses. See [comparing Python modes](benchmarks.md#python-tool).
+
+### File tools
+
+For new sessions, enable **Settings → General → Commands and network → File tools** or set
+`"file_tools": {"enabled": true}` in `~/.freehand/config.json`. This is off by default. It adds three native
+file tools alongside Bash, with the same implementation as the Python helpers:
+
+- `write_file` takes `path`, `content` and optional `mode` (`overwrite` by default or `append`). It creates
+  missing parent directories.
+- `edit_file` takes `path` and an ordered, nonempty `edits` list. Each entry has `old_text`, `new_text` and
+  optional `replace_all`. Nonempty old text must match exactly once unless replacing all. All replacements are
+  checked in memory before saving once.
+- `apply_patch` takes a `patch` string. Use one section per path. An update requires at least one edit hunk.
+  Separate hunks with `@@`; the first `@@` in each update is optional. Each hunk must match exactly and uniquely
+  in order. Prefix unchanged lines with a space, removed lines with `-` and added lines with `+`.
+  `*** Delete File: path` takes no body. For example:
+
+```text
+*** Begin Patch
+*** Update File: app.py
+@@
+-timeout = 10
++timeout = 20
+*** Add File: notes.txt
++Changed the timeout.
+*** End Patch
+```
+
+To move a file while editing it, put `*** Move to: new_path` directly after `*** Update File: old_path`.
+The destination must not exist. Neither path may appear in another section. The Python helper takes the same
+patch string as the native tool:
+
+```python
+apply_patch("""*** Begin Patch
+*** Update File: app.py
+*** Move to: src/app.py
+-timeout = 10
++timeout = 20
+*** End Patch""")
+```
+
+Creating a new file (including a move destination) requires hard link support in the destination directory.
+This prevents overwriting a file created by another process after validation. A move publishes the edited file
+before removing the source. If removing the source fails, both files remain.
+See [Codex tool comparisons](codex-tools.md) for differences from the Codex CLI.
+
+The tools handle regular UTF-8 text files, not symlinks or binary data. They preserve existing permissions,
+BOM and LF/CRLF style. All changes are validated before publishing any file. Replacement is atomic **per file**;
+a cancellation, conflict or filesystem error can leave earlier files changed. Existing files are rechecked before
+replacement or deletion, but these checks cannot lock out concurrent writers. Avoid editing the same files in
+another process during a patch. Native calls use the session working directory,
+run with your permissions and pass the tool name and shell-quoted JSON arguments to command hooks. Full native
+diffs are saved in the session's `log/outputs/`. In Python, hooks see the cell, not individual helper calls.
 
 ### Commands, trust and hooks
 

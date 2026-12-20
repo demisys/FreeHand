@@ -37,7 +37,9 @@ def start(tmp_path, srv, *, drafted=False):
 
 
 def tool_results(body):
-    return [json.loads(i["output"]) for i in body["input"] if i.get("type") == "function_call_output"]
+    # Each result is followed by the line with its reference.
+    return [json.loads(i["output"].rsplit("\n", 1)[0]) for i in body["input"]
+            if i.get("type") == "function_call_output"]
 
 
 def result(srv):

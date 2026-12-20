@@ -991,7 +991,11 @@ function addTool(name, args) {
   const summary = el("summary");
   const python = name === "python";
   const command = String((python ? args.code : args.command) ?? "");
+  const file = ["write_file", "edit_file", "apply_patch"].includes(name);
+  const header = /^\*\*\* (?:Update|Add|Delete) File: (.+)(?:\r?\n\*\*\* Move to: (.+))?/m.exec(args.patch ?? "");
+  const path = args.path || (header?.[2] ? `${header[1]} → ${header[2]}` : header?.[1]);
   const description = python ? pythonTitle(args, false)
+    : file ? toolDescription(args) || [name, path].filter(Boolean).join(": ")
     : name === "bash" ? toolDescription(args) : "";
   const asked = name === "request_user_input";
   // Waiting by ID carries no new questions. Use the original titles here and in a later skip.
@@ -1021,6 +1025,8 @@ function addTool(name, args) {
   if (description) {
     box.dataset.description = description;
     summary.title = description;
+  }
+  if (description && !file) {
     // Keep the executed source separate from its human-facing title, never replace or abbreviate it.
     const source = el("pre", "raw-command", command);
     source.tabIndex = 0;
@@ -1029,7 +1035,7 @@ function addTool(name, args) {
   }
   const output = el("pre", "tool-output");
   output.tabIndex = 0;
-  output.setAttribute("aria-label", "Command output");
+  output.setAttribute("aria-label", file ? "File changes" : "Command output");
   box.append(output);
   box.open = !description && !asked;       // the questions wait above the composer, not in this line
   const tool = { box, output, status, args, asked, name, command: command || name,
