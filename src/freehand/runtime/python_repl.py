@@ -200,7 +200,13 @@ def _serve(channel: socket.socket, helpers: bool) -> None:
     sys.modules["__main__"] = main
     bash = None
     if helpers:
-        files = runpy.run_path(str(Path(__file__).with_name("filetools.py")))
+        # Prefer stdlib dependencies (not e.g. the project's difflib.py), even with the cwd on PYTHONPATH.
+        paths = sys.path
+        try:
+            sys.path = [os.path.dirname(os.__file__), *paths]
+            files = runpy.run_path(str(Path(__file__).with_name("filetools.py")))
+        finally:
+            sys.path = paths
         main.__dict__.update({name: files[name] for name in files["PYTHON_HELPERS"]})
         bash = main.bash = Bash()
     owner = os.getpid()

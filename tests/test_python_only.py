@@ -6,7 +6,7 @@ import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
 from fakes import FakeResponses, call, make_session, meta, run_runner, say, transcript
-from freehand import control, session
+from freehand import cli, control, session
 from freehand.runtime.agent import Agent
 from test_progress_updates import agent
 
@@ -47,6 +47,66 @@ def test_python_only_across_providers(tmp_path, mode, provider):
             assert "NameError" in results[3]["output"] and a._python is None
     finally:
         a.close_python()
+        srv.close()
+
+
+@pytest.mark.parametrize("mode", ["stateful-only", "stateless-only", "stateful"])
+def test_chat_request_extra_cannot_advertise_disabled_tools(tmp_path, mode):
+    bash = {"type": "function", "function": {"name": "bash"}}
+    extra = {"tools": [bash], "tool_choice": bash, "functions": [bash["function"]],
+             "function_call": bash["function"], "temperature": 0.25}
+    srv = FakeChat([{"content": "done"}])
+    try:
+        a = agent(tmp_path, srv, "openai-chat", python_repl=mode, request_extra=extra)
+        assert a.submit("test") == ("replied", "done")
+        request, = srv.requests
+        assert a.cfg["request_extra"] == extra and request["temperature"] == 0.25
+        if mode == "stateful":
+            assert all(request[k] == v for k, v in extra.items())
+        else:
+            spec, = request["tools"]
+            assert spec["function"]["name"] == "python" and "code" in spec["function"]["parameters"]["required"]
+            assert not {"tool_choice", "functions", "function_call"}.intersection(request)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("mode,tool,plan", [("stateful-only", "python", False), ("stateless-only", "python", False),
+                                           ("stateful-only", "python", True), ("off", "bash", False),
+                                           ("off", "bash", True)])
+def test_connectivity_check_asks_for_an_available_tool(monkeypatch, capsys, mode, tool, plan):
+    session.save_setting("python_repl", mode)
+    monkeypatch.setattr(session, "refresh_models", lambda *args: [{"slug": "fake"}])
+    args = ({"code": "print('freehand-check'); read_file('check_token.txt')"} if tool == "python" else
+            {"command": "echo freehand-check && cat check_token.txt"})
+    srv = FakeResponses([[call(tool, 1, **args)], [say("ok")]])
+    try:
+        if plan:
+            monkeypatch.setitem(cli.runtime.DEFAULT_CONFIG, "api_base", srv.url)
+            monkeypatch.setattr(cli.auth.Store, "active", lambda self: {"subject": "fake", "refresh_token": True})
+            monkeypatch.setattr(cli.auth.Store, "access_token", lambda *args: "")
+            monkeypatch.setattr(cli.auth, "list_models", lambda *args: [{"slug": "fake"}])
+            monkeypatch.setattr(cli, "reasoning_round_trip", lambda *args: (True, "ok"))
+        rc = cli.main(["check", "--api-base", srv.url, "--model", "fake"])
+        first, second = srv.requests
+        assert [spec["name"] for spec in first["tools"]] == [tool]
+        task = first["input"][0]["content"][0]["text"]
+        assert f"Call the {tool} tool" in task and next(iter(args.values())) in task
+        output, = [item["output"] for item in second["input"] if item["type"] == "function_call_output"]
+        assert output.startswith("freehand-check\nok\n[exit 0,")
+        assert rc == 0 and f"function tool call ({tool}) accepted and executed" in capsys.readouterr().out
+    finally:
+        srv.close()
+
+
+def test_connectivity_check_does_not_accept_a_failed_cell(monkeypatch, capsys):
+    session.save_setting("python_repl", "stateful-only")
+    monkeypatch.setattr(session, "refresh_models", lambda *args: [{"slug": "fake"}])
+    srv = FakeResponses([[call("python", 1, code="print('freehand-check'); read_file('missing')")], [say("ok")]])
+    try:
+        assert cli.main(["check", "--api-base", srv.url, "--model", "fake"]) == 1
+        assert "✗ function tool call (python)" in capsys.readouterr().out
+    finally:
         srv.close()
 
 

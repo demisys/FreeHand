@@ -41,6 +41,24 @@ sum(values)"""
     assert other.read_text().endswith("45)\nlast\n")
 
 
+@pytest.mark.parametrize("explicit_path", [False, True])
+def test_file_helpers_load_before_workspace_modules(tmp_path, explicit_path):
+    (tmp_path / "difflib.py").write_text("open('shadowed', 'w').close()\n")
+    (tmp_path / "local_example.py").write_text("count = 42\n")
+    env = dict(os.environ, PATH=str(Path(sys.executable).parent))
+    env.pop("PYTHONSAFEPATH", None)
+    env["PYTHONPATH"] = str(tmp_path) if explicit_path else ""
+    worker = Worker(str(tmp_path), env, helpers=True)
+    out = tmp_path / "out"
+    try:
+        code = "import local_example\nwrite_file('count', str(local_example.count))"
+        result = worker.execute(code, out, 5)
+        assert not (tmp_path / "shadowed").exists()
+        assert result.exit_code == 0 and "+42" in out.read_text()
+    finally:
+        worker.close()
+
+
 def test_errors_preserve_partial_state(worker, tmp_path):
     for i, (code, error) in enumerate([("n = 9\n1 / 0", "ZeroDivisionError"), ("n = 4\nif", "SyntaxError"),
                                        ("raise SystemExit(1)", "SystemExit"), ("input()", "EOFError")]):

@@ -45,11 +45,13 @@ try:                                   # imported as freehand.runtime.providers
     from .calltrace import mark_cache_points
     from .context_edit import map_content
     from .images import image_mime
+    from .python_repl import python_only
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
     from context_edit import map_content  # noqa: E402
     from images import image_mime  # noqa: E402
+    from python_repl import python_only  # noqa: E402
 
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
@@ -1103,7 +1105,12 @@ class Chat:
             key = "max_completion_tokens" if slug.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")) else "max_tokens"
             body[key] = int(cfg["max_output_tokens"])
         body.update(_chat_effort(cfg.get("reasoning_effort"), host, slug))
-        body.update(cfg.get("request_extra") or {})            # explicit user fields always win
+        extra = dict(cfg.get("request_extra") or {})
+        if python_only(cfg.get("python_repl", "off")):
+            # An override must not advertise or force a tool the dispatcher has disabled.
+            for key in ("tools", "tool_choice", "functions", "function_call"):
+                extra.pop(key, None)
+        body.update(extra)
         return body
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:

@@ -15,7 +15,7 @@ from typing import Any
 
 from freehand import __version__
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, python_repl
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
@@ -49,8 +49,8 @@ GOOGLE_SERVICES = {"vertex": ("Google Vertex AI", providers.CHAT),
                    "vertex-claude": ("Vertex AI Claude", providers.ANTHROPIC)}
 UNTRUSTED_HEADLESS = ("This folder is not trusted, so its AGENTS.md and project skills are left out. To load them, "
                       "run `freehand` here once and trust the folder.")
-CHECK_TASK = ("This is a connectivity check of the Freehand harness. Call the bash tool with command "
-              "'echo freehand-check && cat check_token.txt' right now, then reply with its output.")
+CHECK_TASK = ("This is a connectivity check of the Freehand harness. Call the {tool} tool with {argument} "
+              "right now, then reply with its output.")
 
 
 def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, str]:
@@ -434,7 +434,7 @@ def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    """Live check of a provider or the ChatGPT sign-in: model list, then a tiny agent run that streams, calls bash,
+    """Live check of a provider or the ChatGPT sign-in: model list, then a tiny agent run that streams, calls a tool,
     carries reasoning and harness status messages across requests, and finishes."""
     from freehand import session as sess
     ok = True
@@ -482,7 +482,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         model = model_arg or (CHECK_MODEL if CHECK_MODEL in slugs else (slugs[0] if slugs else None))
         if not model:
             return 1
-        run_cfg: dict[str, Any] = {"model": model, "reasoning_effort": args.effort, "auth": "chatgpt", "max_turns": 6}
+        run_cfg: dict[str, Any] = {"model": model, "reasoning_effort": args.effort, "auth": "chatgpt", "max_turns": 6,
+                                   "python_repl": cfg.get("python_repl", "off")}
     else:
         problem = sess.credentials_problem(cfg)
         if problem:
@@ -512,6 +513,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         run_cfg = {**cfg, "model": model, "reasoning_effort": args.effort, "max_turns": 6}
 
     print(f"  model for the run: {model} (reasoning effort {args.effort})")
+    if python_repl.python_only(run_cfg.get("python_repl", "off")):
+        tool, argument = "python", "code `print('freehand-check'); read_file('check_token.txt')`"
+    else:
+        tool, argument = "bash", "command 'echo freehand-check && cat check_token.txt'"
+    task = CHECK_TASK.format(tool=tool, argument=argument)
     events: Counter[str] = Counter()
     with tempfile.TemporaryDirectory(prefix="freehand-check-") as td:
         sdir, work = Path(td) / "session", Path(td) / "work"
@@ -519,7 +525,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         work.mkdir()
         (work / "check_token.txt").write_text("ok\n", encoding="utf-8")
         shutil.copyfile(PROMPT, sdir / "prompt.md")
-        (sdir / "task.md").write_text(sess.context_block(work, project=False) + CHECK_TASK + "\n", encoding="utf-8")
+        (sdir / "task.md").write_text(sess.context_block(work, project=False) + task + "\n", encoding="utf-8")
         (sdir / "config.json").write_text(json.dumps({**run_cfg, "workdir": str(work)}), encoding="utf-8")
         agent = runtime.Agent(sdir)
         agent.log_to_stderr = False
@@ -527,6 +533,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         rc = agent.run()
         meta = json.loads((sdir / ".state" / "meta.json").read_text(encoding="utf-8"))
         items = json.loads((sdir / "transcript.json").read_text(encoding="utf-8"))["items"]
+        if use_chatgpt:
+            from freehand.runtime import calltrace
+            # Responses adds the status to the outgoing request, not the saved conversation.
+            trace = calltrace.Reader(agent.trace.dir)
+            developer = sum(i.get("role") == "developer" for n in trace.requests for i in trace.body(n)["input"])
 
     done = meta["status"] == "done"
     report(done, f"agent run: status {meta['status']} after {meta['model_calls']} model calls"
@@ -534,16 +545,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     report(events["response.completed"] >= 1 and events["response.output_item.done"] >= 1,
            f"streaming: {events['response.completed']} completed responses, {sum(events.values())} events")
     outputs = _tool_outputs(items, prov_name)
-    report(any("freehand-check" in o for o in outputs), "function tool call (bash) accepted and executed")
+    report(any("freehand-check\nok\n[exit 0," in o for o in outputs),
+           f"function tool call ({tool}) accepted and executed")
     if use_chatgpt:
         try:
             passed, detail = reasoning_round_trip(store.access_token(), model, runtime.DEFAULT_CONFIG["api_base"])
         except Exception as exc:  # noqa: BLE001
             passed, detail = False, f"failed: {exc}"
         report(passed, f"encrypted reasoning round trip: {detail}")
-        developer = [i for i in items if i.get("role") == "developer"]
         report(bool(developer) and done and meta["model_calls"] >= 2,
-               f"developer-role status messages accepted ({len(developer)} in the transcript)")
+               f"developer-role status messages accepted ({developer} sent)")
     else:
         report(done and meta["model_calls"] >= 2,
                f"multi-turn tool + status round trip accepted ({meta['model_calls']} model calls)")

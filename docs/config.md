@@ -382,6 +382,8 @@ Commands and network → Python tool (experimental)** in the browser or desktop 
 | `"stateless-only"` | Only Python, with the same helpers in a fresh interpreter for each call |
 
 Python-only modes do not register or execute separate Bash or file tools, even if `file_tools.enabled` is true.
+They ignore `tools`, `tool_choice`, `functions` and `function_call` in Chat Completions `request_extra`.
+`freehand check` uses Python instead of Bash in these modes.
 This is a choice of interface, not a sandbox. No IPython, shell magic or other package is required.
 
 Python starts on the first call in the session working directory. It uses `python3` (3.9 or later) on the
