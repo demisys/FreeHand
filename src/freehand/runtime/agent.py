@@ -370,11 +370,19 @@ def read_json(path: Path, default: Any) -> Any:
         return default
 
 
-def write_json(path: Path, data: Any) -> bytes:
-    raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+def json_bytes(data: Any) -> bytes:
+    return (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def write_bytes(path: Path, raw: bytes) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_bytes(raw)
     os.replace(tmp, path)
+
+
+def write_json(path: Path, data: Any) -> bytes:
+    raw = json_bytes(data)
+    write_bytes(path, raw)
     return raw
 
 
@@ -1069,16 +1077,23 @@ class Agent:
         return ("the model's safety classifier declined this turn" + (f" ({category})" if category else "")
                 + "; nothing from that response was kept or run")
 
-    def save_transcript(self, good: bool = True) -> None:
+    def save_transcript(self, good: bool = True, *, with_meta: bool = False) -> None:
         self.meta["transcript_edit_pending"] = self.edited_pending
         if not self.edited_pending:
             self.meta.pop("pending_compaction_items", None)
         self.meta["transcript_edit_tokens"] = self.context_est if self.edited_pending else None
-        raw = write_json(self.h / "transcript.json", {"items": self.items})
+        raw = json_bytes({"items": self.items})
+        digest = sha(raw)
+        if with_meta:
+            # A continuation's status (or its removal on handoff) belongs to this exact transcript.
+            self._stage_meta(digest)
+        write_bytes(self.h / "transcript.json", raw)
         self.saved_bytes = len(raw)
-        self.transcript_sha = sha(raw)
+        self.transcript_sha = digest
         self.saved_len = len(self.items)
-        self.meta["transcript_sha"] = self.transcript_sha
+        self.meta["transcript_sha"] = digest
+        if with_meta:
+            self._publish_meta()
         # An edited transcript becomes "last good" only once the API has accepted it; a crashed turn never does.
         if good and not self.edited_pending:
             shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
@@ -1161,7 +1176,7 @@ class Agent:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
-        disk = read_json(self.state_dir / "meta.json", None)
+        disk = self._read_meta()
         if not isinstance(disk, dict):
             return False
         # A billed summary can fail validation without changing a byte of the transcript. Don't reload
@@ -1173,7 +1188,13 @@ class Agent:
                 if key in disk:
                     self.meta[key] = disk[key]
         theirs = disk.get("transcript_sha")
-        if not theirs or theirs == self.transcript_sha:
+        if not theirs:
+            return False
+        if theirs == self.transcript_sha:
+            # A rewind in another window can restore the same prefix but retire its pending status.
+            self.meta.pop("pending_status_line", None)
+            if "pending_status_line" in disk:
+                self.meta["pending_status_line"] = disk["pending_status_line"]
             return False
         try:
             if sha((self.h / "transcript.json").read_bytes()) != theirs:
@@ -1183,14 +1204,32 @@ class Agent:
         self.load_state()
         return True
 
-    def save_meta(self) -> None:
+    def _stage_meta(self, digest: str) -> None:
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
-        write_json(self.state_dir / "meta.json", self.meta)
+        write_json(self.state_dir / "meta.next.json", {**self.meta, "transcript_sha": digest})
+
+    def _publish_meta(self) -> None:
+        os.replace(self.state_dir / "meta.next.json", self.state_dir / "meta.json")
+
+    def save_meta(self) -> None:
+        self._stage_meta(self.meta["transcript_sha"])
+        self._publish_meta()
+
+    def _read_meta(self) -> dict[str, Any] | None:
+        # If a process died between the two renames, the transcript decides which generation won.
+        staged = read_json(self.state_dir / "meta.next.json", None)
+        if staged:
+            try:
+                if sha((self.h / "transcript.json").read_bytes()) == staged["transcript_sha"]:
+                    return staged
+            except FileNotFoundError:
+                pass
+        return read_json(self.state_dir / "meta.json", None)
 
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
         self.close_python()
-        meta = read_json(self.state_dir / "meta.json", None)
+        meta = self._read_meta()
         if not meta:
             return False
         self.meta.pop("pending_compaction_items", None)
@@ -2210,8 +2249,7 @@ class Agent:
                     m["pending_status_line"] = status
                 else:
                     self.append_note(status)
-            self.save_transcript()
-            self.save_meta()
+            self.save_transcript(with_meta=True)
             self.log(status[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             if finished:
                 return ("replied" if interactive else "done"), reply

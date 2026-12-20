@@ -117,6 +117,50 @@ def test_responses_status_is_only_in_continuation_requests(tmp_path, enabled):
     assert meta(h)["transcript_edits"] == 0
 
 
+@pytest.mark.parametrize("stop", ["before_replace", "after_tool", "after_answer"])
+def test_resumed_status_matches_the_last_published_transcript(tmp_path, monkeypatch, stop):
+    second = say("finished") if stop == "after_answer" else call("bash", 2, command="echo second")
+    srv = FakeResponses([[call("bash", 1, command="echo first")], [second], [say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        replace = mod.os.replace
+
+        def interrupt_write(src, dst):
+            if dst == h / "transcript.json" and agent.meta["turn"] == 2:
+                if stop != "before_replace":
+                    replace(src, dst)
+                # Simulate process death without giving the loop a chance to tidy up or save metadata.
+                raise SystemExit("abrupt stop")
+            replace(src, dst)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mod.os, "replace", interrupt_write)
+            with pytest.raises(SystemExit, match="abrupt stop"):
+                agent.run()
+        resumed = mod.Agent(h)
+        if stop == "after_answer":
+            assert resumed.start()
+            assert resumed.submit("new question") == ("replied", "ok")
+        else:
+            assert resumed.run() == 0
+    finally:
+        srv.close()
+    sent = srv.requests[2]["input"]
+    results = [i["call_id"] for i in sent if i["type"] == "function_call_output"]
+    assert results == (["call_bash_1", "call_bash_2"] if stop == "after_tool" else ["call_bash_1"])
+    if stop == "after_answer":
+        assert any(i.get("role") == "assistant" and i["content"][0]["text"] == "finished" for i in sent)
+        assert not developer_texts(sent)
+    else:
+        status, = developer_texts(sent)
+        assert status.startswith(f"[harness] turn {len(results)} |")
+    assert not developer_texts(transcript(h))
+    state = meta(h)
+    assert state["turn"] == state["model_calls"] == (2 if stop == "before_replace" else 3)
+
+
 def test_max_turns_limits_each_headless_run_after_resume(tmp_path):
     srv = FakeResponses([[call("bash", k, command="true")] for k in range(1, 5)] + [[say("done")]])
     try:
