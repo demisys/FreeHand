@@ -427,7 +427,8 @@ def test_steering_joins_the_next_model_call_without_restarting_the_prompt(peers,
             {"outcome": "injected"}, {"outcome": "injected"}]
         assert peer.response(peer.send_steer(sid, "too late"))["result"]["outcome"] == "promptRequired"
         assert len(srv.requests) == 2
-        items = srv.requests[1]["input"]
+        *items, status = srv.requests[1]["input"]
+        assert status["role"] == "developer" and status["content"][0]["text"].startswith("[harness] turn 1 |")
         assert any(i["type"] == "function_call_output" and "finished" in i["output"] for i in items[:-2])
         expanded = f"Use the `verify-fix` skill: read {manual_skill} first and follow it.\n\nCheck this too"
         assert [(i["role"], i["content"][0]["text"]) for i in items[-2:]] == [

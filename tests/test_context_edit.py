@@ -98,7 +98,8 @@ def test_bash_only_references_survive_truncation_and_earlier_edits(tmp_path):
     sent = srv.requests[3]["input"]
     assert not results(sent) and not any(i.get("type") in ("function_call", "reasoning") for i in sent)
     assert json.dumps(sent).count("Keep: excerpt") == 1
-    assert len([line for line in developer_texts(sent) if "[harness] turn" in line]) == 3
+    statuses = [line for line in developer_texts(sent) if "[harness] turn" in line]
+    assert len(statuses) == 1 and statuses[0].startswith("[harness] turn 3 |")
     assert meta(h)["transcript_edits"] == 2
     assert "FREEHAND_CONTEXT" not in json.dumps(transcript(h))
 

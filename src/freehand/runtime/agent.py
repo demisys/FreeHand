@@ -258,7 +258,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
-        "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
+        "status_line": "send a one-line status (turn, context size, tokens, cost, elapsed) between model calls",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
         "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally "
@@ -1002,6 +1002,7 @@ class Agent:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
         self.items = items
+        self.meta.pop("pending_status_line", None)
         self.cfg.update(model=model, provider=provider, **settings)
         if hasattr(self.provider, "close"):
             self.provider.close()
@@ -1193,6 +1194,7 @@ class Agent:
         if not meta:
             return False
         self.meta.pop("pending_compaction_items", None)
+        self.meta.pop("pending_status_line", None)
         self.meta.update(meta)
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         self.context_est = meta.get("transcript_edit_tokens") if self.edited_pending else None
@@ -1617,7 +1619,8 @@ class Agent:
                             "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens",
                             "response_format", "text"):
                     extra.pop(key, None)
-                request.cfg = {**original_cfg, "mid_turn_steering": "off", "request_extra": extra}
+                request.cfg = {**original_cfg, "mid_turn_steering": "off", "status_line": False,
+                               "request_extra": extra}
                 if self.provider.name != _providers.COPILOT:
                     request.cfg["max_output_tokens"] = cap
                 if not manual:
@@ -2125,11 +2128,14 @@ class Agent:
                 self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             refused = self.handle_refusal(resp)
             if refused:
+                m.pop("pending_status_line", None)
                 self.save_transcript()
                 self.save_meta()
                 return "stopped_refusal", refused
             new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
-            if not calls and not reply.strip() and resp.get("status") != "incomplete":
+            # The output limit can cut off a reply without a tool call. The model still needs another call.
+            finished = not calls and resp.get("status") != "incomplete"
+            if finished and not reply.strip():
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
@@ -2146,6 +2152,7 @@ class Agent:
                 self._sleep(RETRY_DELAY_S)
                 continue
             empty_replies = 0
+            m.pop("pending_status_line", None)
             if progress is not None:
                 progress.observe(reply)
             self.items.extend(new_items)
@@ -2195,14 +2202,18 @@ class Agent:
                 self.items.append(self.provider.tool_result(call.get("call_id"), tagged))
                 self.observe("tool_end", name=label, args=shown_args, result=result)
             self.load_transcript_if_edited(when="mid-turn")
-            self.flush_notes()                                 # so transcript.json is exactly what the next call sends
-            if self.cfg.get("status_line", True):
-                self.append_note(self.status_line())
+            self.flush_notes()
+            status = self.status_line()
+            if not finished and self.cfg.get("status_line", True):
+                if self.provider.name == _providers.RESPONSES:
+                    # Keep the next request's reading across restarts without growing the editable history.
+                    m["pending_status_line"] = status
+                else:
+                    self.append_note(status)
             self.save_transcript()
             self.save_meta()
-            self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
-            # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
-            if not calls and resp.get("status") != "incomplete":
+            self.log(status[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
+            if finished:
                 return ("replied" if interactive else "done"), reply
 
 

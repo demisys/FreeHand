@@ -278,6 +278,21 @@ def test_exact_threshold_does_not_trigger_and_config_survives_restart(tmp_path):
     assert c.context_tokens(resumed) == 7777
 
 
+def test_pending_status_goes_to_the_continuation_not_the_summary(tmp_path):
+    server = FakeResponses([[call("bash", 1, command="true")], [say("checkpoint")], [say("finished")]])
+    try:
+        a, _ = agent(tmp_path, server.url, max_turns=1, compaction={"enabled": False})
+        assert a.run_turn()[0] == "stopped_max_turns"
+        a.cfg["compaction"]["enabled"] = True
+        a.cfg["compaction"]["threshold_tokens"] = 500
+        assert a.run_turn() == ("done", "finished")
+        _, summary, continuation = server.requests
+        assert not summary["tools"] and "[harness] turn" not in str(summary["input"])
+        assert continuation["input"][-1]["content"][0]["text"].startswith("[harness] turn 1 |")
+    finally:
+        server.close()
+
+
 def test_queued_user_text_is_not_consumed_by_summary(tmp_path):
     a, _ = agent(tmp_path)
     def respond():

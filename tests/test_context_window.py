@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler
 
 import pytest
 
-from fakes import FakeAuth, FakeResponses, call, developer_texts, say, load_runtime, make_session, send_json, transcript
+from fakes import FakeAuth, FakeResponses, call, developer_texts, say, load_runtime, make_session, send_json
 from freehand import session, ui
 from test_runtime import serve
 
@@ -18,7 +18,7 @@ def test_the_model_sees_the_window_in_its_status_line(tmp_path):
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
-    status = [t for t in developer_texts(transcript(h)) if "[harness] turn 1" in t][0]
+    status, = developer_texts(srv.requests[1]["input"])
     assert "context 1,000 / 500,000 tokens" in status
 
 
@@ -29,7 +29,7 @@ def test_benchmark_sessions_without_a_window_keep_the_old_status_line(tmp_path):
         assert load_runtime(h).Agent(h).run() == 0
     finally:
         srv.close()
-    status = [t for t in developer_texts(transcript(h)) if "[harness] turn 1" in t][0]
+    status, = developer_texts(srv.requests[1]["input"])
     assert "context 1,000 tokens |" in status
 
 

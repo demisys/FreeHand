@@ -56,6 +56,7 @@ def test_empty_reply_after_a_tool_retries_the_same_context_and_keeps_usage(tmp_p
         srv.close()
     assert len(srv.requests) == 3
     assert context(srv.requests[1], key) == context(srv.requests[2], key)
+    assert transcript(h)[-1]["role"] == "assistant"  # no new status after handing back to the person
     saved = meta(h)
     assert saved["status"] == "done" and saved["finish_summary"] == "Finished."
     assert saved["bash_calls"] == 1 and saved["model_calls"] == 3

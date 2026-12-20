@@ -344,6 +344,10 @@ class Responses:
         cfg = agent.cfg
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(_wire_items(agent.items))]
+        status = agent.meta.get("pending_status_line")
+        if status and cfg.get("status_line", True):
+            # Keep even queued messages and attachments in the stable prefix when this reading expires.
+            items.append(self.note(status))
         effort = cfg.get("reasoning_effort") or "medium"
         body: dict[str, Any] = {
             "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,

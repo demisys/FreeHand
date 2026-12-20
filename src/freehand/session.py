@@ -757,6 +757,7 @@ def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None, users: int
     meta["has_user_turn"] = users > 0
     meta["transcript_edit_pending"] = False
     meta.pop("compaction_usage", None)
+    meta.pop("pending_status_line", None)
     if "python_state" in meta:
         meta["python_state"] = bool(record and record.get("python_state"))
 
