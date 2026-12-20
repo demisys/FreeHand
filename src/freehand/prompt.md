@@ -41,7 +41,7 @@ context.save()
 `context.remove()` drops whole call/result pairs. `context.replace("35.1", summary)` replaces one pair.
 `context.output("35.1")` reads the result text. In the example, `15.1` showed `parser.py` starting at line 1.
 `context.cancel()` abandons pending edits and stops recording.
-
+{reasoning_edits}
 Unchanged prefixes of the conversation can be cached. Editing earlier history can cause everything following the
 first edit to be processed again at the uncached input price. Prefer trimming obsolete material while it is recent.
 When editing older history, consider whether the savings over future turns justify reprocessing the remaining

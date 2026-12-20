@@ -155,6 +155,7 @@ def expected_prompt(h: Path, provider: str = providers.RESPONSES, python_repl: s
         prompt = prompt.replace("Tool: bash.", "Tools: bash, python.")
     return (prompt.replace("{transcript_schema}", api.transcript_schema)
             .replace("{trim_start}", trim_start).replace("{trim_end}", trim_end)
+            .replace("{reasoning_edits}", context_edit.REASONING_EDITS if provider == providers.RESPONSES else "")
             .replace("{image_part}", api.image_part).replace("{transcript_path}", str(h / "transcript.json")))
 
 

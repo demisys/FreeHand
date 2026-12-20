@@ -1057,10 +1057,14 @@ class Agent:
             p.write_bytes(raw)
         python_repl = self.cfg.get("python_repl", "off")
         trim_start, trim_end = _context_edit.example_frame(_python_repl.lifetime(python_repl))
+        reasoning_edits = ""
+        if self.provider.name == _providers.RESPONSES and self.cfg.get("keep_reasoning_items", True):
+            reasoning_edits = _context_edit.REASONING_EDITS
         # The transcript uses the active API's native format, which can change during a session.
         self.prompt = (raw.decode("utf-8").replace("{transcript_schema}", self.provider.transcript_schema)
                        .replace("{image_part}", self.provider.image_part)
                        .replace("{trim_start}", trim_start).replace("{trim_end}", trim_end)
+                       .replace("{reasoning_edits}", reasoning_edits)
                        .replace("{transcript_path}", str(self.h / "transcript.json")))
         if python_repl != "off" or self.file_tools:
             names = [spec["name"] for spec in self.tools]
@@ -1206,6 +1210,12 @@ class Agent:
             return
         before = self.saved_len
         old = self.items[:before]
+        if self.provider.name == _providers.RESPONSES:
+            # The editing turn also reasoned against the original history. A view alone appends images
+            # after that turn, leaving its prefix intact.
+            prior_tail = self.items[before:] if old == items else None
+            self.provider.strip_reasoning(items, keep_prefix_of=old)
+            self.provider.strip_reasoning(tail, keep_prefix_of=prior_tail)
         # Keep all parallel results together before showing any of their images. The edit accounting
         # compares only the saved history, excluding this turn's calls and results as for direct edits.
         edited = items + views
@@ -1760,6 +1770,8 @@ class Agent:
         self._check_cancel()
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *kept]
+        if self.provider.name == _providers.RESPONSES:
+            self.provider.strip_reasoning(replacement, keep_prefix_of=original)
         if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
@@ -2063,6 +2075,16 @@ class Agent:
         self.load_prompt()
         self.meta["src_hash"] = src_hash(RUNTIME_DIR)   # the code running now is what is on disk
         if resumed:
+            # An edit made while stopped is already in self.items. Only compare with a checkpoint
+            # known to be the version that was on disk before the edit.
+            expected = self.meta.get("transcript_sha")
+            good = self.state_dir / "transcript.last_good.json"
+            if (self.provider.name == _providers.RESPONSES and expected and self.transcript_sha
+                    and self.transcript_sha != expected and good.is_file()):
+                saved = good.read_bytes()
+                if sha(saved) == expected:
+                    self.provider.strip_reasoning(self.items, keep_prefix_of=json.loads(saved)["items"])
+                    self.saved_len = len(self.items)
             self.repair_tool_pairs()
         return resumed
 
@@ -2310,7 +2332,7 @@ class Agent:
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
             if reply:
                 self.journal("assistant", text=reply)
-            if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
+            if resp.get("input_transformations"):        # e.g. reasoning the API dropped after edits
                 self.journal("input_transformations", entries=resp["input_transformations"])
             enabled = {spec["name"]: spec["type"] for spec in self.tools}
             for k, call in enumerate(calls, 1):

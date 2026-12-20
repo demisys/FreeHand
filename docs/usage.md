@@ -411,6 +411,11 @@ one or more complete pairs. `save` checks the references against the latest tran
 reference leaves the file unchanged. The next request includes the usual edit notice, not the successful calls
 that staged or saved edits. The journal, tool logs and request trace are not pruned.
 
+On the OpenAI Responses API, encrypted reasoning depends on the conversation that preceded it. After an edit,
+Freehand keeps reasoning only in the unchanged prefix. The prompt asks the model to preserve any important
+findings and unfinished work in the remaining conversation or tool summaries before saving. Trimming does not
+reset a stateful Python interpreter.
+
 Start each trim with `context.beginTrim()` before any scratch work. In
 [stateful Python](config.md#experimental-python-tool), this marks every successful Python cell through `save()`
 for removal. It does not mark intervening Bash calls, user messages or failed cells. `context.cancel()` clears

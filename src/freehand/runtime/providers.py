@@ -476,11 +476,17 @@ class Responses:
             it["content"] = kept
         return removed
 
-    def strip_reasoning(self, items: list[dict[str, Any]]) -> int:
-        kept = [it for it in items if it.get("type") != "reasoning"]
-        removed = len(items) - len(kept)
-        items[:] = kept
-        return removed
+    def strip_reasoning(self, items: list[dict[str, Any]], *,
+                        keep_prefix_of: list[dict[str, Any]] | None = None) -> int:
+        # Replaying reasoning outside its original prefix can cause prefix_mismatch even for later responses.
+        prefix = 0
+        for old, new in zip(keep_prefix_of or (), items):
+            if old != new:
+                break
+            prefix += 1
+        before = len(items)
+        items[prefix:] = [it for it in items[prefix:] if it.get("type") != "reasoning"]
+        return before - len(items)
 
     # Output items go back without their IDs: with store=false nothing refers to them, and an
     # upstream that pools connections rejects an ID minted on another connection

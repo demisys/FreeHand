@@ -490,6 +490,8 @@ def test_manual_compaction_retains_model_selected_groups_and_prompt_prefix(tmp_p
                  {"type": "function_call_output", "call_id": "call_bash_1", "output": "missing import"},
                  user("details " + "y" * 6000), say("I have a fix.")]
         original = providers.convert(items, providers.RESPONSES, provider)
+        if provider == providers.RESPONSES:
+            original.insert(-1, {"type": "reasoning", "encrypted_content": "old-prefix", "summary": []})
         a.items = copy.deepcopy(original)
         a.save_transcript()
         events = []
@@ -500,6 +502,8 @@ def test_manual_compaction_retains_model_selected_groups_and_prompt_prefix(tmp_p
         messages = body.get("input", body.get("messages"))
         assert "keep the diagnostic" in str(messages[-1])
         assert "missing import" in str(messages[:-1]) and body["tools"]
+        if provider == providers.RESPONSES:
+            assert any(i["type"] == "reasoning" for i in messages)
         assert "x" * 1000 not in str(messages[-1])
         assert not [d for k, d in events if k == "stream"]
         assert [d["reason"] for k, d in events if k == "compaction"] == ["manual"]

@@ -245,6 +245,9 @@ context.remove("12.1", "12.2")""" in sent
     assert r'context.replace("15.1", "parser.py:41-60\n" + "".join(source[40:60]))' in sent
     assert "context.save()\nPY\n```" in sent
     assert "context.cancel()" in sent
+    assert "automatically discards all reasoning blocks from the earliest point you change onward" in unwrapped
+    assert "Before saving, preserve important conclusions, decisions, findings and outstanding work" in unwrapped
+    assert "Do not duplicate information that is already available." in sent
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
     assert "If tracking a plan in context" not in sent
@@ -256,6 +259,16 @@ context.remove("12.1", "12.2")""" in sent
     assert sent.rstrip().endswith("say what was produced and where.")
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
     assert "setsid" not in json.dumps(srv.requests[0]["tools"])     # not on macOS; nohup is everywhere
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai-chat", "copilot", "openai-responses"])
+def test_no_reasoning_edit_advice_without_responses_reasoning(tmp_path, provider):
+    h = make_session(tmp_path, "http://127.0.0.1:1", provider=provider,
+                     keep_reasoning_items=provider != "openai-responses")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    assert "reasoning blocks" not in agent.prompt
+    assert "stops recording.\n\nUnchanged prefixes" in agent.prompt
 
 
 def test_gateway_model_names_get_the_builtin_price(tmp_path):

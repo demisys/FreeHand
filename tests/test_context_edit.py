@@ -26,6 +26,10 @@ def results(items):
     return [i["output"] for i in items if i.get("type") == "function_call_output"]
 
 
+def reasoning(items):
+    return [i["encrypted_content"] for i in items if i.get("type") == "reasoning"]
+
+
 def submit(tmp_path, srv, provider=providers.RESPONSES, mode="stateful"):
     a = agent(tmp_path, srv, provider, python_repl=mode)
     try:
@@ -78,6 +82,52 @@ context.save()'''
         i["call_id"] for i in pairs if i.get("type") == "function_call_output"]
     assert a.meta["tool_calls"] == 6 and a.meta["transcript_edits"] == 1
     assert "context.save" in (a.log_dir / "journal.jsonl").read_text()
+
+
+def test_trim_drops_reasoning_from_later_calls_and_the_editing_turn(tmp_path):
+    srv = FakeResponses([
+        [cell(1, "x = 40")],
+        [cell(2, 'print("long listing")')],
+        [say("Checked the listing"), cell(3, "print(x + 1)")],
+        [say("Keeping the finding"), cell(4, 'context.replace("2.1", "Found it")\ncontext.save()'),
+         cell(5, "print(x + 2)")],
+        [cell(6, "print(x + 3)")],
+        [say("done")],
+    ])
+    a = submit(tmp_path, srv)
+    before, after, next_call = [req["input"] for req in srv.requests[3:]]
+    assert reasoning(before) == ["enc0", "enc1", "enc2"]
+    assert reasoning(after) == ["enc0"]
+    assert reasoning(next_call) == ["enc0", "enc4"]
+    assert reasoning(transcript(a.h)) == ["enc0", "enc4", "enc5"]
+    assert [output.splitlines()[0] for output in results(after)[1:]] == ["41", "42"]
+    assert [i["content"][0]["text"] for i in after if i.get("role") == "assistant"] == [
+        "[Tool summary] Found it", "Checked the listing", "Keeping the finding"]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("edit", ["replace", "append", "reformat"])
+def test_direct_edit_keeps_reasoning_in_the_unchanged_prefix(tmp_path, edit, resume):
+    srv = FakeResponses([[say("first")], [say("second")], [say("done")]])
+    a = agent(tmp_path, srv)
+    try:
+        assert a.submit("one") == ("replied", "first")
+        assert a.submit("two") == ("replied", "second")
+        items = transcript(a.h)
+        if edit == "replace":
+            items[2]["content"][0]["text"] = "revised"
+        elif edit == "append":
+            items.append(a.provider.note("additional context"))
+        (a.h / "transcript.json").write_text(json.dumps({"items": items}, sort_keys=True))
+        if resume:
+            assert a.start()
+        assert a.submit("three") == ("replied", "done")
+    finally:
+        srv.close()
+    sent = srv.requests[-1]["input"]
+    assert reasoning(sent) == (["enc0"] if edit == "replace" else ["enc0", "enc1"])
+    assert sent[2]["content"] == items[2]["content"]
+    assert ("additional context" in developer_texts(sent)) == (edit == "append")
 
 
 def test_bash_only_references_survive_truncation_and_earlier_edits(tmp_path):
@@ -226,6 +276,8 @@ def test_view_owns_only_its_images_across_parallel_calls_and_trims(tmp_path, pro
     key = "input" if provider == providers.RESPONSES else "messages"
     sent = [r[key] for r in srv.requests]
     assert [len(images(items)) for items in sent] == [1, 5, 3, 3, 2, 1]
+    if provider == providers.RESPONSES:
+        assert reasoning(sent[1]) == ["enc0"]  # view() adds its images after this turn's output.
     assert "_context_image" not in json.dumps(sent)
     # Anthropic adds a cache breakpoint to the last block of some messages on the wire.
     for items in sent:

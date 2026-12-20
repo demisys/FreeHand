@@ -17,6 +17,12 @@ RESPONSE_RESULTS = tuple(kind + "_output" for kind in RESPONSE_CALLS)
 _LABEL = re.compile(r"\n\[tool (\d+\.\d+)\]\Z")
 _IMAGE_REF = re.compile(r"(\d+\.\d+)\.\d+")
 
+REASONING_EDITS = (
+    "\nWhen you edit the conversation, the framework automatically discards all reasoning blocks from the earliest\n"
+    "point you change onward. Before saving, preserve important conclusions, decisions, findings and outstanding\n"
+    "work in the remaining conversation or tool summaries. Do not duplicate information that is already available.\n"
+)
+
 
 def example_frame(python_repl: str) -> tuple[str, str]:
     """Wrap the shared trim example in the syntax for the session's editing tool."""
