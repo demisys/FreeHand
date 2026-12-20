@@ -11,6 +11,7 @@ from pathlib import Path
 from statistics import mean
 
 from freehand import export
+from freehand.runtime import python_repl
 
 
 # A proxy for shell use, not a shell parser: also catch `uv run python` and paths to a venv.
@@ -52,7 +53,7 @@ def read_run(session: Path) -> tuple[str, Counter, float | None, float | None]:
     if not isinstance(config, dict) or not isinstance(meta, dict):
         raise ValueError("invalid session settings or counters")
     mode = config.get("python_repl")
-    if mode not in ("stateful", "stateless"):
+    if mode not in python_repl.MODES:
         mode = "off"  # matches the runtime for old sessions and invalid settings
     stats = Counter({k: meta.get(k, 0) for k in TOTALS})
     if not all(finite(value) for value in stats.values()):

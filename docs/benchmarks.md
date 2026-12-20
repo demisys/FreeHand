@@ -38,6 +38,10 @@ Compare three settings of [`python_repl`](config.md#experimental-python-tool) wi
 | `stateful` | Experimental: Bash and a persistent interpreter |
 | `stateless` | Control: Bash and the same Python tool with a fresh interpreter per call |
 
+To try only the Python tool in Harbor, set `mode=stateful-only` or `mode=stateless-only`. Both include shell and
+file helpers as Python globals. The offline comparison groups these separately; calls to `bash()` inside Python
+are Python code, not native Bash calls. The local pilot below still schedules the original three modes.
+
 Start with one small data investigation, one ordinary code change and one task that edits a previously imported
 module. Run each in a fresh workspace for every mode. For example, with this checkout installed alongside Harbor,
 run the following once per combination, varying `task` and `mode`:

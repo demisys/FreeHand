@@ -1,0 +1,325 @@
+"""Exact UTF-8 file operations shared by native tools and the workspace Python interpreter."""
+from __future__ import annotations
+
+import codecs
+import difflib
+import io
+import os
+import re
+import stat
+import tempfile
+from contextlib import ExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+NAMES = ("write_file", "edit_file", "apply_patch")
+
+
+@dataclass(frozen=True)
+class Changes:
+    files: tuple[str, ...]
+    diff: str
+
+    def __repr__(self) -> str:
+        return self.diff
+
+
+def _lines(text: str) -> list[str]:
+    # str.splitlines() treats form feeds and Unicode separators as line endings too.
+    return io.StringIO(text, newline="\n").readlines()
+
+
+def _lf(text: str) -> str:
+    if not isinstance(text, str) or "\0" in text:
+        raise ValueError("expected UTF-8 text without NUL bytes")
+    return text.replace("\r\n", "\n")
+
+
+@dataclass
+class _File:
+    path: Path
+    name: str
+    mode: int | None
+    before: str | None
+    after: str | None
+    bom: bool
+    newline: str
+
+    @classmethod
+    def read(cls, path: Path, name: str, expected: str | None = None) -> _File:
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            if expected is not None:
+                raise ValueError(f"{name}: expected an existing file") from None
+            return cls(path, name, None, None, None, False, "\n")
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"{name}: not a regular file (symlinks are not supported)")
+        data = path.read_bytes()
+        text = data.decode("utf-8-sig")
+        normalized = _lf(text)
+        if expected is not None and normalized != _lf(expected).removeprefix("\ufeff"):
+            raise ValueError(f"{name}: contents differ from expected text; read the file again")
+        newline = "\r\n" if text.partition("\n")[0].endswith("\r") else "\n"
+        return cls(path, name, stat.S_IMODE(mode), text, text, data.startswith(codecs.BOM_UTF8), newline)
+
+    def encode(self) -> bytes:
+        assert self.after is not None
+        return (codecs.BOM_UTF8 if self.bom else b"") + self.after.encode("utf-8")
+
+    def diff(self) -> str:
+        before = self.name if self.before is not None else "/dev/null"
+        after = self.name if self.after is not None else "/dev/null"
+        old = _lines(self.before or "")
+        new = _lines(self.after or "")
+        lines = difflib.unified_diff(old, new, before, after, n=2)
+        text = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
+        if text:
+            return text.replace("\r\n", "\n").rstrip("\n")
+        return f"{self.name}: {'created' if self.before is None else 'deleted'} empty file"
+
+
+def _commit(files: list[_File]) -> Changes:
+    changed = [f for f in files if f.before != f.after]
+    result = Changes(tuple(f.name for f in changed), "\n".join(f.diff() for f in changed) or "No changes")
+    # Finish validation and stage every write before publishing any file. Renames are atomic per file,
+    # not a filesystem transaction: a later I/O error can still leave earlier renames in place.
+    with ExitStack() as cleanup:
+        staged = {}
+        for f in changed:
+            if f.after is None:
+                continue
+            data = f.encode()
+            f.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=f.path.parent, prefix=".freehand-")
+            staged[f.path] = Path(tmp)
+            cleanup.callback(staged[f.path].unlink, missing_ok=True)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            if f.mode is not None:
+                os.chmod(tmp, f.mode)
+        for f in changed:
+            current = _File.read(f.path, f.name)
+            if (current.before, current.mode, current.bom) != (f.before, f.mode, f.bom):
+                raise ValueError(f"{f.name}: file changed while preparing the edit")
+        for f in changed:
+            if f.after is None:
+                f.path.unlink()
+            else:
+                os.replace(staged[f.path], f.path)
+    return result
+
+
+def write_file(path: str | Path, content: str, *, mode: str = "overwrite", expected: str | None = None,
+               root: str | Path = ".") -> Changes:
+    """Atomically overwrite or append UTF-8 text. Pass expected=previous_text to reject stale writes."""
+    if mode not in ("overwrite", "append"):
+        raise ValueError("mode must be overwrite or append")
+    f = _File.read(Path(root) / path, str(path), expected)
+    if f.before is not None:
+        content = _lf(content).removeprefix("\ufeff").replace("\n", f.newline)
+    else:
+        _lf(content)
+    f.after = ((f.before or "") if mode == "append" else "") + content
+    return _commit([f])
+
+
+def _replace(text: str, old: str, new: str, replace_all: bool, newline: str) -> str:
+    if type(replace_all) is not bool:
+        raise ValueError("replace_all must be true or false")
+    if not old:
+        raise ValueError("old_text must be non-empty")
+    # Match either ending without rewriting untouched lines in a mixed-ending file. The replacement is
+    # literal too, even when it contains backreferences or shell metacharacters.
+    pattern = re.compile(r"(?:\r\n|(?<!\r)\n)".join(re.escape(line) for line in _lf(old).split("\n")))
+    replacement = _lf(new).replace("\n", newline)
+    match = pattern.search(text)
+    if match is None:
+        raise ValueError("old_text not found")
+    if replace_all:
+        return pattern.sub(lambda _: replacement, text)
+    if pattern.search(text, match.start() + 1):
+        raise ValueError("old_text is not unique; add context or use replace_all=True")
+    return text[:match.start()] + replacement + text[match.end():]
+
+
+def edit_file(path: str | Path, old: str | list, new: str | None = None, *, replace_all: bool = False,
+              expected: str | None = None, root: str | Path = ".") -> Changes:
+    """Apply one exact old/new replacement or ordered [(old, new), ...]. Each must be unique unless replace_all.
+
+    A list can also contain dicts with old_text, new_text and optional replace_all. Save once, only on success.
+    """
+    f = _File.read(Path(root) / path, str(path), expected)
+    if f.before is None:
+        raise FileNotFoundError(f.name)
+    if isinstance(old, str):
+        edits = [(old, new)]
+    elif isinstance(old, (tuple, list)) and old and new is None:
+        edits = old
+    else:
+        raise ValueError("supply old and new text or a non-empty list of replacements")
+    text = f.before
+    for i, edit in enumerate(edits, 1):
+        try:
+            if isinstance(edit, dict) and edit.keys() <= {"old_text", "new_text", "replace_all"}:
+                text = _replace(text, edit.get("old_text"), edit.get("new_text"),
+                                edit.get("replace_all", replace_all), f.newline)
+            elif isinstance(edit, (list, tuple)) and len(edit) == 2:
+                text = _replace(text, edit[0], edit[1], replace_all, f.newline)
+            else:
+                raise ValueError("expected an old_text/new_text pair")
+        except ValueError as exc:
+            raise ValueError(f"{f.name}: edit {i}: {exc}") from None
+    f.after = text
+    return _commit([f])
+
+
+def _update(f: _File, lines: list[str]) -> str:
+    assert f.before is not None
+    # Locate hunks in the original, in order. Inserted text must never become a later hunk's target.
+    original = _lines(f.before)
+    source = [line.removesuffix("\n").removesuffix("\r") for line in original]
+    out = []
+    cursor = 0
+    i = 0
+    if not lines:
+        raise ValueError(f"{f.name}: missing update hunks")
+    while i < len(lines):
+        header = lines[i]
+        if header != "@@" and not header.startswith("@@ "):
+            raise ValueError(f"{f.name}: expected @@ before a hunk")
+        start = cursor
+        if header != "@@":
+            try:
+                start = source.index(header[3:], cursor) + 1
+            except ValueError:
+                raise ValueError(f"{f.name}: hunk anchor not found: {header[3:]}") from None
+        i += 1
+        first = i
+        while i < len(lines) and lines[i].startswith((" ", "+", "-")):
+            i += 1
+        hunk = lines[first:i]
+        if not any(line[0] in "+-" for line in hunk):
+            raise ValueError(f"{f.name}: hunk has no changes")
+        old = [line[1:] for line in hunk if line[0] != "+"]
+        end = i < len(lines) and lines[i] == "*** End of File"
+        if end:
+            i += 1
+            start = max(start, len(source) - len(old))
+        match = None
+        for pos in range(start, len(source) - len(old) + 1):
+            if source[pos:pos + len(old)] == old:
+                if match is not None:
+                    raise ValueError(f"{f.name}: hunk at {first} is not unique; add context")
+                match = pos
+        if match is None:
+            raise ValueError(f"{f.name}: hunk at {first} not found")
+        out.extend(original[cursor:match])
+        cursor = match
+        for line in hunk:
+            if line[0] == "+":
+                out.append(line[1:] + f.newline)
+            else:
+                if line[0] == " ":
+                    out.append(original[cursor])
+                cursor += 1
+    out.extend(original[cursor:])
+    if not out:
+        return ""
+    if f.before and not f.before.endswith("\n"):
+        out[-1] = out[-1].removesuffix("\n").removesuffix("\r")
+    return "".join(line if line.endswith("\n") else line + f.newline for line in out[:-1]) + out[-1]
+
+
+def apply_patch(patch: str, *, root: str | Path = ".") -> Changes:
+    """Preflight a *** Begin Patch / *** End Patch block, then publish atomically per file.
+
+    *** Add File: path uses +lines; *** Delete File: path has no body. *** Update File: path uses
+    @@ hunks with exact, unique lines prefixed by space (context), - (remove), + (insert).
+    """
+    lines = _lf(patch).strip("\n").split("\n")
+    if lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch" or len(lines) < 3:
+        raise ValueError("expected a non-empty *** Begin Patch ... *** End Patch block")
+    files = []
+    seen = set()
+    i = 1
+    while i < len(lines) - 1:
+        header = re.fullmatch(r"\*\*\* (Add|Delete|Update) File: (.+)", lines[i])
+        if not header:
+            raise ValueError(f"expected Add, Delete or Update File at patch line {i + 1}")
+        action, name = header.groups()
+        path = Path(root) / name
+        key = path.resolve()
+        if key in seen:
+            raise ValueError(f"{name}: duplicate path; combine hunks in one update")
+        seen.add(key)
+        f = _File.read(path, name)
+        files.append(f)
+        i += 1
+        first = i
+        while i < len(lines) - 1 and (not lines[i].startswith("*** ") or lines[i] == "*** End of File"):
+            i += 1
+        body = lines[first:i]
+        if action == "Add":
+            if f.before is not None:
+                raise FileExistsError(name)
+            if not all(line.startswith("+") for line in body):
+                raise ValueError(f"{name}: added lines must start with +")
+            f.after = "".join(line[1:] + "\n" for line in body)
+        elif f.before is None:
+            raise FileNotFoundError(name)
+        elif action == "Delete":
+            if body:
+                raise ValueError(f"{name}: unexpected content after Delete File")
+            f.after = None
+        else:
+            f.after = _update(f, body)
+    return _commit(files)
+
+
+PATCH_FORMAT = ("Use *** Begin Patch / *** End Patch with *** Add File: path (+lines), *** Delete File: path, "
+                "or *** Update File: path (@@ hunks; prefix exact context with space, removals with -, additions "
+                "with +). Each hunk must match uniquely in order. One section per path.")
+
+
+def valid_config(value: Any) -> bool:
+    return isinstance(value, dict) and value.keys() == {"enabled"} and type(value["enabled"]) is bool
+
+
+def specs() -> list[dict[str, Any]]:
+    def spec(name: str, description: str, properties: dict, required: list[str]) -> dict:
+        properties["description"] = {"type": "string", "description": (
+            "Required: briefly describe this change in active voice and in the person's language.")}
+        return {"type": "function", "name": name, "description": description, "parameters": {
+            "type": "object", "properties": properties, "required": [*required, "description"],
+            "additionalProperties": False}}
+
+    return [
+        spec("write_file", "Atomically write UTF-8, creating parent directories. Overwrites unless mode is append.",
+             {"path": {"type": "string"}, "content": {"type": "string"},
+              "mode": {"type": "string", "enum": ["overwrite", "append"]}}, ["path", "content"]),
+        spec("edit_file", "Apply ordered exact replacements to a UTF-8 file. Each old_text must be nonempty and "
+             "unique unless replace_all is true. Save atomically only if all edits succeed.",
+             {"path": {"type": "string"}, "edits": {"type": "array", "minItems": 1, "items": {
+                 "type": "object", "properties": {"old_text": {"type": "string", "minLength": 1},
+                                                  "new_text": {"type": "string"}, "replace_all": {"type": "boolean"}},
+                 "required": ["old_text", "new_text"], "additionalProperties": False}}}, ["path", "edits"]),
+        spec("apply_patch", "Validate all changes before writing, atomic per file. " + PATCH_FORMAT,
+             {"patch": {"type": "string"}}, ["patch"]),
+    ]
+
+
+def run(name: str, args: dict[str, Any], cwd: Path) -> Changes:
+    """The native tools use the session workdir, never the host process's current directory."""
+    if name == "apply_patch" and args.keys() <= {"patch", "description"}:
+        return apply_patch(args["patch"], root=cwd)
+    if name == "write_file" and args.keys() <= {"path", "content", "mode", "description"}:
+        return write_file(args["path"], args["content"], mode=args.get("mode", "overwrite"), root=cwd)
+    if name == "edit_file" and args.keys() <= {"path", "edits", "description"}:
+        edits = args.get("edits")
+        if not isinstance(edits, list) or not edits or not all(isinstance(edit, dict) for edit in edits):
+            raise ValueError("edits must be a non-empty list of replacements")
+        return edit_file(args["path"], edits, root=cwd)
+    raise ValueError(f"unexpected arguments for {name}")

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import export, hooks, inputs, session, ui, workbench_state
-from freehand.runtime.agent import DISABLED_PYTHON, Agent, Cancelled, SessionBusy, image_part
+from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -169,14 +169,14 @@ def history(d: Path) -> list[dict[str, Any]]:
         elif k == "not_run":
             out.append({"type": "tool", "name": e["name"], "args": e["args"], "at": e.get("ts"), "done": True,
                         "ok": False, "status": "not run", "output": clip(e["output"])})
-        elif k in ("bash", "python", "apply_patch", "view_image"):
+        elif k in ("bash", "python", "view_image", *export.FILE_TOOLS):
             r = e.get("result") or {}
             args = e["args"]
             if "_truncated" in args:
                 args = {"code" if k == "python" else "command": args["_truncated"]}
             entry = {"type": "tool", "name": k, "args": args, "done": bool(r), "ok": True, "status": "",
                      "at": r.get("ts")}
-            if k in ("bash", "python") and r:
+            if r and (k in ("bash", "python") or (k in export.FILE_TOOLS and r.get("output"))):
                 _, ok, status = ui.bash_parts(export.command_tail(r))
                 entry.update(output=clip(export.command_output(e).rstrip("\n")), ok=ok, status=status)
             elif not r:
@@ -493,9 +493,9 @@ class Controller:
             if self.tail:
                 self.tail.set()
             output, ok, status = str(data["result"]), True, ""
-            if data["name"] in ("bash", "python"):
+            if data["name"] in ("bash", "python", *export.FILE_TOOLS):
                 output, ok, status = ui.bash_parts(output)
-            elif data["name"] == DISABLED_PYTHON:
+            elif str(data["name"]).endswith(" (disabled)"):
                 ok, status = False, "not run"
             event = {"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status}
             if data["name"] == "python" and status not in ("not run", "stopped"):

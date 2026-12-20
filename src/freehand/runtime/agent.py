@@ -55,6 +55,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import providers as _providers
     from . import compaction as _compaction
     from . import context_edit as _context_edit
+    from . import filetools as _filetools
     from . import images as _images
     from . import progress as _progress
     from . import python_repl as _python_repl
@@ -66,6 +67,7 @@ except ImportError:                    # run as a script (container mode): its o
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import context_edit as _context_edit  # noqa: E402
+    import filetools as _filetools  # noqa: E402
     import images as _images  # noqa: E402
     import progress as _progress  # noqa: E402
     import python_repl as _python_repl  # noqa: E402
@@ -219,6 +221,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "workdir": "/app",
     "bash_timeout_s": 120,
     "python_repl": "off",
+    "file_tools": {"enabled": False},
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
@@ -256,7 +259,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
         "workdir": "cwd of bash and the base for relative paths",
         "bash_timeout_s": "default seconds before a tool is killed (override with timeout_s per call)",
-        "python_repl": "off | stateful | stateless: experimental Python tool alongside bash",
+        "python_repl": "off | stateful | stateless | stateful-only | stateless-only: experimental Python tool",
+        "file_tools": "enabled: expose write_file, edit_file and apply_patch (Python-only modes always use globals)",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
@@ -284,7 +288,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 
 def tool_specs(user: str = "root", python_repl: str = "off", *,
-               tool_descriptions: bool = False) -> list[dict[str, Any]]:
+               tool_descriptions: bool = False, file_tools: bool = False) -> list[dict[str, Any]]:
     """Fresh schemas for the tools available in this session."""
     specs = _tool_specs(user)
     params = specs[0]["parameters"]
@@ -306,11 +310,15 @@ def tool_specs(user: str = "root", python_repl: str = "off", *,
         ),
     }
     params["required"].append("description")
-    if python_repl in ("stateful", "stateless"):
+    only = _python_repl.python_only(python_repl)
+    if only:
+        specs.clear()
+    mode = _python_repl.lifetime(python_repl)
+    if mode != "off":
         lifetime = ("Variables and imports persist across calls in this live session, including after exceptions. "
                     "Reset, timeout, interruption, crash, rewind, undo, file restore, terminal session switch or "
                     "restart discards the interpreter."
-                    if python_repl == "stateful" else "Each call starts a fresh interpreter.")
+                    if mode == "stateful" else "Each call starts a fresh interpreter.")
         specs.append({
             "type": "function", "name": "python",
             "description": (f"Run Python 3 as {user}, initially in the configured workdir. Returns combined stdout and "
@@ -329,6 +337,19 @@ def tool_specs(user: str = "root", python_repl: str = "off", *,
                 "required": ["code", "description"], "additionalProperties": False,
             },
         })
+        if only or file_tools:
+            specs[-1]["description"] += (
+                " Globals: bash(command, cwd=None, check=False) runs bash -lc. The last expression displays its "
+                "output and reports its exit code. Assign it to reuse .stdout, .stderr, .returncode, .lines() or "
+                ".json(); check=True raises on failure. bash.last holds the last result. "
+                + ("bash.get('35.1', index=-1) retrieves a result from a previous cell. " if mode == "stateful" else "")
+                + "write_file(path, content, mode='overwrite' or 'append'), edit_file(path, old, new, "
+                "replace_all=False) "
+                "or edit_file(path, [(old, new), ...]) save UTF-8 atomically and return diffs. Matches must be unique "
+                "unless replace_all. Both accept expected=previous_text. apply_patch(patch) validates all files first. "
+                + _filetools.PATCH_FORMAT)
+    if file_tools and not only:
+        specs.extend(_filetools.specs())
     if not tool_descriptions:
         # Omit the argument entirely so the model gets neither the instructions nor an optional field to fill.
         for spec in specs:
@@ -405,7 +426,8 @@ def src_hash(src: Path) -> str:
     return h.hexdigest()
 
 
-REQUIRED_ARGS = {"bash": ("command",), "python": ("code",)}
+REQUIRED_ARGS = {"bash": ("command",), "python": ("code",), "write_file": ("path", "content"),
+                 "edit_file": ("path",), "apply_patch": ("patch",)}
 DISABLED_PYTHON = "python (disabled)"
 NO_RESULT = "[harness] this tool call has no result: the agent process stopped before it returned"
 # The APIs' answers to a tool call without a result (Messages, Responses, Chat Completions).
@@ -417,7 +439,7 @@ UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|N
 def command_tail(result: dict[str, Any]) -> str:
     """The same exit and state-loss details in the live result and replayed history."""
     rc = result.get("exit_code")
-    persistent = result.get("mode") == "stateful"
+    persistent = _python_repl.lifetime(result.get("mode", "off")) == "stateful"
     if result.get("crashed"):
         lost = "; state discarded" if persistent else ""
         return f"[Python interpreter crashed (exit {rc}){lost}]"
@@ -824,7 +846,12 @@ class Agent:
     @property
     def tools(self) -> list[dict[str, Any]]:
         return tool_specs(self.user, self.cfg.get("python_repl", "off"),
-                          tool_descriptions=self.cfg.get("tool_descriptions") is True)
+                          tool_descriptions=self.cfg.get("tool_descriptions") is True, file_tools=self.file_tools)
+
+    @property
+    def file_tools(self) -> bool:
+        config = self.cfg.get("file_tools")
+        return _filetools.valid_config(config) and config["enabled"]
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -981,8 +1008,11 @@ class Agent:
             # On first load, discarding the whole config would lose the saved endpoint and project trust decision.
             self.log("tool_descriptions must be true or false; keeping the previous value (off on first load)")
             data["tool_descriptions"] = self.cfg["tool_descriptions"]
-        if data.get("python_repl", "off") not in ("off", "stateful", "stateless"):
-            self.log("python_repl must be off, stateful or stateless; Python tool disabled")
+        if "file_tools" in data and not _filetools.valid_config(data["file_tools"]):
+            self.log("file_tools.enabled must be true or false; file tools disabled")
+            del data["file_tools"]
+        if data.get("python_repl", "off") not in _python_repl.MODES:
+            self.log(f"python_repl must be one of {', '.join(_python_repl.MODES)}; Python tool disabled")
             data["python_repl"] = "off"
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
@@ -1006,14 +1036,16 @@ class Agent:
             raw = b"You are a coding agent.\n"
             p.write_bytes(raw)
         python_repl = self.cfg.get("python_repl", "off")
-        trim_start, trim_end = _context_edit.example_frame(python_repl)
+        trim_start, trim_end = _context_edit.example_frame(_python_repl.lifetime(python_repl))
         # The transcript uses the active API's native format, which can change during a session.
         self.prompt = (raw.decode("utf-8").replace("{transcript_schema}", self.provider.transcript_schema)
                        .replace("{image_part}", self.provider.image_part)
                        .replace("{trim_start}", trim_start).replace("{trim_end}", trim_end)
                        .replace("{transcript_path}", str(self.h / "transcript.json")))
-        if python_repl in ("stateful", "stateless"):
-            self.prompt = re.sub(r"(?m)^Tool: bash\.$", "Tools: bash, python.", self.prompt, count=1)
+        if python_repl != "off" or self.file_tools:
+            names = [spec["name"] for spec in self.tools]
+            label = "Tool" if len(names) == 1 else "Tools"
+            self.prompt = re.sub(r"(?m)^Tool: bash\.$", f"{label}: {', '.join(names)}.", self.prompt, count=1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1764,18 +1796,20 @@ class Agent:
             worker, self._python = self._python, None
         if worker is not None:
             worker.close()
-            if worker.proc.returncode != 0 and self.cfg.get("python_repl") == "stateful":
+            if worker.proc.returncode != 0 and _python_repl.lifetime(self.cfg["python_repl"]) == "stateful":
                 with contextlib.suppress(OSError):
                     self.log(f"Python shutdown ended with status {worker.proc.returncode}; writes may be incomplete")
 
     def _run_python(self, args: dict[str, Any], outfile: Path, cwd: str, env: dict[str, str],
                     timeout: int) -> _python_repl.Result:
         self._check_cancel()  # A slow policy hook can be cancelled without disturbing the live namespace.
-        persistent = self.cfg["python_repl"] == "stateful"
+        mode = self.cfg["python_repl"]
+        persistent = _python_repl.lifetime(mode) == "stateful"
+        helpers = _python_repl.python_only(mode) or self.file_tools
         if args.get("reset") or not persistent:
             self.close_python()
         existing = self._python
-        worker = existing or _python_repl.Worker(cwd, env, outfile)
+        worker = existing or _python_repl.Worker(cwd, env, outfile, helpers)
         try:
             with self._cancel_lock:
                 self._check_cancel()
@@ -1843,18 +1877,59 @@ class Agent:
         return rc, killed
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
+        if _python_repl.python_only(self.cfg["python_repl"]):
+            return "unknown tool bash"
         return self._command("bash", args, k)
 
     def tool_python(self, args: dict[str, Any], k: int) -> str:
-        if self.cfg.get("python_repl") not in ("stateful", "stateless"):
+        if _python_repl.lifetime(self.cfg["python_repl"]) == "off":
             return "unknown tool python"
         return self._command("python", args, k)
 
-    def _command(self, name: str, args: dict[str, Any], k: int) -> str:
+    def _wait_for_snapshot(self) -> None:
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
         self._check_cancel()
+
+    def _post_hook(self, cmd: str, rc: int, duration: float) -> None:
+        if self.post_bash_hook:
+            try:
+                self.post_bash_hook(cmd, rc, duration)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def tool_file(self, name: str, args: dict[str, Any], k: int) -> str:
+        if name not in _filetools.NAMES or not self.file_tools or _python_repl.python_only(self.cfg["python_repl"]):
+            return f"unknown tool {name}"
+        self._wait_for_snapshot()
+        cmd = shlex.join([name, json.dumps(args, ensure_ascii=False)])
+        blocked = self.pre_bash_hook(cmd) if self.pre_bash_hook else None
+        self._check_cancel()
+        started = now()
+        files: tuple[str, ...] = ()
+        if blocked:
+            text, rc = f"{name}: blocked by hook: {blocked}", 1
+        else:
+            try:
+                changes = _filetools.run(name, args, Path(self.cfg.get("workdir") or "/app"))
+                text, files, rc = changes.diff, changes.files, 0
+            except (ValueError, OSError) as exc:
+                text, rc = f"{name}: {type(exc).__name__}: {exc}", 1
+        duration = now() - started
+        if not blocked:
+            self._post_hook(cmd, rc, duration)
+        outfile = self.out_path(k)
+        outfile.write_bytes(text.encode("utf-8"))
+        self.meta["patches"] += int(bool(files))
+        details = {"exit_code": rc, "duration_s": round(duration, 1), "files": files, "ok": not rc}
+        self.journal("tool_result", tool=name, chars=len(text), output=str(outfile), **details)
+        self._check_cancel()
+        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
+        return shown + "\n" + command_tail(details)
+
+    def _command(self, name: str, args: dict[str, Any], k: int) -> str:
+        self._wait_for_snapshot()
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
         try:
@@ -1897,11 +1972,7 @@ class Agent:
             rc, killed = self._run_bash(cmd, outfile, cwd, env, timeout)
         self._check_cancel()                   # a cancelled command's output is not shown to the model
         dur = now() - t1
-        if self.post_bash_hook:
-            try:
-                self.post_bash_hook(cmd, rc, dur)
-            except Exception:  # noqa: BLE001
-                pass
+        self._post_hook(cmd, rc, dur)
         size = outfile.stat().st_size
         with open(outfile, "rb") as f:
             if size <= 4_000_000:
@@ -2223,23 +2294,26 @@ class Agent:
                 self.journal("assistant", text=reply)
             if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
                 self.journal("input_transformations", entries=resp["input_transformations"])
+            enabled = {spec["name"] for spec in self.tools}
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
-                disabled = name == "python" and self.cfg.get("python_repl") not in ("stateful", "stateless")
+                disabled = name in REQUIRED_ARGS and name not in enabled
                 try:
                     args = json.loads(call.get("arguments") or "{}")
                 except json.JSONDecodeError as exc:
                     args, result = {}, f"{name}: arguments are not valid JSON ({exc})"
                 else:
                     if disabled and isinstance(args, dict):
-                        result = call.get("invalid") or "unknown tool python"
+                        result = call.get("invalid") or f"unknown tool {name}"
                     else:
                         result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
                 # Keep unsupported requests distinct from commands in both the live display and replay.
-                label = DISABLED_PYTHON if disabled else name
-                refusal = {"not_run": result} if disabled else {}
+                label = f"{name} (disabled)" if disabled else name
+                refusal = {"not_run": result} if disabled or (result and name in _filetools.NAMES) else {}
+                if name in _filetools.NAMES and not disabled:
+                    refusal["native"] = True
                 self.journal("tool_call", tool=label, args=json.dumps(args, ensure_ascii=False), **refusal)
                 shown_args = args if isinstance(args, dict) else {}
                 self.observe("tool_start", name=label, args=shown_args,
@@ -2250,6 +2324,8 @@ class Agent:
                             result = self.tool_bash(args, k)
                         elif name == "python":
                             result = self.tool_python(args, k)
+                        elif name in _filetools.NAMES:
+                            result = self.tool_file(name, args, k)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
@@ -2258,7 +2334,7 @@ class Agent:
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
                 tagged = result
-                if name in ("bash", "python") and not disabled:
+                if name in enabled:
                     tagged += f"\n[tool {self.tool_ref(k)}]"
                 self.items.append(self.provider.tool_result(call.get("call_id"), tagged))
                 self.observe("tool_end", name=label, args=shown_args, result=result)

@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, limits, session, workbench_state
-from freehand.runtime import auth
+from freehand.runtime import auth, filetools, python_repl
 from freehand.terminals import Terminal
 
 
@@ -211,7 +211,7 @@ def save_scripts(project: str, items: Any) -> list[dict]:
 
 ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort", "gateway",
             "request_extra", "bash_timeout_s", "retry_budget_s", "shell_environment_policy", "request_max_retries",
-            "python_repl",
+            "python_repl", "file_tools",
             "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction",
             "context_window", "max_output_tokens", "model_options", "service_tier"}
 
@@ -224,7 +224,9 @@ def validate_advanced(values: dict) -> None:
             from freehand.runtime.compaction import validate
             validate(value)
         elif key == "python_repl":
-            require(value in ("off", "stateful", "stateless"), "Choose off, stateful or stateless for Python.")
+            require(value in python_repl.MODES, "Unknown Python tool mode.")
+        elif key == "file_tools":
+            require(filetools.valid_config(value), "file_tools.enabled must be true or false.")
         elif key == "api_base":
             endpoint(value)
         elif key == "gateway":

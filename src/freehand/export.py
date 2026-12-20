@@ -16,6 +16,7 @@ from typing import Any, Iterator
 
 from freehand import __version__, session
 from freehand.runtime.agent import DISABLED_PYTHON, command_tail, image_mime
+from freehand.runtime.filetools import NAMES as FILE_TOOLS
 
 MAX_OUTPUT_LINES = 400
 
@@ -91,7 +92,7 @@ def _known_calls(d: Path) -> dict[str, Any]:
 
 
 def timeline(d: Path) -> Iterator[dict[str, Any]]:
-    """Entries: user, shared, assistant, reasoning, bash, python, not_run, apply_patch, view_image, finish, edit,
+    """Entries: user, shared, assistant, reasoning, bash, python, not_run, file tools, view_image, finish, edit,
     interrupt, refusal, changes, step, turn_end. A rewind drops everything from the selected message onward."""
     out: list[dict[str, Any]] = []
     for e in _timeline(d):
@@ -157,14 +158,14 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                 yield pending
                 pending = None
             args = _args(str(ev.get("args") or ""), known)
-            if ev.get("tool") == DISABLED_PYTHON:
+            if ev.get("not_run") or ev.get("tool") == DISABLED_PYTHON:
                 # No command result follows a disabled call. Older journals kept the label but not the diagnostic.
-                yield {"kind": "not_run", "name": DISABLED_PYTHON, "args": args, "ts": ev.get("ts"),
+                yield {"kind": "not_run", "name": ev["tool"], "args": args, "ts": ev.get("ts"),
                        "output": str(ev.get("not_run") or "The Python tool was disabled.")}
             elif ev.get("tool") == "finish":          # sessions recorded while the model ended a task with finish
                 yield {"kind": "finish", "summary": str(args.get("summary", "")), "partial": bool(args.get("_partial")),
                        "ts": ev.get("ts")}
-            elif ev.get("tool") in ("bash", "python", "apply_patch", "view_image"):
+            elif ev.get("tool") in ("bash", "python", "view_image", *FILE_TOOLS):
                 # Arbitrary tool names must not become timeline kinds such as not_run or rewind.
                 pending = {"kind": ev["tool"], "args": args, "result": None}
         elif kind == "tool_result":
@@ -202,6 +203,10 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
 
 
 def command_source(name: str, args: dict[str, Any]) -> str:
+    if name in FILE_TOOLS:
+        if name == "apply_patch":
+            return ", ".join(re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", str(args.get("patch")), re.M))
+        return str(args.get("path") or "")
     return str(args.get("code" if name == "python" else "command") or args.get("_truncated") or "")
 
 
@@ -224,6 +229,8 @@ def command_output(entry: dict[str, Any]) -> str:
             text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError):
         return ""
+    if result.get("tool") in FILE_TOOLS:
+        return text
     command = entry["args"].get("command")
     prefix = f"$ {command}\n" if isinstance(command, str) else None
     return text[len(prefix):] if prefix and text.startswith(prefix) else text.split("\n", 1)[-1]
@@ -377,7 +384,17 @@ def export_html(d: Path) -> str:
                     + (f'<pre class="out">{html.escape(chr(10).join(lines))}</pre>' if lines else ""))
             first = next((line.strip() for line in command.splitlines() if line.strip()), "")
             out.append('<div class="entry">' + _tool("" if ok else "bad", label, first, side, body) + "</div>")
-        elif k == "apply_patch":
+        elif k in FILE_TOOLS and (k != "apply_patch" or (e.get("result") or {}).get("output")):
+            r = e.get("result") or {}
+            ok = r.get("exit_code") == 0
+            title = command_source(k, e["args"])
+            lines = command_output(e).splitlines()
+            if len(lines) > MAX_OUTPUT_LINES:
+                lines = lines[:MAX_OUTPUT_LINES] + [f"… {len(lines) - MAX_OUTPUT_LINES} more lines"]
+            side = command_status(r) if r else "interrupted"
+            body = _diff("\n".join(lines))
+            out.append('<div class="entry">' + _tool("" if ok else "bad", k, title, side, body) + "</div>")
+        elif k == "apply_patch":  # Legacy patches kept the diff in the call, not in an output file.
             r = e.get("result") or {}
             patch = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
             files = r.get("files") or [ln.split(":", 1)[1].strip() for ln in patch.splitlines()

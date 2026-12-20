@@ -1047,6 +1047,9 @@ class Renderer:
                 pass
             room -= len(prompt) + sum(len(text) for _, text in notes)
             return [("shell", prompt), ("", tui.fit(lines[0], max(room, 12))), *notes]
+        if name in export.FILE_TOOLS:
+            target = clean(export.command_source(name, args))
+            return [("bold", name), ("", " " + tui.fit(target, max(room - len(name) - 1, 12)))]
         shown = tui.fit(clean(json.dumps(args, ensure_ascii=False)), max(room - len(str(name)) - 2, 12))
         return [("bold", str(name)), ("", f"({shown})")]
 
@@ -1106,7 +1109,7 @@ class Renderer:
             self.last_output = (Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err"))),
                                 result)
             g.block.changed()
-        elif name in ("bash", "python"):
+        elif name in ("bash", "python", *export.FILE_TOOLS):
             body, ok, status = bash_parts(result)
             head = Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err")))
             if self.live:
@@ -1114,10 +1117,28 @@ class Renderer:
                 self.c.print(head)
             elif name == "python" and args.get("reset") is True:
                 self.c.print(Text("Reset Python", style="dim"))
-            self.output_lines(body, "" if self.live or ok else status)
+            if name in export.FILE_TOOLS and ok:
+                self.file_diff(body)
+            else:
+                self.output_lines(body, "" if self.live or ok else status)
             self.last_output = (head, result)
         else:
             self.result(name, args, False, result.splitlines()[:3])
+
+    def file_diff(self, body: str) -> None:
+        def build() -> Text:
+            lines = body.splitlines()
+            if len(lines) > 12 and not self.expanded:
+                lines = lines[:10] + [f"… +{len(lines) - 10} lines"]
+            out = Text()
+            for i, line in enumerate(lines):
+                style = {"+": "diff.add", "-": "diff.del", "@": "diff.hunk"}.get(line[:1], "dim")
+                if line.startswith(("+++ ", "--- ")):
+                    style = "diff.file"
+                out.append(("\n" if i else "") + INDENT, style="rule")
+                out.append(self.fit(clean(line)), style=style)
+            return out
+        self.c.print(Deferred(build))
 
     def end_group(self) -> None:
         """The run of commands is over: it becomes its summary line (printed now where it could not be drawn live)."""
@@ -1290,8 +1311,8 @@ class Renderer:
             self.gap("tool")
             self.c.print(Deferred(lambda: self.header(entry["name"], entry["args"], Text("not run", style="err"))))
             self.output_lines(entry["output"])
-        elif k in ("bash", "python") and "_truncated" not in entry["args"] and (entry.get("stopped")
-                                                                                or entry.get("result")):
+        elif (k in ("bash", "python", *export.FILE_TOOLS) and "_truncated" not in entry["args"]
+              and (entry.get("stopped") or (entry.get("result") or {}).get("output"))):
             self.tool_start(k, entry["args"])
             r = entry.get("result")
             if not r:
@@ -1299,7 +1320,7 @@ class Renderer:
                 return
             tail = export.command_tail(r)
             self.tool_end(k, entry["args"], export.command_output(entry).rstrip("\n") + "\n" + tail)
-        elif k in ("bash", "python", "apply_patch", "view_image"):
+        elif k in ("bash", "python", "view_image", *export.FILE_TOOLS):
             r = entry.get("result") or {}
             ok = r.get("ok", True) is not False
             if k in ("bash", "python"):

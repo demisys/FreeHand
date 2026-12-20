@@ -165,7 +165,8 @@ def test_invalid_json_and_failed_save_preserve_draft_and_do_not_change_settings(
     assert chrome_page.eval("document.querySelector('[aria-label=\"Default model\"]').value") == "unsaved-model"
 
 
-def test_general_keeps_limits_and_environment_folded_and_saves_only_them(client, chrome_page):
+@pytest.mark.parametrize("new_mode", ["stateless", "stateful-only"])
+def test_general_keeps_limits_and_environment_folded_and_saves_only_them(client, chrome_page, new_mode):
     session.save_setting("model", "kept-model")
     session.save_setting("python_repl", "invalid")  # hand-edited settings must still let the person save limits
     sid = wb.create(client)
@@ -178,16 +179,21 @@ def test_general_keeps_limits_and_environment_folded_and_saves_only_them(client,
     mode = "document.querySelector('[data-section=limits] [aria-label=\"Python tool (experimental)\"]')"
     assert chrome_page.eval(mode + ".value") == "off"
     chrome_page.eval("document.querySelector('[data-section=limits] details').open = true; "
-                     f"{mode}.value = 'stateless'; "
+                     f"{mode}.value = '{new_mode}'; "
+                     "document.querySelector('[data-section=limits] [aria-label=\"File tools\"]').click(); "
                      "document.querySelector('[data-section=limits] [aria-label=\"Command timeout\"]').value = '77'; "
                      "[...document.querySelectorAll('[data-section=limits] button')].find(b => b.textContent === 'Save')"
                      ".click()")
     chrome_page.wait_for("[...document.querySelectorAll('.toast')].some(t => t.textContent.includes('Saved'))")
     settings = session.read_settings()
     assert settings["bash_timeout_s"] == 77 and settings["model"] == "kept-model"
-    assert settings["python_repl"] == "stateless"
+    assert settings["python_repl"] == new_mode and settings["file_tools"] == {"enabled": True}
     assert client.hub.controller(sid).agent.cfg["python_repl"] == "off"
-    assert client.hub.controller(wb.create(client)).agent.cfg["python_repl"] == "stateless"
+    new_agent = client.hub.controller(wb.create(client)).agent
+    assert new_agent.cfg["python_repl"] == new_mode
+    hybrid = ["bash", "python", "write_file", "edit_file", "apply_patch"]
+    expected = ["python"] if new_mode == "stateful-only" else hybrid
+    assert [spec["name"] for spec in new_agent.tools] == expected
     # there is no Advanced page any more: the model and connection parts are each connection's Advanced settings
     assert not chrome_page.eval("Boolean(document.querySelector('#dialog nav button[data-tab=connections]'))")
 

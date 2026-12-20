@@ -7,10 +7,13 @@ import io
 import json
 import os
 import runpy
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import traceback
 import types
@@ -18,6 +21,95 @@ import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
+
+
+MODES = ("off", "stateful", "stateless", "stateful-only", "stateless-only")
+
+
+def lifetime(mode: str) -> str:
+    return mode.removesuffix("-only") if mode in MODES else "off"
+
+
+def python_only(mode: str) -> bool:
+    return mode in ("stateful-only", "stateless-only")
+
+
+@dataclass(frozen=True)
+class BashResult:
+    command: str
+    returncode: int
+    _store: Any
+    _start: int
+    _middle: int
+    _end: int
+
+    @property
+    def stdout(self) -> str:
+        return self._read(self._start, self._middle)
+
+    @property
+    def stderr(self) -> str:
+        return self._read(self._middle, self._end)
+
+    def _read(self, start: int, end: int) -> str:
+        return os.pread(self._store.fileno(), end - start, start).decode("utf-8", errors="replace")
+
+    def lines(self) -> list[str]:
+        """Split stdout into lines without terminators."""
+        return self.stdout.splitlines()
+
+    def json(self) -> Any:
+        """Parse stdout as JSON."""
+        return json.loads(self.stdout)
+
+    def check_returncode(self) -> None:
+        if self.returncode:
+            raise subprocess.CalledProcessError(self.returncode, self.command, self.stdout, self.stderr)
+
+    def __repr__(self) -> str:
+        parts = [s.rstrip("\n") for s in (self.stdout, self.stderr) if s]
+        if self.returncode or not parts:
+            parts.append(f"[bash exit {self.returncode}]")
+        return "\n".join(parts)
+
+
+class Bash:
+    """Run bash(command, cwd=None, check=False) in the current interpreter's environment and process group."""
+
+    def __init__(self) -> None:
+        self.last: BashResult | None = None
+        self._ref = ""
+        self._history: dict[str, list[BashResult]] = {}
+        # One private, anonymous file instead of retaining every output in RAM or persisting hidden data in logs.
+        self._store = tempfile.TemporaryFile()
+        self._lock = threading.Lock()
+
+    def get(self, ref: str, index: int = -1) -> BashResult:
+        """Get a previous result by tool reference, e.g. bash.get('35.1', 0). Defaults to that cell's last."""
+        return self._history[ref][index]
+
+    def __call__(self, command: str, *, cwd: str | Path | None = None, check: bool = False) -> BashResult:
+        """Return stdout, stderr and returncode. With check=True, raise CalledProcessError on failure."""
+        ref = self._ref
+        shell = shutil.which("bash") or shutil.which("sh") or "bash"
+        # Files avoid waiting for a background child to close a pipe. Stay in the worker group for cancellation.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc = subprocess.run([shell, "-lc", command], cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+            # Concurrent commands can run in parallel; only appending their byte ranges must be serialized.
+            with self._lock:
+                start = self._store.tell()
+                out.seek(0)
+                shutil.copyfileobj(out, self._store)
+                middle = self._store.tell()
+                err.seek(0)
+                shutil.copyfileobj(err, self._store)
+                self._store.flush()
+                result = BashResult(command, proc.returncode, self._store, start, middle, self._store.tell())
+                self.last = result
+                self._history.setdefault(ref, []).append(result)
+        if check:
+            result.check_returncode()
+        return result
 
 
 _STATUS = Path("/proc/self/status")
@@ -47,7 +139,10 @@ def _execute(code: str, namespace: dict[str, Any], errors: TextIO, owner: int) -
             last = compile(ast.Expression(tree.body.pop().value), "<python>", "eval", dont_inherit=True)
         exec(compile(tree, "<python>", "exec", dont_inherit=True), namespace)
         if last is not None:
-            sys.displayhook(eval(last, namespace))
+            value = eval(last, namespace)
+            sys.displayhook(value)
+            if isinstance(value, BashResult):
+                return value.returncode
         return 0
     except BaseException as exc:  # SystemExit ends a cell, not the session
         if isinstance(exc, SystemExit):
@@ -96,13 +191,18 @@ def _flush_aliases(aliases: weakref.WeakKeyDictionary) -> None:
             stream.flush()
 
 
-def _serve(channel: socket.socket) -> None:
+def _serve(channel: socket.socket, helpers: bool) -> None:
     # Match an interactive interpreter's imports, including `import __main__`, not the runner's globals.
     if not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == str(Path(__file__).parent):
         sys.path[0] = ""
     sys.argv = [""]
     main = types.ModuleType("__main__")
     sys.modules["__main__"] = main
+    bash = None
+    if helpers:
+        files = runpy.run_path(str(Path(__file__).with_name("filetools.py")))
+        main.__dict__.update({name: files[name] for name in files["NAMES"]})
+        bash = main.bash = Bash()
     owner = os.getpid()
     context = None
     aliases = weakref.WeakKeyDictionary()
@@ -117,6 +217,8 @@ def _serve(channel: socket.socket) -> None:
     with channel.makefile("rb") as requests, open(os.devnull, "wb") as idle:
         for request in requests:
             code, output, final, ref = json.loads(request)
+            if bash is not None:
+                bash._ref = ref
             if ref:
                 if context is None:
                     # The workspace interpreter need not have Freehand installed or its runtime on sys.path.
@@ -164,7 +266,8 @@ def _stop(proc: subprocess.Popen, channel: socket.socket) -> None:
 
 
 class Worker:
-    def __init__(self, cwd: str, env: dict[str, str], startup_output: Path | None = None):
+    def __init__(self, cwd: str, env: dict[str, str], startup_output: Path | None = None,
+                 helpers: bool = False):
         # A bundled desktop executable isn't a Python launcher. Prefer the workspace's python3 in both cases.
         # Relative PATH entries belong to the workspace, not to the process hosting the agent.
         path = env.get("PATH", os.defpath)
@@ -183,7 +286,7 @@ class Worker:
             # A broken PATH shim or interpreter fails before the first cell can redirect stderr.
             with child, open(startup_output or os.devnull, "ab") as errors:
                 self.proc = subprocess.Popen(
-                    [python or sys.executable, "-u", "-X", "utf8", str(script), str(child.fileno())],
+                    [python or sys.executable, "-u", "-X", "utf8", str(script), str(child.fileno()), str(int(helpers))],
                     cwd=cwd, env=env, start_new_session=True, pass_fds=(child.fileno(),),
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
                 )
@@ -234,4 +337,4 @@ class Worker:
 if __name__ == "__main__":
     if sys.version_info < (3, 9):
         sys.exit("Freehand needs Python 3.9 or later. Check python3 on PATH.")
-    _serve(socket.socket(fileno=int(sys.argv[1])))
+    _serve(socket.socket(fileno=int(sys.argv[1])), sys.argv[2] == "1")

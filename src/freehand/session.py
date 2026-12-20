@@ -69,7 +69,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. They may wa
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "tool_descriptions", "next_question", "send_reasoning", "python_repl",
+                 "tool_descriptions", "next_question", "send_reasoning", "python_repl", "file_tools",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -885,7 +885,8 @@ def auto_title(d: Path) -> str | None:
         h = Path(td) / "title"
         h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
-                    "progress_updates": False, "tool_descriptions": False, "python_repl": "off"})
+                    "progress_updates": False, "tool_descriptions": False, "python_repl": "off",
+                    "file_tools": {"enabled": False}})
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8")
         agent = Agent(h)
@@ -951,12 +952,21 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
                 open_console = True
             elif ev.get("tool") == "python":
                 out += [f"{fence}python", export.command_source("python", args), fence, ""]
-            elif ev.get("tool") == "apply_patch":
-                out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
+            elif ev.get("tool") in export.FILE_TOOLS:
+                out += [f"`{ev['tool']}` {export.command_source(ev['tool'], args)}", ""]
+                if ev.get("not_run"):
+                    out += [str(ev["not_run"]), ""]
+                elif ev["tool"] == "apply_patch" and not ev.get("native"):
+                    out += [f"{fence}diff", str(args.get("patch", "")).strip(), fence, ""]
             elif ev.get("tool") == "finish":
                 out += [f"**Finished:** {args.get('summary', '')}", ""]
             else:
                 out += [f"`{ev.get('tool')}` {json.dumps(args)}", ""]
+        elif kind == "tool_result" and ev.get("tool") in export.FILE_TOOLS and ev.get("output"):
+            lines = export.command_output({"result": ev, "args": args}).splitlines()
+            if len(lines) > max_output_lines:
+                lines = lines[:max_output_lines] + [f"… {len(lines) - max_output_lines} more lines"]
+            out += [f"{fence}diff", *lines, fence, f"[{export.command_status(ev)}]", ""]
         elif kind == "tool_result" and ev.get("tool") in ("bash", "python"):
             if ev.get("tool") == "python" and ev.get("reset") is True and python_start is not None:
                 out[python_start:python_start] = ["**Reset Python**", ""]

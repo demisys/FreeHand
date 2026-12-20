@@ -29,6 +29,7 @@ except ImportError as exc:      # not a dependency of freehand-ai: only benchmar
                       "`pip install harbor` (Python 3.12 or later) in the environment that runs `harbor run`") from exc
 
 import freehand
+from freehand.runtime import python_repl
 
 log = logging.getLogger("freehand.harbor")
 PKG = Path(__file__).resolve().parents[1]
@@ -57,8 +58,8 @@ class FreehandAgent(BaseAgent):
     def __init__(self, logs_dir: Path, model_name: str | None = None, logger: logging.Logger | None = None,
                  mcp_servers=None, skills_dir: str | None = None, *args, extra_env=None, load_trajectory=None,
                  environment_logs_dir=None, **kwargs) -> None:
-        if kwargs.get("python_repl", "off") not in ("off", "stateless", "stateful"):
-            raise ValueError("python_repl must be off, stateless or stateful")
+        if kwargs.get("python_repl", "off") not in python_repl.MODES:
+            raise ValueError(f"python_repl must be one of {', '.join(python_repl.MODES)}")
         super().__init__(logs_dir, model_name, logger, mcp_servers, skills_dir, *args, extra_env=extra_env,
                          load_trajectory=load_trajectory, environment_logs_dir=environment_logs_dir)
         self.overrides: dict[str, Any] = dict(kwargs)

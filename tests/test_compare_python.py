@@ -128,3 +128,9 @@ def test_only_result_backed_source_is_counted_including_legacy_commands(tmp_path
     (session / "log/journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     group = json.loads(compare(tmp_path).stdout)["stateful"]
     assert group["python_source_chars"] == 3 and group["python_via_bash"] == 1
+
+
+def test_keep_python_only_runs_separate_from_bash_baseline(tmp_path):
+    for mode in ("off", "stateful-only", "stateless-only"):
+        record(tmp_path / mode, mode)
+    assert set(json.loads(compare(tmp_path).stdout)) == {"off", "stateful-only", "stateless-only"}

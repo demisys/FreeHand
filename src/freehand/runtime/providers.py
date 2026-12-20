@@ -1408,12 +1408,12 @@ class Anthropic:
                   if keep_reasoning or b.get("type") not in ("thinking", "redacted_thinking")]
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         calls = []
-        cut = resp.get("stop_reason") in ("max_tokens", "refusal")
+        cut = resp.get("stop_reason") in ("max_tokens", "refusal", "model_context_window_exceeded")
         for b in blocks:
             if b.get("type") == "tool_use":
                 calls.append({"call_id": b.get("id"), "name": b.get("name"), "arguments": json.dumps(b.get("input")),
                               "invalid": "the response was cut off before this call was complete; it was not run"
-                              if cut else None})
+                              if cut else (resp.get("invalid_inputs") or {}).get(b.get("id"))})
         return ([{"role": "assistant", "content": blocks}] if blocks else []), calls, text
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
@@ -1615,11 +1615,14 @@ class Anthropic:
                     agent._resp = stream
                     try:
                         kinds: dict[int, str] = {}
+                        fragments: dict[int, list[str]] = {}
                         # The SDK drops ping events and SSE comments, so only reply events reach this loop.
                         with _StallWatch(tracker, stall_timeout(agent)) as watch:
                             for event in stream:
                                 watch.data()
                                 self.relay(agent, event, kinds)
+                                if event.type == "content_block_delta" and event.delta.type == "input_json_delta":
+                                    fragments.setdefault(event.index, []).append(event.delta.partial_json)
                             watch.ended()
                         msg = stream.get_final_message()
                     finally:
@@ -1654,9 +1657,21 @@ class Anthropic:
         usage = token_usage(u.get("input_tokens"), u.get("output_tokens"), u.get("cache_read_input_tokens"),
                             u.get("cache_creation_input_tokens"), separate_cache=True)
         usage["output_tokens_details"] = {"reasoning_tokens": 0}
+        # The SDK accepts partial JSON while streaming. Never execute a prefix that happens to satisfy a
+        # tool schema (e.g. the first of two edits), even when the server sent a normal stop reason.
+        invalid_inputs = {}
+        for index, pieces in fragments.items():
+            block = data["content"][index]
+            if block["type"] == "tool_use":
+                try:
+                    block["input"] = json.loads("".join(pieces))
+                except ValueError:
+                    block["input"] = {}
+                    invalid_inputs[block["id"]] = "tool arguments are not valid JSON; this call was not run"
         stop = data.get("stop_reason")
         details = {"reason": stop, **({"stop_details": data["stop_details"]} if data.get("stop_details") else {})}
         return {"output": data.get("content") or [], "model": data.get("model"), "stop_reason": stop,
+                "invalid_inputs": invalid_inputs,
                 "status": "incomplete" if stop in ("max_tokens", "model_context_window_exceeded") else "completed",
                 "incomplete_details": details if stop in ("max_tokens", "refusal", "model_context_window_exceeded")
                 else None,

@@ -828,5 +828,5 @@ def test_harbor_rejects_invalid_python_experiment_before_starting_a_trial(tmp_pa
     for invalid in ("on", True, None, "Stateful"):
         with pytest.raises(ValueError, match="python_repl"):
             adapter(tmp_path, python_repl=invalid)
-    for mode in ("off", "stateful", "stateless"):
+    for mode in ("off", "stateful", "stateless", "stateful-only", "stateless-only"):
         assert adapter(tmp_path, python_repl=mode)._config()["python_repl"] == mode
