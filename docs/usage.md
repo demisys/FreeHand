@@ -393,10 +393,12 @@ then goes with the command's output, as before. `"mid_turn_steering": false` in 
 
 In the model's transcript, `[tool 35.1]` identifies the first tool call and result from turn 35. The reference
 stays the same when earlier items are deleted. It isn't an array index or a provider's call ID. The model can
-edit `transcript.json` directly, or use `context` in the Python tool or a Bash here-document:
+edit `transcript.json` directly. For tool pairs, the prompt shows how to use the Python tool's predefined
+`context` when available. Otherwise it shows the same trim wrapped in a Bash here-document:
 
 ```bash
 python3 "$FREEHAND_CONTEXT" <<'PY'
+context.beginTrim()
 context.remove("12.1", "12.2")
 context.replace(["14.1", "16.2"], "The server rejects a missing filename with HTTP 400.")
 context.replace("35.1", "Relevant output:\n" + context.output("35.1")[:300])
@@ -409,8 +411,8 @@ one or more complete pairs. `save` checks the references against the latest tran
 reference leaves the file unchanged. The next request includes the usual edit notice, not the successful calls
 that staged or saved edits. The journal, tool logs and request trace are not pruned.
 
-In [stateful Python](config.md#experimental-python-tool), edits can span cells. For scratch work that doesn't
-itself stage an edit, `context.beginTrim()` also marks successful Python cells from that cell through `save()`
+Start each trim with `context.beginTrim()` before any scratch work. In
+[stateful Python](config.md#experimental-python-tool), this marks every successful Python cell through `save()`
 for removal. It does not mark intervening Bash calls, user messages or failed cells. `context.cancel()` clears
 pending edits and stops marking cells without changing the transcript. Resetting the interpreter also discards
 unsaved edits. In Bash or stateless Python, stage and save in the same invocation.

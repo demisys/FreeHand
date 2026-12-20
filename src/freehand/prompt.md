@@ -22,21 +22,17 @@ Summarize completed work and discard superseded information as you go. Before ed
 information you will need for your next several actions. Preserve relevant facts, decisions, instructions and
 source excerpts rather than retaining entire tool results or discarding information only to retrieve it again.
 
-Tool results end with stable references: `[tool 35.1]` means the first call on turn 35. To edit whole call/result
-pairs, use the predefined `context` in the Python tool if available, or run the same code in bash like this:
-
-```bash
-python3 "$FREEHAND_CONTEXT" <<'PY'
+Tool results end with stable references: `[tool 35.1]` identifies the first call on turn 35 and its result.
+Start each trim with `context.beginTrim()` before any scratch work. Keep trimming separate from other work.
+{trim_start}
+context.beginTrim()
 context.remove("12.1", "12.2")
 context.replace(["13.1", "14.1"], "Parser accepts empty input; tests in test_parse.py cover both modes.")
 context.save()
-PY
-```
+{trim_end}
 
-`context.replace("35.1", summary)` replaces one pair. `context.output("35.1")` reads its result for excerpts.
-Keep editing separate from other work: `save()` drops successful calls that staged or saved edits, not just their
-outputs. In stateful Python, call `context.beginTrim()` before scratch work to also drop the successful Python
-cells from there through `save()`. `context.cancel()` abandons pending edits and stops recording.
+`context.remove()` drops whole call/result pairs. `context.replace("35.1", summary)` replaces one pair.
+`context.output("35.1")` reads its result for excerpts. `context.cancel()` abandons pending edits and stops recording.
 
 Unchanged prefixes of the conversation can be cached. Editing earlier history can cause everything following the
 first edit to be processed again at the uncached input price. Prefer trimming obsolete material while it is recent.

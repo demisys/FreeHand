@@ -14,6 +14,19 @@ Item = dict[str, Any]
 _LABEL = re.compile(r"\n\[tool (\d+\.\d+)\]\Z")
 
 
+def example_frame(python_repl: str) -> tuple[str, str]:
+    """Wrap the shared trim example in the syntax for the session's editing tool."""
+    if python_repl == "stateful":
+        return ("Use the Python tool's predefined `context`. You can work across cells. `context.save()` removes\n"
+                "every successful Python cell and its output from the start of the trim through the save.\n\n"
+                "```python", "```")
+    if python_repl == "stateless":
+        return ("Use the Python tool's predefined `context` and complete the trim in one Python call.\n"
+                "`context.save()` removes the successful editing call and its output.\n\n```python", "```")
+    return ("Complete the trim in one bash call. `context.save()` removes the successful editing call and its output."
+            "\n\n```bash\npython3 \"$FREEHAND_CONTEXT\" <<'PY'", "PY\n```")
+
+
 def _parts(item: Item) -> list[Item]:
     if item.get("tool_calls"):
         return item["tool_calls"]

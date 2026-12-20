@@ -1006,11 +1006,14 @@ class Agent:
         except FileNotFoundError:
             raw = b"You are a coding agent.\n"
             p.write_bytes(raw)
+        python_repl = self.cfg.get("python_repl", "off")
+        trim_start, trim_end = _context_edit.example_frame(python_repl)
         # The transcript uses the active API's native format, which can change during a session.
         self.prompt = (raw.decode("utf-8").replace("{transcript_schema}", self.provider.transcript_schema)
                        .replace("{image_part}", self.provider.image_part)
+                       .replace("{trim_start}", trim_start).replace("{trim_end}", trim_end)
                        .replace("{transcript_path}", str(self.h / "transcript.json")))
-        if self.cfg.get("python_repl") in ("stateful", "stateless"):
+        if python_repl in ("stateful", "stateless"):
             self.prompt = re.sub(r"(?m)^Tool: bash\.$", "Tools: bash, python.", self.prompt, count=1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT

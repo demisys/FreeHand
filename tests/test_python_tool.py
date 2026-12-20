@@ -51,7 +51,14 @@ def test_both_tools_reach_each_api_and_run_in_order(tmp_path, mode, provider):
     a.observer = lambda kind, data: seen.append((kind, data))
     try:
         assert a.submit("check") == ("replied", "done")
-        assert a.prompt == expected_prompt(a.h, provider).replace("Tool: bash.", "Tools: bash, python.")
+        assert a.prompt == expected_prompt(a.h, provider, mode)
+        trim = a.prompt.split("Tool results end", 1)[1].split("Unchanged prefixes", 1)[0]
+        assert "bash" not in trim.lower() and "FREEHAND_CONTEXT" not in trim
+        assert "Start each trim with `context.beginTrim()`" in trim
+        assert "Python tool" in trim and "```python\ncontext.beginTrim()\ncontext.remove(" in trim
+        assert "context.save()\n```" in trim and "context.cancel()" in trim
+        assert ("one Python call" in trim) == (mode == "stateless")
+        assert ("every successful Python cell" in trim) == (mode == "stateful")
         assert len(srv.requests) == 2
         specs = [s.get("function", s) for s in srv.requests[0]["tools"]]
         assert [s["name"] for s in specs] == ["bash", "python"]
