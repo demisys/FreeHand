@@ -135,6 +135,37 @@ The subscription's actual quota usage can differ. Each JavaScript cell counts as
 invokes several helpers. `js_helper_mentions` counts matching text in JavaScript, so loops and aliases can
 make execution counts differ. Compare model calls and input and output tokens alongside tool counts.
 
+### Analyze session activity offline
+
+To see when the model edited its context, what it kept and which Python helpers it reused:
+
+```bash
+uv run python scripts/analyze-sessions.py --steps --schedule ~/.freehand/sessions/SESSION_ID
+uv run python scripts/analyze-sessions.py --names jobs/pilot-a jobs/pilot-b
+```
+
+Pass session directories or parent directories. The script finds `log/journal.jsonl` recursively and counts
+overlapping paths once. Forks still share history, so including both branches counts the common prefix twice.
+The per-session reports and totals include activity removed by later edits. The script never runs recorded code
+or prints messages or tool output. `--names` also prints imported names and helper identifiers.
+
+- `--steps` groups usage and events by journal turn, including compaction requests. `cached` is part of `input`;
+  `rTok` counts reasoning tokens and `summ` counts reasoning summary events, not reasoning blocks. `drop` counts
+  distinct reasoning IDs the API reported removing for a prefix mismatch. `+new` and `-gone` compare that set
+  with the preceding turn. Disappearance does not imply restoration: the item may have been edited out locally.
+- `--schedule` shows only the **current** `transcript.json`, in order. `R` is retained reasoning; `R!12` means
+  the first recorded mismatch for that item was on turn 12. `t5.1` represents the first tool result on turn 5,
+  `A` an assistant message and `summary` a tool summary.
+- `--names` groups definitions, calls and imports by name across sessions. `later` counts calls in a later cell
+  than the most recent definition, on the same worker. A reset or new worker clears the helper and import history
+  used for `later`, `redefs` and `reimports`.
+
+Python statistics count source patterns in cells with recorded results, including failed cells. Missing or
+unparseable source counts as `unparsed`. A loop counts once; function and class bodies are skipped. `rereads`
+matches identical `read_file` path and range expressions, not resolved paths. `numbered`, `printed` and `displayed`
+count `numbered=True`, direct arguments to `print` and final expressions, respectively. `guards` counts checks
+for `'context' in globals()` or its negation. `git_status` matches text in Bash calls and literal `bash()` commands.
+
 ### Compare recorded sessions offline
 
 From this checkout, pass individual Freehand session directories or directories containing Harbor jobs:
