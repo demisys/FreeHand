@@ -371,6 +371,10 @@ class Responses:
         "Common `type` values are message (role, content array), reasoning, function_call (name, arguments as\n"
         "a JSON string) and function_call_output (output). Calls and results share call_id."
     )
+    custom_transcript_schema = (
+        "Common `type` values are message (role, content array), reasoning, custom_tool_call (name, input as\n"
+        "raw Python source) and custom_tool_call_output (output). Calls and results share call_id."
+    )
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "message", "role": "user", "content": parts}

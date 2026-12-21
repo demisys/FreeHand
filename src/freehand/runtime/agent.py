@@ -1075,7 +1075,10 @@ class Agent:
         if self.provider.name == _providers.RESPONSES and self.cfg.get("keep_reasoning_items", True):
             reasoning_edits = _context_edit.REASONING_EDITS
         # The transcript uses the active API's native format, which can change during a session.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_schema}", self.provider.transcript_schema)
+        schema = self.provider.transcript_schema
+        if _providers.python_tool_format(self.cfg) == "custom":
+            schema = self.provider.custom_transcript_schema
+        self.prompt = (raw.decode("utf-8").replace("{transcript_schema}", schema)
                        .replace("{image_part}", self.provider.image_part)
                        .replace("{trim_start}", trim_start).replace("{trim_end}", trim_end)
                        .replace("{reasoning_edits}", reasoning_edits)

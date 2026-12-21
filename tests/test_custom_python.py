@@ -28,6 +28,9 @@ def test_custom_python_round_trip(tmp_path, mode, stream):
         first, second, third = srv.requests
         description = tool_specs(a.user, mode)[0]["description"]
         assert first["tools"] == [{"type": "custom", "name": "python", "description": description}]
+        instructions = " ".join(first["instructions"].split())
+        assert "custom_tool_call (name, input as raw Python source)" in instructions
+        assert "custom_tool_call_output (output). Calls and results share call_id." in instructions
         assert not any(r["parallel_tool_calls"] for r in srv.requests)
         assert first["stream"] is stream
         assert (tmp_path / "work/text").read_text() == 'line 1\n"quoted" \\path'
@@ -57,11 +60,13 @@ def test_custom_configuration_and_provider_switch(tmp_path):
     a.items = [custom(1, 'print("ok")'), {"type": "custom_tool_call_output", "call_id": "call_1", "output": "ok"}]
     a.switch_api("other", providers.CHAT)
     assert a.tools[0]["type"] == "function"
+    assert "tool_call_id" in a.prompt and "custom_tool_call" not in a.prompt
     tc = a.items[0]["tool_calls"][0]
     assert json.loads(tc["function"]["arguments"]) == {"code": 'print("ok")'}
     assert a.items[1] == {"role": "tool", "tool_call_id": tc["id"], "content": "ok"}
     a.switch_api("original", providers.RESPONSES)
     assert a.tools[0]["type"] == "custom" and not a.provider.open_calls(a.items)
+    assert "custom_tool_call_output" in a.prompt
     assert a.provider.body(a, False)["input"] == [
         {"type": "custom_tool_call", "call_id": "call_1", "name": "python", "input": 'print("ok")'},
         {"type": "custom_tool_call_output", "call_id": "call_1", "output": "ok"},
@@ -94,6 +99,7 @@ def test_unadvertised_custom_call_cannot_execute(tmp_path, mode, format_):
         assert a.submit("test") == ("replied", "done")
         first, second = srv.requests
         assert all(t["type"] == "function" for t in first["tools"]) and first["parallel_tool_calls"]
+        assert "function_call_output" in first["instructions"] and "custom_tool_call" not in first["instructions"]
         assert second["input"][-1]["type"] == "custom_tool_call_output"
         assert "unknown tool" in second["input"][-1]["output"]
         assert not (tmp_path / "work/bad").exists() and not a.meta.get("python_calls")
