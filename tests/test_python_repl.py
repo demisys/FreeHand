@@ -41,6 +41,21 @@ sum(values)"""
     assert other.read_text().endswith("45)\nlast\n")
 
 
+def test_inspect_source_survives_later_cells_and_redefinition(worker, tmp_path):
+    first = "def scale(x):\n    return x * 2\n"
+    second = "def scale(x):\n    return x * 3\n"
+    out = tmp_path / "out"
+    assert worker.execute(first + "original = scale\n1 / 0", out, 5).exit_code == 1
+    assert worker.execute(second + "callbacks = []\ncallbacks.append(lambda: 42)", out, 5).exit_code == 0
+    check = """import inspect
+for f in (original, scale, callbacks[0]):
+    print(inspect.getsource(f).rstrip())"""
+    sources = tmp_path / "sources"
+    result = worker.execute(check, sources, 5)
+    assert result.exit_code == 0, sources.read_text()
+    assert sources.read_text() == first + second + "callbacks.append(lambda: 42)\n"
+
+
 @pytest.mark.parametrize("explicit_path", [False, True])
 def test_file_helpers_load_before_workspace_modules(tmp_path, explicit_path):
     (tmp_path / "difflib.py").write_text("open('shadowed', 'w').close()\n")

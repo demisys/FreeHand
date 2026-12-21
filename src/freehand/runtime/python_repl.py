@@ -5,6 +5,7 @@ import ast
 import contextlib
 import io
 import json
+import linecache
 import os
 import runpy
 import shutil
@@ -133,13 +134,16 @@ def _peak_bytes() -> int:
     return rss if sys.platform == "darwin" else rss * 1024
 
 
-def _execute(code: str, namespace: dict[str, Any], errors: TextIO, owner: int) -> int:
+def _execute(code: str, filename: str, namespace: dict[str, Any], errors: TextIO, owner: int) -> int:
     try:
-        tree = compile(code, "<python>", "exec", flags=ast.PyCF_ONLY_AST, dont_inherit=True)
+        tree = compile(code, filename, "exec", flags=ast.PyCF_ONLY_AST, dont_inherit=True)
+        # Functions can outlive their transcript entries. A None mtime keeps inspect's source in this worker.
+        lines = io.StringIO(code, newline=None).readlines()
+        linecache.cache[filename] = (len(code), None, lines, filename)
         last = None
         if tree.body and isinstance(tree.body[-1], ast.Expr):
-            last = compile(ast.Expression(tree.body.pop().value), "<python>", "eval", dont_inherit=True)
-        exec(compile(tree, "<python>", "exec", dont_inherit=True), namespace)
+            last = compile(ast.Expression(tree.body.pop().value), filename, "eval", dont_inherit=True)
+        exec(compile(tree, filename, "exec", dont_inherit=True), namespace)
         if last is not None:
             value = eval(last, namespace)
             sys.displayhook(value)
@@ -247,7 +251,7 @@ def _serve(channel: socket.socket, helpers: bool, events_fd: int) -> None:
     channel.set_inheritable(False)
     os.register_at_fork(after_in_child=after_fork)
     with channel.makefile("rb") as requests, open(os.devnull, "wb") as idle:
-        for request in requests:
+        for number, request in enumerate(requests, 1):
             code, output, final, ref, deadline = json.loads(request)
             if background is not None:
                 background._start_cell(deadline - _cell_clock())
@@ -266,7 +270,7 @@ def _serve(channel: socket.socket, helpers: bool, events_fd: int) -> None:
                 os.dup2(log.fileno(), 2)
                 stdout, stderr = sys.stdout, sys.stderr
                 try:
-                    rc = _execute(code, main.__dict__, log, owner)
+                    rc = _execute(code, f"<python-{number}>", main.__dict__, log, owner)
                 finally:
                     _flush_aliases(aliases)
                     # Stateless finalizers belong to this call. Idle stateful output belongs to no call.

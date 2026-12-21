@@ -400,6 +400,9 @@ uses `bash_timeout_s` (120 seconds by default) and `tool_output_max_chars` (40,0
 in the session's `log/outputs/` directory. Standard input is unavailable. Code, output and exceptions can appear
 in history and exports; don't put secrets in them.
 
+In stateful modes, `inspect.getsource(fn)` retrieves the definition of a function from an earlier cell, even
+after that cell has been trimmed from the transcript. The interpreter keeps cell source in memory for its lifetime.
+
 #### Raw Python on Responses
 
 To try generating Python directly instead of encoding it in JSON arguments, set both options in
