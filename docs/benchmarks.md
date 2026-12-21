@@ -1,7 +1,7 @@
 # Benchmark runs
 
-For a local comparison using a ChatGPT sign-in, see [the Python tool pilot](#local-python-tool-pilot)
-or [the ten-turn harness benchmark](#ten-turn-harness-benchmark).
+For a local comparison using a ChatGPT sign-in, see [the Python tool pilot](#local-python-tool-pilot),
+[the ten-turn harness benchmark](#ten-turn-harness-benchmark) or [the reviewer pilot](#reviewer-pilot).
 
 ## Harbor
 
@@ -134,6 +134,40 @@ excluding setup and independent verification. Costs use Freehand's API price est
 The subscription's actual quota usage can differ. Each JavaScript cell counts as one tool call even when it
 invokes several helpers. `js_helper_mentions` counts matching text in JavaScript, so loops and aliases can
 make execution counts differ. Compare model calls and input and output tokens alongside tool counts.
+
+### Reviewer pilot
+
+Can a model use raw Python to review a small change? Each trial gets the same temporary Git workspace, with a
+CLI contract and an unstaged `report.py` patch. The reviewer must find correctness bugs and supply concrete CLI
+arguments and JSON records for each, without being told the bug count. The task is identical across four trials:
+
+```bash
+uv run python scripts/benchmark-review.py  # offline preview
+out="$HOME/.freehand/benchmarks/review-01"
+uv run python scripts/benchmark-review.py --out "$out" --run sol-freehand
+uv run python scripts/benchmark-review.py --out "$out" --run sol-codex
+uv run python scripts/benchmark-review.py --out "$out" --run astra-freehand
+uv run python scripts/benchmark-review.py --out "$out" --run astra-codex
+```
+
+Each `--run` spends ChatGPT plan quota on **one** review. Use a new root for repetitions and alternate which
+harness goes first. Sol is `gpt-6.2-sol` at medium effort, Astra is `gpt-6.3-astra` at max.
+
+- Freehand uses `stateful-only`, `custom` Python with tool descriptions and progress updates off. Shell and file
+  helpers are available inside Python. Generated code runs locally **with your permissions**. The runner limits
+  Freehand to 16 model calls and checks estimated cost between calls ($0.20 for Sol, $0.80 for Astra).
+- Codex requires a ChatGPT sign-in and `codex` on PATH. It runs `codex exec` in ephemeral read-only mode with user
+  config, web search and subagents disabled. The CLI has a 180-second timeout, not a per-call cost limit.
+
+Each trial saves `metrics.json` and, on reply, `review.txt`. The grader checks the reported line and replays the
+structured input against the original patch and a copy with **just that defect** fixed. A pass requires all three
+defects with no duplicate or unmatched findings. Inspect the prose separately: this check does not grade explanations
+or prove that the reviewer actually ran the examples.
+
+For Freehand, `syntax_errors` counts cells that do not compile. `nonzero_exits` includes syntax failures, runtime
+errors and nonzero shell results. Codex counts completed commands, not Python cells or tool wrappers. Compare token
+usage, elapsed time and estimated API prices, not raw command counts or subscription charges. This is a smoke test
+of tool use and straightforward bug detection, not a measure of recall on real reviews.
 
 ### Analyze session activity offline
 
