@@ -59,6 +59,9 @@ def test_both_tools_reach_each_api_and_run_in_order(tmp_path, mode, provider):
         assert "context.save()\n```" in trim and "context.cancel()" in trim
         assert ("one Python call" in trim) == (mode == "stateless")
         assert ("every successful Python cell" in trim) == (mode == "stateful")
+        assert ("Prefer a single cell" in trim) == (mode == "stateful")
+        assert ("scratch output" in trim) == (mode == "stateful")
+        assert "context.inventory()" in trim
         assert len(srv.requests) == 2
         specs = [s.get("function", s) for s in srv.requests[0]["tools"]]
         assert [s["name"] for s in specs] == ["bash", "python"]

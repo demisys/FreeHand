@@ -411,6 +411,10 @@ one or more complete pairs. `save` checks the references against the latest tran
 reference leaves the file unchanged. The next request includes the usual edit notice, not the successful calls
 that staged or saved edits. The journal, tool logs and request trace are not pruned.
 
+`context.inventory()` reads the saved transcript once and returns `(ref, output_chars)` tuples in result order.
+The length is `len(context.output(ref))`, not a token count. `context.inventory(preview=40)` adds the first
+40 characters of each result as a third element. Staged changes are not reflected until `save()`.
+
 On the OpenAI Responses API, encrypted reasoning depends on the conversation that preceded it. After an edit,
 Freehand keeps reasoning only in the unchanged prefix. The prompt asks the model to preserve any important
 findings and unfinished work in the remaining conversation or tool summaries before saving. Trimming does not
@@ -421,6 +425,11 @@ Start each trim with `context.beginTrim()` before any scratch work. In
 for removal. It does not mark intervening Bash calls, user messages or failed cells. `context.cancel()` clears
 pending edits and stops marking cells without changing the transcript. Resetting the interpreter also discards
 unsaved edits. In Bash or stateless Python, stage and save in the same invocation.
+
+A single-cell trim avoids sending scratch output back to the model before the save. When an inventory is useful,
+the model can filter it locally to show just the results it needs. Editing recent history leaves more of the
+request available for prefix caching, but a matching prefix does not guarantee a cache hit. For older history,
+one larger edit can avoid reprocessing the same retained material after several small edits.
 
 ### Viewing and trimming images
 

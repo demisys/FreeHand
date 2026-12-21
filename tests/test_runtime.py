@@ -244,12 +244,16 @@ context.remove("12.1", "12.2")""" in sent
     assert 'source = context.output("15.1").splitlines(keepends=True)' in sent
     assert r'context.replace("15.1", "parser.py:41-60\n" + "".join(source[40:60]))' in sent
     assert "context.save()\nPY\n```" in sent
+    assert "`context.inventory()` lists `(ref, output_chars)`" in unwrapped
+    assert "`context.inventory(preview=40)`" in sent
     assert "context.cancel()" in sent
     assert "automatically discards all reasoning blocks from the earliest point you change onward" in unwrapped
     assert "Before saving, preserve important conclusions, decisions, findings and outstanding work" in unwrapped
     assert "Do not duplicate information that is already available." in sent
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
+    assert "cache hits are not guaranteed" in unwrapped
+    assert "one substantial trim over repeated small edits" in unwrapped
     assert "If tracking a plan in context" not in sent
     assert 'context.view("before.png", "after.png")' in sent
     assert "an input_image part on the next turn" in unwrapped and "context.images()" in sent

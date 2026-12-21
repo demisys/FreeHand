@@ -6,7 +6,7 @@ import json
 import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
-from fakes import FakeResponses, call, developer_texts, make_session, meta, run_runner, say, transcript
+from fakes import FakeResponses, call, custom, developer_texts, make_session, meta, run_runner, say, transcript
 from freehand.runtime import context_edit, providers
 from freehand.runtime.agent import image_part
 from test_progress_updates import agent
@@ -84,6 +84,33 @@ context.save()'''
     assert "context.save" in (a.log_dir / "journal.jsonl").read_text()
 
 
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC, providers.COPILOT])
+def test_inventory_lists_only_saved_pairs_in_result_order(tmp_path, monkeypatch, provider):
+    monkeypatch.setenv("FREEHAND_SESSION", str(tmp_path))
+    editor = context_edit.Context()
+    editor._start_cell("5.1")
+    api = providers.Responses()
+    first = "αβγ\n[tool 9.1]\n[exit 0, 0.1s]"
+    second = "z"
+    items = [call("bash", 1, command="echo text"), custom(2, "print('z')"),
+             api.tool_result("call_bash_1", first + "\n[tool 3.1]"),
+             api.tool_result("call_2", second + "\n[tool 3.2]", custom=True),
+             say("Not a result\n[tool 4.1]")]
+    path = tmp_path / "transcript.json"
+    path.write_text(json.dumps({"items": providers.convert(items, providers.RESPONSES, provider)}))
+    before = path.read_bytes()
+    editor.beginTrim()
+    editor.replace("3.1", "checked")
+    assert editor.inventory() == [("3.1", len(first)), ("3.2", len(second))]
+    assert editor.inventory(preview=2) == [("3.1", len(first), "αβ"), ("3.2", 1, "z")]
+    with pytest.raises(ValueError, match="preview"):
+        editor.inventory(preview=-1)
+    assert path.read_bytes() == before
+    editor.save()
+    assert editor.inventory() == [("3.2", len(editor.output("3.2")))]
+    assert "checked" in path.read_text()
+
+
 def test_trim_drops_reasoning_from_later_calls_and_the_editing_turn(tmp_path):
     srv = FakeResponses([
         [cell(1, "x = 40")],
@@ -134,7 +161,10 @@ def test_bash_only_references_survive_truncation_and_earlier_edits(tmp_path):
     srv = FakeResponses([
         [call("bash", 1, command="echo gone"), call("bash", 2, command="printf 'excerpt%0400d' 42")],
         [shell(3, 'context.remove("1.1")\ncontext.save()')],
-        [shell(4, 'context.replace("1.2", "Keep: " + context.output("1.2")[:7])\ncontext.save()')],
+        [shell(4, '''(ref, size, start), = context.inventory(preview=7)
+assert ref == "1.2" and size == len(context.output(ref))
+context.replace(ref, "Keep: " + start)
+context.save()''')],
         [say("done")],
     ])
     try:

@@ -40,12 +40,14 @@ context.save()
 
 `context.remove()` drops whole call/result pairs. `context.replace("35.1", summary)` replaces one pair.
 `context.output("35.1")` reads the result text. In the example, `15.1` showed `parser.py` starting at line 1.
+If needed, `context.inventory()` lists `(ref, output_chars)` for retained pairs. `context.inventory(preview=40)`
+adds the first 40 output characters to each tuple. Filter locally rather than printing the whole inventory.
 `context.cancel()` abandons pending edits and stops recording.
 {reasoning_edits}
-Unchanged prefixes of the conversation can be cached. Editing earlier history can cause everything following the
-first edit to be processed again at the uncached input price. Prefer trimming obsolete material while it is recent.
-When editing older history, consider whether the savings over future turns justify reprocessing the remaining
-context. Take the opportunity to consolidate other obsolete material in that part of the conversation.
+Unchanged prefixes of the conversation can be cached. Prefer trimming obsolete material while it is recent.
+Preserve the longest useful prefix. Everything from the first edit onward may be processed again at the uncached
+input price, and cache hits are not guaranteed even for the prefix. For older history, prefer one substantial
+trim over repeated small edits. Weigh the savings over the remaining turns against the cost of reprocessing.
 
 To view images, call `context.view("before.png", "after.png")` separately from trimming, without `context.save()`.
 You will see each as {image_part} on the next turn. `context.images()` lists retained snapshots.
