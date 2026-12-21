@@ -135,6 +135,7 @@ def _peak_bytes() -> int:
 
 
 def _execute(code: str, filename: str, namespace: dict[str, Any], errors: TextIO, owner: int) -> int:
+    keep_source = False
     try:
         tree = compile(code, filename, "exec", flags=ast.PyCF_ONLY_AST, dont_inherit=True)
         # Functions can outlive their transcript entries. A None mtime keeps inspect's source in this worker.
@@ -143,7 +144,14 @@ def _execute(code: str, filename: str, namespace: dict[str, Any], errors: TextIO
         last = None
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last = compile(ast.Expression(tree.body.pop().value), filename, "eval", dont_inherit=True)
-        exec(compile(tree, filename, "exec", dont_inherit=True), namespace)
+        body = compile(tree, filename, "exec", dont_inherit=True)
+        # Only nested code needs source in later cells, including lambdas created by the final expression.
+        keep_source = any(
+            isinstance(const, types.CodeType)
+            for part in (body, last) if part is not None
+            for const in part.co_consts
+        )
+        exec(body, namespace)
         if last is not None:
             value = eval(last, namespace)
             sys.displayhook(value)
@@ -159,6 +167,9 @@ def _execute(code: str, filename: str, namespace: dict[str, Any], errors: TextIO
         # Cell code may have closed or redirected stderr before raising.
         traceback.print_exception(type(exc), exc, exc.__traceback__.tb_next, file=errors)
         return 1
+    finally:
+        if not keep_source:
+            linecache.cache.pop(filename, None)
 
 
 def _restore_stream(name: str, stream: TextIO, fd: int, target: int, aliases: weakref.WeakKeyDictionary) -> None:

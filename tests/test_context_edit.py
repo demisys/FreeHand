@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -93,22 +94,56 @@ def test_inventory_lists_only_saved_pairs_in_result_order(tmp_path, monkeypatch,
     first = "αβγ\n[tool 9.1]\n[exit 0, 0.1s]"
     second = "z"
     items = [call("bash", 1, command="echo text"), custom(2, "print('z')"),
-             api.tool_result("call_bash_1", first + "\n[tool 3.1]"),
              api.tool_result("call_2", second + "\n[tool 3.2]", custom=True),
+             api.tool_result("call_bash_1", first + "\n[tool 3.1]"),
              say("Not a result\n[tool 4.1]")]
     path = tmp_path / "transcript.json"
     path.write_text(json.dumps({"items": providers.convert(items, providers.RESPONSES, provider)}))
     before = path.read_bytes()
     editor.beginTrim()
     editor.replace("3.1", "checked")
-    assert editor.inventory() == [("3.1", len(first)), ("3.2", len(second))]
-    assert editor.inventory(preview=2) == [("3.1", len(first), "αβ"), ("3.2", 1, "z")]
+    read = Mock(wraps=editor._read)
+    monkeypatch.setattr(editor, "_read", read)
+    assert editor.inventory() == [("3.2", len(second)), ("3.1", len(first))]
+    assert read.call_count == 1
+    assert editor.inventory(preview=2) == [("3.2", 1, "z"), ("3.1", len(first), "αβ")]
+    assert read.call_count == 2
     with pytest.raises(ValueError, match="preview"):
         editor.inventory(preview=-1)
     assert path.read_bytes() == before
     editor.save()
     assert editor.inventory() == [("3.2", len(editor.output("3.2")))]
     assert "checked" in path.read_text()
+
+
+def test_trimmed_source_survives_provider_switch_for_tracebacks_and_inspect(tmp_path):
+    line = "return 1 / n  # original definition"
+    source = f"def divide(n):\n    {line}\n"
+    srv = FakeResponses([
+        [cell(1, source)],
+        [cell(2, 'context.beginTrim()\ncontext.remove("1.1")\ncontext.save()')],
+        [say("ready")],
+    ])
+    chat = FakeChat([
+        {"tool_calls": [("python", {"code": "divide(0)"})]},
+        {"tool_calls": [("python", {"code": "import inspect\nprint(inspect.getsource(divide))"})]},
+        {"content": "done"},
+    ])
+    a = agent(tmp_path, srv, python_repl="stateful")
+    try:
+        assert a.submit("define and trim") == ("replied", "ready")
+        assert line not in json.dumps(srv.requests[-1]["input"])
+        a.switch_api("fake", providers.CHAT, api_base=chat.url, auth="none")
+        assert a.submit("check") == ("replied", "done")
+    finally:
+        a.close_python()
+        srv.close()
+        chat.close()
+    before, failed, inspected = [r["messages"] for r in chat.requests]
+    assert line not in json.dumps(before)
+    error, = [m["content"] for m in failed if m["role"] == "tool"]
+    assert "ZeroDivisionError" in error and line in error
+    assert source in [m["content"] for m in inspected if m["role"] == "tool"][-1]
 
 
 def test_trim_drops_reasoning_from_later_calls_and_the_editing_turn(tmp_path):

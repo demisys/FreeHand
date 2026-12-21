@@ -46,7 +46,8 @@ def test_inspect_source_survives_later_cells_and_redefinition(worker, tmp_path):
     second = "def scale(x):\n    return x * 3\n"
     out = tmp_path / "out"
     assert worker.execute(first + "original = scale\n1 / 0", out, 5).exit_code == 1
-    assert worker.execute(second + "callbacks = []\ncallbacks.append(lambda: 42)", out, 5).exit_code == 0
+    assert worker.execute(second + "callbacks = []", out, 5).exit_code == 0
+    assert worker.execute("callbacks.append(lambda: 42)", out, 5).exit_code == 0
     check = """import inspect
 for f in (original, scale, callbacks[0]):
     print(inspect.getsource(f).rstrip())"""
@@ -54,6 +55,20 @@ for f in (original, scale, callbacks[0]):
     result = worker.execute(check, sources, 5)
     assert result.exit_code == 0, sources.read_text()
     assert sources.read_text() == first + second + "callbacks.append(lambda: 42)\n"
+
+
+def test_one_off_cells_release_source_after_displaying_tracebacks(worker, tmp_path):
+    out = tmp_path / "out"
+    assert worker.execute("#" + "x" * 65536, out, 5).exit_code == 0
+    assert worker.execute("n = 0", out, 5).exit_code == 0
+    assert worker.execute("1 / n  # current cell", out, 5).exit_code == 1
+    assert "1 / n  # current cell" in out.read_text()
+    check = """import linecache, sys
+current = sys._getframe().f_code.co_filename
+print([name for name in linecache.cache if name.startswith('<python-') and name != current])"""
+    cache = tmp_path / "cache"
+    assert worker.execute(check, cache, 5).exit_code == 0
+    assert cache.read_text() == "[]\n"
 
 
 @pytest.mark.parametrize("explicit_path", [False, True])

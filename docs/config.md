@@ -400,8 +400,11 @@ uses `bash_timeout_s` (120 seconds by default) and `tool_output_max_chars` (40,0
 in the session's `log/outputs/` directory. Standard input is unavailable. Code, output and exceptions can appear
 in history and exports; don't put secrets in them.
 
-In stateful modes, `inspect.getsource(fn)` retrieves the definition of a function from an earlier cell, even
-after that cell has been trimmed from the transcript. The interpreter keeps cell source in memory for its lifetime.
+In stateful modes, the interpreter keeps the source of cells that define functions, lambdas or other nested
+code for its lifetime. Trimming the transcript does not clear this state. `inspect.getsource(fn)` can still
+retrieve a trimmed definition. If the function raises an exception, its traceback can show the original source
+line and any comments on it. Freehand sends this output to the current provider, even if you switched providers
+after trimming.
 
 #### Raw Python on Responses
 
