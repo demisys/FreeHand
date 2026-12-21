@@ -358,6 +358,20 @@ def tool_specs(user: str = "root", python_repl: str = "off", *,
                 "apply_patch(patch) validates all files first. "
                 + _filetools.PATCH_FORMAT + ' Example:\napply_patch("""*** Begin Patch\n*** Update File: app.py\n'
                 '@@\n def timeout():\n-    return 10\n+    return 20\n*** End Patch""")')
+            if mode == "stateful":
+                specs[-1]["description"] += (
+                    " task = background(command, cwd=None) starts bash -lc without blocking; tasks end with the "
+                    "interpreter. background.list() and background.get(task.id) recover handles. "
+                    "task.returncode is None while running. Completions are reported automatically between "
+                    "calls; no polling needed. task.wait(timeout=30) returns its exit code; "
+                    "background.wait_any(timeout=30) returns the next task not collected by either wait. "
+                    "Both return None on timeout (seconds, capped by cell budget) or if nothing remains. "
+                    "task.read() gets new combined output; task.tail(lines=20) previews recent lines. "
+                    "Each returns up to 16 KiB of text; last 1 MiB retained per task. "
+                    "task.stop() kills its process group then waits. Run foreground commands; "
+                    "leftover group members are killed when the shell exits. "
+                    "task.wait_for(text, timeout=30) checks retained and new output for literal text without "
+                    "consuming it; returns True on match, False at EOF or timeout (capped by cell budget).")
     if file_tools and not only:
         specs.extend(_filetools.specs())
     if not tool_descriptions:
@@ -1113,6 +1127,8 @@ class Agent:
         self.provider.add_note(self, text)
 
     def flush_notes(self) -> None:
+        if self._python is not None:
+            self.notes.extend(self._python.completions())
         # The transcript can survive a restart or rewind. Its interpreter cannot.
         if self.meta.get("python_state") and self._python is None:
             next_call = "" if self.cfg.get("python_repl") == "off" else " The next Python call starts fresh."
@@ -1834,7 +1850,7 @@ class Agent:
         if args.get("reset") or not persistent:
             self.close_python()
         existing = self._python
-        worker = existing or _python_repl.Worker(cwd, env, outfile, helpers)
+        worker = existing or _python_repl.Worker(cwd, env, outfile, helpers, persistent and helpers)
         try:
             with self._cancel_lock:
                 self._check_cancel()

@@ -10,6 +10,7 @@ import runpy
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -192,20 +193,44 @@ def _flush_aliases(aliases: weakref.WeakKeyDictionary) -> None:
             stream.flush()
 
 
-def _serve(channel: socket.socket, helpers: bool) -> None:
+# A separate, append-only file lets reapers report completions between cells without blocking on a
+# socket buffer or mixing arbitrary command text into harness notes. Both ends use the same wire layout.
+_COMPLETION = struct.Struct("!Iid")
+
+
+def _cell_clock() -> float:
+    # Deadlines cross processes. On macOS, Python 3.9's time.monotonic() has a process-local origin.
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def _serve(channel: socket.socket, helpers: bool, events_fd: int) -> None:
     # Match an interactive interpreter's imports, including `import __main__`, not the runner's globals.
     if not getattr(sys.flags, "safe_path", False) and sys.path and sys.path[0] == str(Path(__file__).parent):
         sys.path[0] = ""
     sys.argv = [""]
     main = types.ModuleType("__main__")
     sys.modules["__main__"] = main
-    bash = None
+    bash = background = None
     if helpers:
         # Prefer stdlib dependencies (not e.g. the project's difflib.py), even with the cwd on PYTHONPATH.
         paths = sys.path
         try:
             sys.path = [os.path.dirname(os.__file__), *paths]
             files = runpy.run_path(str(Path(__file__).with_name("filetools.py")))
+            if events_fd >= 0:
+                os.set_inheritable(events_fd, False)
+                offset = 0
+
+                def notify(number: int, status: int, elapsed: float) -> None:
+                    nonlocal offset
+                    if os.getpid() == owner:  # A fork's private registry doesn't belong to the live session.
+                        # Overwrite a short write on the next attempt; the reader ignores incomplete records.
+                        record = _COMPLETION.pack(number, status, elapsed)
+                        if os.pwrite(events_fd, record, offset) == len(record):
+                            offset += len(record)
+
+                jobs = runpy.run_path(str(Path(__file__).with_name("background.py")))
+                background = main.background = jobs["Background"](notify)
         finally:
             sys.path = paths
         main.__dict__.update({name: files[name] for name in files["PYTHON_HELPERS"]})
@@ -223,7 +248,9 @@ def _serve(channel: socket.socket, helpers: bool) -> None:
     os.register_at_fork(after_in_child=after_fork)
     with channel.makefile("rb") as requests, open(os.devnull, "wb") as idle:
         for request in requests:
-            code, output, final, ref = json.loads(request)
+            code, output, final, ref, deadline = json.loads(request)
+            if background is not None:
+                background._start_cell(deadline - _cell_clock())
             if bash is not None:
                 bash._ref = ref
             if ref:
@@ -251,6 +278,8 @@ def _serve(channel: socket.socket, helpers: bool) -> None:
             channel.sendall(f"{rc} {_peak_bytes()}\n".encode())
             if final:
                 return
+    if background is not None:
+        background._close()
 
 
 @dataclass
@@ -261,20 +290,22 @@ class Result:
     crashed: bool = False
 
 
-def _stop(proc: subprocess.Popen, channel: socket.socket) -> None:
+def _stop(proc: subprocess.Popen, channel: socket.socket, events: io.BufferedRandom | None) -> None:
     # Kill descendants even if the interpreter itself crashed or exited with os._exit().
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):  # macOS can report EPERM for a zombie-only group
         pass
     channel.close()
+    if events is not None:
+        events.close()
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=1)
 
 
 class Worker:
     def __init__(self, cwd: str, env: dict[str, str], startup_output: Path | None = None,
-                 helpers: bool = False):
+                 helpers: bool = False, background: bool = False):
         # A bundled desktop executable isn't a Python launcher. Prefer the workspace's python3 in both cases.
         # Relative PATH entries belong to the workspace, not to the process hosting the agent.
         path = env.get("PATH", os.defpath)
@@ -289,18 +320,37 @@ class Worker:
         # --collect-all ships source; a different Python version cannot run the bundle's bytecode.
         script = Path(__file__).with_suffix(".py").resolve(strict=True)
         self.channel, child = socket.socketpair()
+        self._events = None
+        self._offset = 0
         try:
             # A broken PATH shim or interpreter fails before the first cell can redirect stderr.
             with child, open(startup_output or os.devnull, "ab") as errors:
+                fds = (child.fileno(),)
+                if background:
+                    self._events = tempfile.TemporaryFile()
+                    fds += (self._events.fileno(),)
                 self.proc = subprocess.Popen(
-                    [python or sys.executable, "-u", "-X", "utf8", str(script), str(child.fileno()), str(int(helpers))],
-                    cwd=cwd, env=env, start_new_session=True, pass_fds=(child.fileno(),),
+                    [python or sys.executable, "-u", "-X", "utf8", str(script), str(child.fileno()),
+                     str(int(helpers)), str(self._events.fileno() if self._events else -1)],
+                    cwd=cwd, env=env, start_new_session=True, pass_fds=fds,
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
                 )
         except BaseException:
             self.channel.close()
+            if self._events is not None:
+                self._events.close()
             raise
-        self._finalize = weakref.finalize(self, _stop, self.proc, self.channel)
+        self._finalize = weakref.finalize(self, _stop, self.proc, self.channel, self._events)
+
+    def completions(self) -> list[str]:
+        if self._events is None or self._events.closed:
+            return []
+        # Bound a burst of notices per flush; any remainder waits for the next one.
+        data = os.pread(self._events.fileno(), 128 * _COMPLETION.size, self._offset)
+        count = len(data) - len(data) % _COMPLETION.size
+        self._offset += count
+        return [f"[harness] [background {number}] exit {status}, {elapsed:.1f}s"
+                for number, status, elapsed in _COMPLETION.iter_unpack(data[:count])]
 
     def close(self) -> None:
         if not self._finalize.alive:
@@ -317,15 +367,16 @@ class Worker:
                 ref: str = "") -> Result:
         peak_bytes = 0
         try:
-            deadline = time.monotonic() + timeout
+            deadline = _cell_clock() + timeout
             self.channel.settimeout(timeout)
-            self.channel.sendall(json.dumps([code, str(output.absolute()), final, ref]).encode() + b"\n")
-            self.channel.settimeout(max(0.001, deadline - time.monotonic()))
+            request = [code, str(output.absolute()), final, ref, deadline]
+            self.channel.sendall(json.dumps(request).encode() + b"\n")
+            self.channel.settimeout(max(0.001, deadline - _cell_clock()))
             with self.channel.makefile("rb") as replies:
                 rc, peak_bytes = map(int, replies.readline(128).split())
             if final:
                 # Buffered writes and exit handlers are part of this cell. Keep it cancellable until exit.
-                status = self.proc.wait(timeout=max(0, deadline - time.monotonic()))
+                status = self.proc.wait(timeout=max(0, deadline - _cell_clock()))
                 self._finalize()
                 if status:
                     return Result(status, peak_bytes, crashed=True)
@@ -344,4 +395,4 @@ class Worker:
 if __name__ == "__main__":
     if sys.version_info < (3, 9):
         sys.exit("Freehand needs Python 3.9 or later. Check python3 on PATH.")
-    _serve(socket.socket(fileno=int(sys.argv[1])), sys.argv[2] == "1")
+    _serve(socket.socket(fileno=int(sys.argv[1])), sys.argv[2] == "1", int(sys.argv[3]))

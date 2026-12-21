@@ -467,6 +467,71 @@ write_file("notes.txt", "done\n", mode="append")
 as a final expression it displays the diff. Failures raise exceptions. Each call is independent: an exception
 won't undo earlier calls in the cell. See [File tools](#file-tools) for matching and patch syntax.
 
+#### Background tasks
+
+In `stateful-only`, or `stateful` with [File tools](#file-tools) enabled, use `background()` to run a
+command while working in other cells. It starts the same kind of login shell as `bash()`, in the current
+directory or `cwd=`, with no interactive input. Run the foreground command itself, not `command &`.
+
+```python
+tests = background("make test", cwd="backend")
+background.list()
+```
+
+Each handle has an integer `.id`, the `.command`, `.elapsed` in seconds, and `.returncode` (`None` until
+completion). `background.get(1)` recovers task 1 even if its variable is gone. The registry, processes and
+private combined output belong to this live interpreter, not the transcript. A task can outlast a cell's
+time budget, but losing the interpreter (including a timeout **in** a cell) ends the tasks and clears the
+registry. There is no background helper in stateless cells. After a raw `os.fork()`, the child has an
+empty registry. Calling methods on a task inherited from the parent raises `RuntimeError` in the child.
+
+Freehand adds a note like `[harness] [background 1] exit 0, 12.3s` once per completion, alongside any other notes
+before the next model request. No command or output is copied into the note. This does not interrupt the
+model or start a new turn: a task finishing while idle is reported at the next turn in the live session.
+Resetting the interpreter drops any pending notifications.
+
+```python
+finished = background.wait_any(timeout=60)
+if finished is not None:
+    print(finished.id, finished.returncode)
+```
+
+`task.wait(timeout=30)` returns that task's exit code, even on repeat calls. `background.wait_any(timeout=30)`
+returns the next completed handle in completion order, skipping tasks already collected by either kind of
+wait. It returns immediately with `None` when there are no tasks left to collect. Reading `.returncode` and
+automatic completion notes do not collect tasks.
+
+Both waits take a non-negative timeout in seconds (`0` checks immediately) and return `None` on timeout,
+leaving the job running. To avoid losing the interpreter, waits also stop about half a second before the
+cell deadline. Allow time for any other code and output in the cell: the usual tool timeout still applies.
+
+`task.read()` returns new combined stdout and stderr as a string, up to 16 KiB per call. Call again to
+drain more; `""` means no new text is available. `task.tail(lines=20)` previews the last lines (also
+limited to 16 KiB, possibly starting mid-line) without moving the read position. Both decode as UTF-8,
+replacing invalid data. To avoid unlimited growth, Freehand retains the last 1 MiB per task in memory
+and `read()` marks skipped bytes if unread output fell out of that window. Redirect to your own file if
+you need the full log. Use unbuffered output if progress seems delayed.
+
+`task.stop()` force-stops just this task's process group and calls `task.wait()` to collect the result
+(normally `-9` for SIGKILL). Calling it again, or after normal exit, preserves the original exit code.
+Each task uses a small supervisor in a private session. It kills remaining members of the group when
+the shell exits or the interpreter is lost, even when idle. Do not daemonize or move processes to other
+groups: they can escape this cleanup. For graceful shutdown, use the program's own shutdown mechanism.
+
+```python
+server = background("make serve")
+if server.wait_for("Listening on port", timeout=60):
+    print("ready")
+else:
+    print(server.tail())
+```
+
+`task.wait_for(text, timeout=30)` looks for a non-empty literal UTF-8 string (up to 16 KiB) in retained
+and new output, including across writes. It returns `True` on a match (even after a previous read),
+`False` on end of output or timeout. The same cell deadline applies. This does not consume output,
+collect the task, or stop it. Use `timeout=0` to check only what is already available. A match means
+the program printed that text, not that it's still running.
+
 #### What persists
 
 In stateful mode, an exception does **not** roll back earlier statements. The interpreter remembers imports, its
@@ -486,9 +551,9 @@ cell. Use an empty `code` string to just reset. Resetting does not undo file cha
   second to close; a failed shutdown is recorded in `log/harness.log`. A timeout or cancellation can prevent
   cleanup. Close files explicitly before reading them elsewhere. Processes still in the worker's process group
   are killed on closure, including ones started by earlier cells.
-- Finish background work within the cell: thread output can appear during a later call. A child can append to
-  the raw log after completion, but replay stops at the recorded byte count. With `spawn` or `forkserver`, use
-  functions from importable modules, not functions defined inside a cell. A raw `os.fork()` child that reaches
+- Outside `background()`, finish work within the cell: thread output can appear during a later call. A child
+  can append to the raw log after completion, but replay stops at the recorded byte count. With `spawn` or
+  `forkserver`, use functions from importable modules, not ones defined inside a cell. An `os.fork()` child reaching
   the end of a cell exits without running the parent's cleanup. Flush or close files in the child explicitly.
   Avoid repurposing stdout/stderr file descriptors or replacing standard-library internals. A logging handler
   attached to a stream you explicitly closed stays broken.
