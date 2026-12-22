@@ -155,7 +155,7 @@ def python_stats(events):
                 syntax_errors += 1
         elif event["kind"] == "tool_error":
             errors += 1
-        elif event["kind"] == "tool_result":
+        elif event["kind"] == "tool_result" and not event.get("interrupted"):
             nonzero += event["exit_code"] != 0
             reused += event["reused_worker"]
     return dict(python_cells=cells, syntax_errors=syntax_errors, nonzero_exits=nonzero, reused_worker=reused,

@@ -51,6 +51,13 @@ def test_recorded_session_distinguishes_helper_calls_in_later_cells(tmp_path):
         assert text not in output + report.stderr
 
 
+def test_stopped_cell_is_not_counted_as_a_result(tmp_path):
+    record(tmp_path, [*cell(1, "import os", exit_code=0), *cell(1, "import json", interrupted=True, edits=[]),
+                      {"turn": 1, "kind": "interrupt"}])
+    report = analyze("--names", tmp_path)
+    assert report.returncode == 0 and "python=1 " in report.stdout and "import json" not in report.stdout
+
+
 def test_turn_usage_and_mismatches_are_distinct_from_retained_reasoning(tmp_path):
     def removed(turn, *ids):
         return {"turn": turn, "kind": "input_transformations", "entries": [

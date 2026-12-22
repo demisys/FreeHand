@@ -124,7 +124,9 @@ def test_only_result_backed_source_is_counted_including_legacy_commands(tmp_path
               {"kind": "tool_result", "tool": "python", "peak_bytes": 50},
               {"kind": "tool_call", "tool": "bash", "args": '{"command": "uv run python3 -c '},
               {"kind": "tool_result", "tool": "bash", "exit_code": 0},
-              {"kind": "tool_call", "tool": "bash", "args": '{"command":"python"}'}]
+              {"kind": "tool_call", "tool": "bash", "args": '{"command":"python"}'},
+              {"kind": "tool_call", "tool": "python", "args": '{"code":"stopped after an edit"}'},
+              {"kind": "tool_result", "tool": "python", "interrupted": True, "edits": []}]
     (session / "log/journal.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
     group = json.loads(compare(tmp_path).stdout)["stateful"]
     assert group["python_source_chars"] == 3 and group["python_via_bash"] == 1

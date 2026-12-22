@@ -1,11 +1,15 @@
 """Offline tests for the file helpers used in the host and the workspace interpreter."""
 import codecs
+import json
 import os
+import signal
 import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from freehand.runtime.filetools import apply_patch, edit_file, read_file, write_file
+from freehand.runtime.filetools import apply_patch, collect_edits, edit_file, read_file, write_file
 
 
 def test_read_file_ranges_and_display(tmp_path):
@@ -127,8 +131,9 @@ def test_failed_replace_cleans_staging_file(tmp_path, monkeypatch):
         raise OSError("read only")
 
     monkeypatch.setattr(os, "replace", fail)
-    with pytest.raises(OSError, match="read only"):
+    with collect_edits() as edits, pytest.raises(OSError, match="read only"):
         write_file(path, "new")
+    assert not edits
     assert list(tmp_path.iterdir()) == [path] and path.read_text() == "old"
 
 
@@ -212,6 +217,629 @@ MOVE = """*** Begin Patch
 *** End Patch"""
 
 
+def test_edit_reports_have_two_lines_of_context(tmp_path):
+    path = tmp_path / "example"
+    path.write_text("".join(f"line {i}\n" for i in range(1, 13)) + "end")
+    with collect_edits() as edits:
+        write_file(path, path.read_text().replace("line 4\n", "added\n").replace("end", "finish"))
+    assert edits[0]["patch"].split("\n", 2)[2] == (
+        "@@ -2,5 +2,5 @@\n line 2\n line 3\n-line 4\n+added\n line 5\n line 6\n"
+        "@@ -11,3 +11,3 @@\n line 11\n line 12\n-end\n\\ No newline at end of file\n"
+        "+finish\n\\ No newline at end of file")
+
+
+@pytest.mark.parametrize("line", ['key = "output"', 'if (event.key === "Enter") {', 'password = "example"'])
+def test_ordinary_files_are_shown_whatever_their_lines_mention(tmp_path, line):
+    # Only the path decides. Guessing from content hid ordinary code and still missed credentials.
+    path = tmp_path / "module.py"
+    path.write_text(f"{line}\nx = 1\n")
+    with collect_edits() as edits:
+        write_file(path, f"{line}\nx = 2\n{line}\n")
+    edit, = edits
+    assert edit["patch"].endswith(f"@@ -1,2 +1,3 @@\n {line}\n-x = 1\n+x = 2\n+{line}")
+    assert not edit.get("hidden") and not edit.get("truncated")
+
+
+@pytest.mark.parametrize("size", [1, 100_000])
+def test_private_net_change_has_only_headers_and_known_counts(tmp_path, size):
+    path = tmp_path / ".env"
+    with collect_edits() as edits:
+        write_file(path, "first\n")
+        write_file(path, "PRIVATE_MARKER\n" + "x" * size, mode="append")
+    edit, = edits
+    assert edit["patch"] == f'--- /dev/null\n+++ {json.dumps("b/" + str(path))}\n'
+    assert edit["truncated"] and edit["hidden"] and edit["added"] == 3 and edit["removed"] == 0
+
+
+@pytest.mark.parametrize("name", [
+    ".docker/config", ".kube/config", ".env.local", "server.PEM", ".pgpass", ".htpasswd", "secrets.yml",
+    ".cargo/credentials.toml", "gh/hosts.yml", "GitHub CLI/hosts.yml",
+])
+def test_known_credential_files_do_not_publish_content(tmp_path, name):
+    with collect_edits() as edits:
+        write_file(tmp_path / name, "PRIVATE_MARKER")
+        write_file(tmp_path / "hosts.yml", "shown\n")
+    assert "PRIVATE_MARKER" not in json.dumps(edits)
+    hidden, shown = edits
+    assert hidden["hidden"] and hidden["truncated"] and shown["patch"].endswith("+shown")
+
+
+@pytest.mark.parametrize("location", ["source", "destination"])
+@pytest.mark.parametrize("private_alias", [True, False])
+def test_moves_check_both_supplied_and_resolved_directory_names(tmp_path, location, private_alias):
+    alias, real = (".ssh", "dotfiles") if private_alias else ("dotfiles", ".ssh")
+    (tmp_path / real).mkdir()
+    (tmp_path / alias).symlink_to(real, target_is_directory=True)
+    src = f"{alias}/file" if location == "source" else "public"
+    dst = "public" if location == "source" else f"{alias}/file"
+    (tmp_path / src).write_text("old\nPRIVATE_MARKER\n")
+    patch = MOVE.replace("old name", src).replace("sub/new name", dst)
+    with collect_edits() as edits:
+        apply_patch(patch, root=tmp_path)
+        edit_file(tmp_path / dst, "new", "newer")
+    assert "PRIVATE_MARKER" not in json.dumps(edits)
+    assert edits[0]["truncated"]
+
+
+def test_partial_copy_inherits_a_pending_writers_private_alias(tmp_path, monkeypatch):
+    (tmp_path / "public").mkdir()
+    alias = tmp_path / ".ssh"
+    alias.symlink_to("public", target_is_directory=True)
+    dest = tmp_path / "dest"
+    link = os.link
+
+    def publish(staged, target):
+        link(staged, target)
+        if target == alias / "source":
+            with pytest.raises(ValueError, match="destination changed"):
+                _move(tmp_path, "public/source", "dest", "old", "new")
+        elif target == dest:
+            edit_file(dest, "new", "final")
+
+    events = []
+    monkeypatch.setattr(os, "link", publish)
+    with collect_edits(events.append) as edits:
+        write_file(alias / "source", "old\nPRIVATE_MARKER\n")
+    assert dest.read_text() == "final\nPRIVATE_MARKER\n" and (alias / "source").exists()
+    assert "PRIVATE_MARKER" not in json.dumps(events)
+    assert len(edits) == 2 and all(e["hidden"] for e in edits)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_full_report_tracks_baselines_and_promotes_later_edits_under_churn(tmp_path, existing):
+    scratch = [tmp_path / str(i) for i in range(142)]
+    if existing:
+        for path in scratch:
+            path.write_text("start")
+    with collect_edits() as edits:
+        for path in scratch[:128]:
+            write_file(path, "temporary")
+        write_file(tmp_path / "permanent", "kept")
+        for path in scratch[128:]:
+            write_file(path, "temporary")
+        for path in scratch:
+            if existing:
+                write_file(path, "start")
+            else:
+                apply_patch(f"*** Begin Patch\n*** Delete File: {path.name}\n*** End Patch", root=tmp_path)
+    assert [e["path"] for e in edits] == [str(tmp_path / "permanent")]
+    assert "+kept" in edits[0]["patch"]
+
+
+@pytest.mark.parametrize("keep_bom", [True, False])
+def test_delete_and_recreate_compares_bom_as_part_of_file(tmp_path, keep_bom):
+    path = tmp_path / "file"
+    path.write_bytes(codecs.BOM_UTF8 + b"text")
+    with collect_edits() as edits:
+        apply_patch("*** Begin Patch\n*** Delete File: file\n*** End Patch", root=tmp_path)
+        write_file(path, "\ufefftext" if keep_bom else "text")
+    if keep_bom:
+        assert edits == []
+    else:
+        assert "-\ufefftext\n" in edits[0]["patch"] and "+text\n" in edits[0]["patch"]
+
+
+@pytest.mark.parametrize("create", [True, False])
+def test_late_publication_cannot_reverse_a_threaded_overwrite(tmp_path, monkeypatch, create):
+    linked = threading.Event()
+    resume = threading.Event()
+    ready = threading.Event()
+    both_checked = threading.Event()
+    publish = os.link if create else os.replace
+
+    def pause(staged, target):
+        if not create:
+            # Both replaces can pass the optimistic check against the same original inode.
+            if ready.is_set():
+                both_checked.set()
+                assert linked.wait(5)
+                publish(staged, target)
+                return
+            ready.set()
+            assert both_checked.wait(5)
+        publish(staged, target)
+        linked.set()
+        assert resume.wait(5)
+
+    path = tmp_path / "file"
+    if not create:
+        path.write_text("start")
+    monkeypatch.setattr(os, "link" if create else "replace", pause)
+    with collect_edits() as edits, ThreadPoolExecutor(2) as pool:
+        first = pool.submit(write_file, path, "one")
+        try:
+            assert (linked if create else ready).wait(5)
+            second = pool.submit(write_file, path, "two")
+            second.result(timeout=3)
+        finally:
+            resume.set()
+        first.result(timeout=3)
+    assert path.read_text() == "two"
+    changed, = edits
+    assert changed["patch"].startswith("--- /dev/null\n") if create else "-start\n" in changed["patch"]
+    assert "+two\n" in changed["patch"] and "one" not in changed["patch"]
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="POSIX signal")
+def test_edit_callback_does_not_suppress_application_alarm(tmp_path):
+    def alarm(*args):
+        raise TimeoutError("application alarm")
+
+    old = signal.signal(signal.SIGALRM, alarm)
+    try:
+        with pytest.raises(TimeoutError, match="application alarm"):
+            with collect_edits(lambda e: signal.raise_signal(signal.SIGALRM)):
+                write_file(tmp_path / "published", "ok")
+    finally:
+        signal.signal(signal.SIGALRM, old)
+    assert (tmp_path / "published").read_text() == "ok"
+
+
+@pytest.mark.parametrize("before_link", [True, False])
+def test_a_concurrent_helper_can_only_observe_the_published_part_of_a_move(tmp_path, monkeypatch, before_link):
+    source = tmp_path / "old name"
+    dest = tmp_path / "sub/new name"
+    source.write_text("old\n")
+    paused, resume = threading.Event(), threading.Event()
+    link, unlink = os.link, os.unlink
+
+    def pause():
+        paused.set()
+        assert resume.wait(5)
+
+    def delayed_link(staged, target):
+        if target == dest:
+            pause()
+        link(staged, target)
+
+    def delayed_unlink(path, **kwargs):
+        if path == source:
+            pause()
+        unlink(path, **kwargs)
+
+    if before_link:
+        monkeypatch.setattr(os, "link", delayed_link)
+    else:
+        monkeypatch.setattr(os, "unlink", delayed_unlink)
+
+    def intervene():
+        path = source if before_link else dest
+        apply_patch(f"*** Begin Patch\n*** Delete File: {path}\n*** End Patch")
+        if before_link:
+            write_file(source, "old\n")
+            dest.mkdir()
+
+    events = []
+    with collect_edits(events.append) as edits, ThreadPoolExecutor(2) as pool:
+        moving = pool.submit(apply_patch, MOVE, root=tmp_path)
+        try:
+            assert paused.wait(5)
+            pool.submit(intervene).result(timeout=3)
+        finally:
+            resume.set()
+        if before_link:
+            with pytest.raises(FileExistsError):
+                moving.result(timeout=3)
+        else:
+            moving.result(timeout=3)
+    if before_link:
+        assert dest.is_dir() and source.read_text() == "old\n"
+        assert not edits and all(e["path"] != str(dest) for event in events for e in event["edits"])
+    else:
+        assert not dest.exists() and not source.exists()
+        deleted, = edits
+        assert deleted["path"] == str(source) and "+++ /dev/null\n" in deleted["patch"]
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGALRM"), reason="POSIX signal")
+@pytest.mark.parametrize("operation", ["link", "replace", "unlink", "move"])
+def test_alarm_after_the_filesystem_change_preserves_the_publication(tmp_path, monkeypatch, operation):
+    path = tmp_path / "old name"
+    function = "unlink" if operation == "move" else operation
+    publish = getattr(os, function)
+
+    def alarm(*args):
+        raise TimeoutError("application alarm")
+
+    def interrupted(*args, **kwargs):
+        publish(*args, **kwargs)
+        if path in args:
+            signal.raise_signal(signal.SIGALRM)
+
+    if operation in ("move", "unlink"):
+        path.write_text("old\n")
+    old = signal.signal(signal.SIGALRM, alarm)
+    try:
+        with collect_edits() as edits:
+            if operation == "replace":
+                write_file(path, "first\n")
+            monkeypatch.setattr(os, function, interrupted)
+            with pytest.raises(TimeoutError, match="application alarm"):
+                if operation == "move":
+                    apply_patch(MOVE, root=tmp_path)
+                elif operation == "unlink":
+                    apply_patch("*** Begin Patch\n*** Delete File: old name\n*** End Patch", root=tmp_path)
+                else:
+                    write_file(path, "second\n")
+    finally:
+        signal.signal(signal.SIGALRM, old)
+    edit, = edits
+    if operation == "move":
+        assert not path.exists() and edit["patch"].startswith("diff --git ")
+    elif operation == "unlink":
+        assert not path.exists() and "+++ /dev/null\n" in edit["patch"]
+    else:
+        assert path.read_text() == "second\n" and "+second" in edit["patch"] and "first" not in edit["patch"]
+
+
+def _delete(root, path):
+    apply_patch(f"*** Begin Patch\n*** Delete File: {path}\n*** End Patch", root=root)
+
+
+@pytest.mark.parametrize("name", [".env", "ordinary"])
+def test_a_move_that_consumes_an_unreported_move_keeps_its_history(tmp_path, monkeypatch, name):
+    (tmp_path / name).write_text("MODE=old\nx=1\ny=2\nz=3\nOTHER=UNCHANGED\n")
+    first, second, resume = threading.Event(), threading.Event(), threading.Event()
+    unlink = os.unlink
+
+    def pause(path, **kwargs):
+        if path == tmp_path / "temp":
+            second.set()
+            assert resume.wait(5)
+        unlink(path, **kwargs)
+        if path == tmp_path / name:
+            first.set()
+            assert second.wait(5)
+
+    monkeypatch.setattr(os, "unlink", pause)
+    events = []
+    with collect_edits(events.append) as edits, ThreadPoolExecutor(2) as pool:
+        a = pool.submit(_move, tmp_path, name, "temp", "MODE=old", "MODE=middle")
+        assert first.wait(5)
+        b = pool.submit(_move, tmp_path, "temp", "out", "MODE=middle", "MODE=final")
+        try:
+            a.result(timeout=5)
+        finally:
+            resume.set()
+        b.result(timeout=5)
+    assert [p.name for p in tmp_path.iterdir()] == ["out"]
+    assert "UNCHANGED" not in json.dumps([events, edits])
+    edit, = edits
+    source, dest = (json.dumps(f"{side}/{tmp_path / path}") for side, path in (("a", name), ("b", "out")))
+    headers = f"diff --git {source} {dest}\n--- {source}\n+++ {dest}\n"
+    if name == ".env":
+        assert edit["patch"] == headers and edit["hidden"]
+    else:
+        assert edit["patch"] == headers + "@@ -1,3 +1,3 @@\n-MODE=old\n+MODE=final\n x=1\n y=2"
+
+
+@pytest.mark.parametrize("when", ["linked", "checked"])
+def test_a_copy_left_by_a_failed_move_keeps_a_deleted_sources_private_alias(tmp_path, monkeypatch, when):
+    (tmp_path / "public").mkdir()
+    (tmp_path / ".ssh").symlink_to("public", target_is_directory=True)
+    link = os.link
+
+    def publish(staged, target):
+        if target == tmp_path / "dest" and when == "checked":
+            _delete(tmp_path, "public/source")
+        link(staged, target)
+        if target == tmp_path / "dest" and when == "linked":
+            _delete(tmp_path, "public/source")
+
+    monkeypatch.setattr(os, "link", publish)
+    events = []
+    with collect_edits(events.append) as edits:
+        write_file(tmp_path / ".ssh/source", "old\nPRIVATE_MARKER\n")
+        with pytest.raises(ValueError):
+            _move(tmp_path, "public/source", "dest", "old", "new")
+    assert (tmp_path / "dest").read_text() == "new\nPRIVATE_MARKER\n"
+    assert "PRIVATE_MARKER" not in json.dumps([events, edits])
+    edit, = edits
+    assert edit["path"] == str(tmp_path / "dest") and edit["hidden"] and edit["added"] == 2
+
+
+def test_private_content_stays_private_after_a_raw_rename(tmp_path):
+    with collect_edits() as edits:
+        write_file(tmp_path / ".env", "one\nPRIVATE_MARKER\n")
+        (tmp_path / ".env").rename(tmp_path / "public")
+        edit_file(tmp_path / "public", "one\nPRIVATE", "two\nPRIVATE")
+        write_file(tmp_path / "other", "visible\n")
+    assert "PRIVATE_MARKER" not in json.dumps(edits)
+    assert [e["path"] for e in edits if "+visible" in e["patch"]] == [str(tmp_path / "other")]
+
+
+def test_replacing_a_private_file_does_not_hide_a_later_unrelated_file(tmp_path):
+    # The new file can reuse the inode number that the private one just released.
+    with collect_edits() as edits:
+        for i in range(20):
+            write_file(tmp_path / ".env", f"value {i}\n")
+            write_file(tmp_path / f"public{i}", "one\n")
+            edit_file(tmp_path / f"public{i}", "one", "two")
+    assert len(edits) == 21 and [e["path"] for e in edits if e.get("hidden")] == [str(tmp_path / ".env")]
+
+
+@pytest.mark.parametrize("last", ["deletion", "replacement"])
+@pytest.mark.parametrize("operation", ["delete", "move"])
+def test_a_replacement_overlapping_an_unlink_reports_what_is_on_disk(tmp_path, monkeypatch, last, operation):
+    path = tmp_path / "file"
+    path.write_text("old\n")
+    ready, unlinked, replaced, resume = (threading.Event() for _ in range(4))
+    replace, unlink = os.replace, os.unlink
+
+    def delayed_replace(staged, target):
+        ready.set()
+        assert unlinked.wait(5)
+        if last == "deletion":
+            # The replacement lands first, so the pending unlink removes the new file.
+            replace(staged, target)
+            replaced.set()
+        else:
+            replace(staged, target)
+
+    def delayed_unlink(name, **kwargs):
+        if name != path:
+            return unlink(name, **kwargs)
+        if last == "deletion":
+            unlinked.set()
+            assert replaced.wait(5)
+        unlink(name, **kwargs)
+        unlinked.set()
+        assert resume.wait(5)
+
+    monkeypatch.setattr(os, "replace", delayed_replace)
+    monkeypatch.setattr(os, "unlink", delayed_unlink)
+    with collect_edits() as edits, ThreadPoolExecutor(2) as pool:
+        writing = pool.submit(write_file, path, "new\n")
+        assert ready.wait(5)
+        if operation == "delete":
+            removing = pool.submit(_delete, tmp_path, "file")
+        else:
+            removing = pool.submit(_move, tmp_path, "file", "dest", "old", "moved")
+        try:
+            writing.result(timeout=5)
+        finally:
+            resume.set()
+        removing.result(timeout=5)
+    patches = {e["path"]: e["patch"] for e in edits}
+    if last == "replacement":
+        assert path.read_text() == "new\n" and patches.pop(str(path)).endswith("@@ -1 +1 @@\n-old\n+new")
+        if operation == "move":
+            assert patches.pop(str(tmp_path / "dest")).endswith("@@ -0,0 +1 @@\n+moved")
+    elif operation == "move":
+        assert not path.exists() and patches.pop(str(tmp_path / "dest")).endswith("-old\n+moved")
+    else:
+        assert not path.exists() and "+++ /dev/null\n" in patches.pop(str(path))
+    assert not patches
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_recreating_a_path_before_unlink_returns_uses_the_previous_baseline(tmp_path, monkeypatch, move):
+    path = tmp_path / "target"
+    path.write_text("old\n")
+    source = tmp_path / "source"
+    source.write_text("first\n")
+    unlinked, resume = threading.Event(), threading.Event()
+    unlink = os.unlink
+
+    def delayed_unlink(name, **kwargs):
+        unlink(name, **kwargs)
+        if name == path:
+            unlinked.set()
+            assert resume.wait(5)
+
+    monkeypatch.setattr(os, "unlink", delayed_unlink)
+    with collect_edits() as edits, ThreadPoolExecutor(2) as pool:
+        deleting = pool.submit(apply_patch, "*** Begin Patch\n*** Delete File: target\n*** End Patch", root=tmp_path)
+        try:
+            assert unlinked.wait(5)
+            if move:
+                replacing = pool.submit(_move, tmp_path, "source", "target", "first", "new")
+            else:
+                replacing = pool.submit(write_file, path, "new\n")
+            replacing.result(timeout=3)
+        finally:
+            resume.set()
+        deleting.result(timeout=3)
+    patches = {e["path"]: e["patch"] for e in edits}
+    assert path.read_text() == "new\n" and patches[str(path)].endswith("-old\n+new")
+    assert (str(source) in patches) == move
+
+
+@pytest.mark.parametrize("removes_successor", [True, False])
+def test_a_second_deletion_can_remove_the_recreated_file(tmp_path, monkeypatch, removes_successor):
+    path = tmp_path / "file"
+    path.write_text("old\n")
+    ready, resume = threading.Event(), threading.Event()
+    unlink = os.unlink
+
+    def delayed(name, **kwargs):
+        if name == path and threading.current_thread() is not threading.main_thread():
+            ready.set()
+            assert resume.wait(5)
+            if not removes_successor:
+                raise PermissionError("denied")
+        unlink(name, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", delayed)
+    with collect_edits() as edits, ThreadPoolExecutor(1) as pool:
+        second = pool.submit(_delete, tmp_path, "file")
+        try:
+            assert ready.wait(5)
+            _delete(tmp_path, "file")
+            write_file(path, "new\n")
+        finally:
+            resume.set()
+        if removes_successor:
+            second.result(timeout=5)
+        else:
+            with pytest.raises(PermissionError):
+                second.result(timeout=5)
+    edit, = edits
+    if removes_successor:
+        assert not path.exists() and edit["patch"].endswith("+++ /dev/null\n@@ -1 +0,0 @@\n-old")
+    else:
+        assert path.read_text() == "new\n" and edit["patch"].endswith("@@ -1 +1 @@\n-old\n+new")
+
+
+@pytest.mark.parametrize("setup", ["created", "existing", "moved"])
+def test_a_replacement_after_a_reported_removal_starts_from_the_removed_state(tmp_path, monkeypatch, setup):
+    path = tmp_path / "file"
+    if setup != "created":
+        path.write_text("old\n")
+    ready, resume = threading.Event(), threading.Event()
+    replace = os.replace
+
+    def delayed(staged, target):
+        ready.set()
+        assert resume.wait(5)
+        replace(staged, target)
+
+    with collect_edits() as edits, ThreadPoolExecutor(1) as pool:
+        if setup == "created":
+            write_file(path, "first\n")
+        monkeypatch.setattr(os, "replace", delayed)
+        writing = pool.submit(write_file, path, "new\n")
+        try:
+            assert ready.wait(5)
+            if setup == "moved":
+                _move(tmp_path, "file", "dest", "old", "moved")
+            else:
+                _delete(tmp_path, "file")
+        finally:
+            resume.set()
+        writing.result(timeout=5)
+        if setup == "moved":
+            _delete(tmp_path, "dest")
+    edit, = edits
+    assert [p.name for p in tmp_path.iterdir()] == ["file"] and path.read_text() == "new\n"
+    if setup == "created":
+        assert edit["patch"].startswith("--- /dev/null\n") and edit["patch"].endswith("@@ -0,0 +1 @@\n+new")
+    else:
+        assert edit["path"] == str(path) and edit["patch"].endswith("@@ -1 +1 @@\n-old\n+new")
+
+
+def test_collected_move_tracks_later_edits_at_the_destination(tmp_path):
+    (tmp_path / "old name").write_text("old\n")
+    with collect_edits() as edits:
+        apply_patch(MOVE, root=tmp_path)
+        edit_file(tmp_path / "sub/new name", "new", "final")
+    moved, = edits
+    assert moved["path"] == str(tmp_path / "sub/new name")
+    assert moved["patch"].startswith("diff --git ") and "old name" in moved["patch"]
+    assert moved["patch"].endswith("@@ -1 +1 @@\n-old\n+final")
+
+
+def test_restoring_a_move_source_and_deleting_destination_has_no_net_edit(tmp_path):
+    (tmp_path / "old name").write_text("old\n")
+    with collect_edits() as edits:
+        apply_patch(MOVE, root=tmp_path)
+        write_file(tmp_path / "old name", "old\n")
+        apply_patch("*** Begin Patch\n*** Delete File: sub/new name\n*** End Patch", root=tmp_path)
+    assert not edits
+
+
+def test_restoring_a_rename_after_baseline_exhaustion_does_not_invent_a_deletion(tmp_path):
+    (tmp_path / "old name").write_text("old\n")
+    events = []
+    with collect_edits(events.append) as edits:
+        apply_patch(MOVE, root=tmp_path)
+        for i in range(1024):
+            write_file(tmp_path / str(i), "scratch")
+        for i in reversed(range(1024)):
+            apply_patch(f"*** Begin Patch\n*** Delete File: {i}\n*** End Patch", root=tmp_path)
+        write_file(tmp_path / "old name", "old\n")
+        apply_patch("*** Begin Patch\n*** Delete File: sub/new name\n*** End Patch", root=tmp_path)
+    assert events[-1]["edits_truncated"] and not edits
+
+
+def _move(root, old, new, before, after):
+    patch = f"*** Begin Patch\n*** Update File: {old}\n*** Move to: {new}\n-{before}\n+{after}\n*** End Patch"
+    apply_patch(patch, root=root)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_reusing_a_removed_move_destination_reports_both_sources_and_the_final_content(tmp_path, raw):
+    (tmp_path / "A").write_text("alpha\n")
+    (tmp_path / "C").write_text("charlie\n")
+    with collect_edits() as edits:
+        _move(tmp_path, "A", "B", "alpha", "temporary")
+        if raw:
+            (tmp_path / "B").unlink()
+        else:
+            apply_patch("*** Begin Patch\n*** Delete File: B\n*** End Patch", root=tmp_path)
+        _move(tmp_path, "C", "B", "charlie", "final")
+        (tmp_path / "unrelated").touch()
+    assert (tmp_path / "B").read_text() == "final\n"
+    patches = {e["path"]: e["patch"] for e in edits}
+    assert set(patches) == {str(tmp_path / "A"), str(tmp_path / "B")}
+    assert "+++ /dev/null\n" in patches[str(tmp_path / "A")] and patches[str(tmp_path / "A")].endswith("-alpha")
+    assert patches[str(tmp_path / "B")].endswith("-charlie\n+final")
+
+
+def test_swap_by_moving_through_a_temporary_name(tmp_path):
+    (tmp_path / "A").write_text("alpha\n")
+    (tmp_path / "B").write_text("beta\n")
+    with collect_edits() as edits:
+        _move(tmp_path, "A", "temp", "alpha", "alpha")
+        _move(tmp_path, "B", "A", "beta", "beta")
+        _move(tmp_path, "temp", "B", "alpha", "alpha")
+    patches = {e["path"]: e["patch"] for e in edits}
+    assert len(edits) == 2 and patches[str(tmp_path / "A")].endswith("-alpha\n+beta")
+    assert patches[str(tmp_path / "B")].endswith("-beta\n+alpha")
+
+
+def test_reverted_paths_do_not_displace_permanent_edits(tmp_path):
+    with collect_edits() as edits:
+        for i in range(128):
+            write_file(tmp_path / str(i), "temp")
+            apply_patch(f"*** Begin Patch\n*** Delete File: {i}\n*** End Patch", root=tmp_path)
+        write_file(tmp_path / "kept", "done")
+    kept, = edits
+    assert kept["path"] == str(tmp_path / "kept") and "+done" in kept["patch"]
+
+
+def test_one_large_unicode_edit_leaves_room_for_later_baselines(tmp_path):
+    large = tmp_path / "large"
+    large.write_text("🍏" * 1_000_000, encoding="utf-8")
+    later = tmp_path / "later"
+    later.write_text("original\n")
+    with collect_edits() as edits:
+        write_file(large, "small")
+        write_file(later, "temporary\n")
+        write_file(later, "final\n")
+    assert edits[0]["truncated"] and not edits[0].get("hidden")
+    assert edits[1]["patch"].endswith("-original\n+final")
+
+
+def test_large_unicode_patch_leaves_room_for_later_file_names(tmp_path):
+    with collect_edits() as edits:
+        write_file(tmp_path / "large", "🍎" * 200_000)
+        write_file(tmp_path / "next", "done")
+    assert edits[0]["truncated"] and "hidden" not in edits[0] and "@@" not in edits[0]["patch"]
+    assert edits[1]["path"] == str(tmp_path / "next")
+    assert len(json.dumps(edits)) < 2_000_000
+
+
 def test_patch_move_keeps_format_permissions_and_reports_both_paths(tmp_path):
     source = tmp_path / "old name"
     source.write_bytes(codecs.BOM_UTF8 + b"keep\r\nold\r\nlast")
@@ -260,9 +888,9 @@ def test_move_never_clobbers_a_late_destination_or_loses_source(tmp_path, monkey
         link(staged, target)
 
     monkeypatch.setattr(os, "link", race)
-    with pytest.raises(FileExistsError):
+    with collect_edits() as edits, pytest.raises(FileExistsError):
         apply_patch(MOVE, root=tmp_path)
-    assert (tmp_path / "old name").read_text() == "old" and dest.read_text() == "concurrent"
+    assert not edits and (tmp_path / "old name").read_text() == "old" and dest.read_text() == "concurrent"
     assert list(dest.parent.iterdir()) == [dest]
 
 
@@ -329,8 +957,10 @@ def test_move_keeps_source_replaced_after_publishing_destination(tmp_path, monke
         other.replace(source)
 
     monkeypatch.setattr(os, "link", race)
-    with pytest.raises(ValueError, match="changed"):
+    with collect_edits() as edits, pytest.raises(ValueError, match="changed"):
         apply_patch(MOVE, root=tmp_path)
+    added, = edits
+    assert added["path"] == str(tmp_path / "sub/new name") and added["patch"].startswith("--- /dev/null\n")
     assert source.read_text() == replacement and (tmp_path / "sub/new name").read_text() == "new"
 
 
@@ -369,7 +999,8 @@ def test_patch_bare_carriage_return_is_content_not_a_line_ending(tmp_path):
     assert path.read_bytes() == b"first\nlast\r"
 
 
-def test_move_keeps_source_if_published_destination_is_replaced(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interference", ["removed", "replaced", "modified"])
+def test_move_keeps_source_if_destination_is_lost(tmp_path, monkeypatch, interference):
     source = tmp_path / "old name"
     source.write_text("old")
     other = tmp_path / "other"
@@ -378,9 +1009,17 @@ def test_move_keeps_source_if_published_destination_is_replaced(tmp_path, monkey
 
     def race(staged, target):
         link(staged, target)
-        other.replace(target)
+        if interference == "removed":
+            target.unlink()
+        elif interference == "modified":
+            target.write_text("concurrent")
+        else:
+            other.replace(target)
 
     monkeypatch.setattr(os, "link", race)
-    with pytest.raises(ValueError, match="changed"):
+    removed = interference == "removed"
+    with collect_edits() as edits, pytest.raises(FileNotFoundError if removed else ValueError):
         apply_patch(MOVE, root=tmp_path)
-    assert source.read_text() == "old" and (tmp_path / "sub/new name").read_text() == "concurrent"
+    assert source.read_text() == "old" and not edits
+    dest = tmp_path / "sub/new name"
+    assert not dest.exists() if removed else dest.read_text() == "concurrent"

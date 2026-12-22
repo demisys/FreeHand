@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import signal
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +15,7 @@ import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
 from fakes import FakeResponses, call, expected_prompt, make_session, meta, run_runner, say, transcript
-from freehand import export, session
+from freehand import control, export, session
 from freehand.runtime.agent import Agent, Cancelled, invalid_arguments, tool_specs
 from test_progress_updates import agent
 
@@ -194,6 +197,19 @@ def test_snapshot_gate_and_interruption(live):
     assert live.tool_python({"code": "42"}, 2).startswith("42\n")
 
 
+def test_cancel_with_snapshot_pending_never_reads_output_from_an_earlier_run(live):
+    seen = []
+    live.observer = lambda kind, data: seen.append(data) if kind == "tool_end" else None
+    live.out_path(1).write_text("# python\nOLD\n")
+    live.cancel()
+    with pytest.raises(Cancelled):
+        live.tool_python({"code": "print('not run')"}, 1)
+    end, = seen
+    assert end["interrupted"] and end["result"] == "[stopped]"
+    stopped, = [e for e in export.journal(live.h) if e["kind"] == "tool_result"]
+    assert stopped["interrupted"] and not stopped.get("output")
+
+
 def test_copilot_bridge_receives_enabled_spec_and_cell_result(tmp_path, monkeypatch):
     from freehand.runtime import copilot, providers
 
@@ -276,7 +292,161 @@ def finish():
         with pytest.raises(Cancelled):
             task.result(timeout=3)
         assert proc is not None and proc.poll() is not None and live._python is live._proc is None
-    assert not any(e["kind"] == "tool_result" for e in export.journal(live.h))
+    stopped, = [e for e in export.journal(live.h) if e["kind"] == "tool_result"]
+    assert stopped["interrupted"] and not stopped.get("edits")
+    assert export.command_output({"args": {}, "result": stopped}).strip() == "finishing"
+
+
+@pytest.mark.parametrize("stop", ["post_hook", "ctrl_c", "receiving", "queued"])
+def test_stop_after_publication_keeps_one_report_but_no_model_output(tmp_path, monkeypatch, stop):
+    from freehand.runtime import python_repl
+
+    code = "print(21 * 2, flush=True)\n_ = write_file('landed', 'done')"
+    srv = FakeResponses([[call("python", 1, code=code)], [say("next")]])
+    a = Agent(make_session(tmp_path, srv.url, python_repl="stateful-only"))
+    a.start()
+    a.credentials = lambda force_refresh=False: ("test-key", "api_key")
+    seen = []
+    a.observer = lambda kind, data: seen.append(data) if kind == "tool_end" else None
+
+    def post(*args):
+        if stop == "post_hook":
+            a.cancel()
+        else:
+            raise KeyboardInterrupt
+
+    if stop in ("queued", "receiving"):
+        replies = python_repl.Worker._replies
+
+        def interrupt(worker, deadline):
+            monkeypatch.setattr(python_repl.Worker, "_replies", replies)
+            if stop == "queued":
+                # Interrupt before the parent has consumed an already published edit.
+                worker.channel.settimeout(5)
+                assert b'"edits"' in worker.channel.recv(8192, socket.MSG_PEEK)
+                raise KeyboardInterrupt
+            for frame in replies(worker, deadline):
+                yield frame
+                if isinstance(frame, dict) and frame.get("edits"):
+                    raise KeyboardInterrupt
+
+        monkeypatch.setattr(python_repl.Worker, "_replies", interrupt)
+    else:
+        a.post_bash_hook = post
+    try:
+        with pytest.raises(Cancelled if stop == "post_hook" else KeyboardInterrupt):
+            a.submit("test")
+        result, = [e for e in export.journal(a.h) if e["kind"] == "tool_result"]
+        assert result["interrupted"] and "+done" in result["edits"][0]["patch"]
+        end, = seen
+        assert end["interrupted"] and end["edits"] == result["edits"] and end["result"] == "42\n[stopped]"
+        assert outputs(a.h) == ["[interrupted by the user before this finished]"]
+        assert a.meta["tool_calls"] == 1 and not a.meta.get("python_calls")
+    finally:
+        a.close_python()
+        srv.close()
+
+
+@pytest.mark.parametrize("last", ["final", "revert"])
+@pytest.mark.parametrize("consumed", [0, 1, 2])
+def test_ctrl_c_between_coalesced_edits_reports_the_last_one(tmp_path, last, consumed):
+    from freehand.runtime import python_repl
+
+    (tmp_path / "file").write_text("start")
+    end = "start" if last == "revert" else "final"
+    worker = python_repl.Worker(str(tmp_path), dict(os.environ), helpers=True)
+    replies, report = worker._replies, {}
+
+    def interrupt(deadline):
+        worker._replies = replies
+        until = time.monotonic() + 5
+        while worker.channel.recv(8192, socket.MSG_PEEK).count(b"\n") < 3:  # both edits and the completion
+            assert time.monotonic() < until
+            time.sleep(.005)
+        frames = replies(deadline)
+        for _ in range(consumed):
+            yield next(frames)
+        signal.raise_signal(signal.SIGINT)
+
+    worker._replies = interrupt
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            code = f"_ = write_file('file', 'first'); _ = write_file('file', '{end}')"
+            worker.execute(code, tmp_path / "log", 5, report=report)
+    finally:
+        worker.close()
+    assert (tmp_path / "file").read_text() == end
+    if last == "revert":
+        assert not report.get("edits")
+    else:
+        edit, = report["edits"]
+        assert "+final" in edit["patch"] and "first" not in edit["patch"]
+
+
+def test_ctrl_c_while_data_leaves_the_socket_loses_no_edit(tmp_path):
+    from freehand.runtime import python_repl
+
+    class Channel:
+        """Raises SIGINT after recv() has taken bytes out of the socket, before the caller has them."""
+        def __init__(self, sock):
+            self.sock, self.armed = sock, True
+
+        def __getattr__(self, name):
+            return getattr(self.sock, name)
+
+        def recv(self, size, *flags):
+            data = self.sock.recv(size, *flags)
+            if self.armed and b'"edits"' in data and not flags:
+                self.armed = False
+                signal.raise_signal(signal.SIGINT)
+            return data
+
+    worker = python_repl.Worker(str(tmp_path), dict(os.environ), helpers=True)
+    worker.channel, report = Channel(worker.channel), {}
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            worker.execute("_ = write_file('file', 'landed')", tmp_path / "log", 5, report=report)
+    finally:
+        worker.close()
+    assert not worker.channel.armed and "+landed" in report["edits"][0]["patch"]
+
+
+@pytest.mark.parametrize("mode", ["stateful-only", "stateless-only"])
+@pytest.mark.parametrize("name", ["tool_result", "tool_end"])
+def test_ctrl_c_after_a_result_is_recorded_keeps_that_one_result(tmp_path, mode, name):
+    code = "print(21 * 2)\n_ = write_file('landed', 'done')"
+    srv = FakeResponses([[call("python", 1, code=code)], [say("next")]])
+    a = Agent(make_session(tmp_path, srv.url, python_repl=mode))
+    a.start()
+    a.credentials = lambda force_refresh=False: ("test-key", "api_key")
+    journal, seen, handler = a.journal, [], signal.getsignal(signal.SIGINT)
+
+    def record(kind, **fields):
+        journal(kind, **fields)
+        if kind == name:
+            signal.raise_signal(signal.SIGINT)
+
+    def observe(kind, data):
+        if kind == "tool_end":
+            if kind == name:
+                signal.raise_signal(signal.SIGINT)
+            seen.append(data)
+
+    a.journal, a.observer = record, observe
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            a.submit("test")
+        assert signal.getsignal(signal.SIGINT) is handler
+        result, = [e for e in export.journal(a.h) if e["kind"] == "tool_result"]
+        end, = seen
+        loaded, = [e for e in control.history(a.h, include_edits=True) if e["type"] == "tool"]
+        assert result["exit_code"] == 0 and loaded["ok"] and not end.get("interrupted")
+        assert end["edits"] == result["edits"] == loaded["edits"] and "+done" in end["edits"][0]["patch"]
+        assert end["result"].startswith("42\n[exit 0") and outputs(a.h)[0].startswith("42\n[exit 0")
+        assert [e["kind"] for e in export.journal(a.h)][-1] == "interrupt"
+    finally:
+        a.close_python()
+        srv.close()
 
 
 def test_stateless_does_not_claim_success_if_finalization_fails(live):
@@ -319,6 +489,8 @@ def test_cancel_during_policy_hook_keeps_existing_worker(live, reset):
     live.pre_bash_hook = lambda _: live.cancel()
     with pytest.raises(Cancelled):
         live.tool_python({"code": "x = 99", "reset": reset}, 2)
+    stopped = [e for e in export.journal(live.h) if e["kind"] == "tool_result" and e.get("interrupted")]
+    assert len(stopped) == 1 and not stopped[0].get("edits") and not stopped[0].get("reset")
     live.reset_cancel()
     live.pre_bash_hook = None
     assert live._python.proc is proc

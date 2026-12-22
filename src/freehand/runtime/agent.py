@@ -463,6 +463,8 @@ UNPAIRED = re.compile(r"`tool_use` ids were found without `tool_result` blocks|"
 
 def command_tail(result: dict[str, Any]) -> str:
     """The same exit and state-loss details in the live result and replayed history."""
+    if result.get("interrupted"):
+        return "[stopped]"
     rc = result.get("exit_code")
     persistent = _python_repl.lifetime(result.get("mode", "off")) == "stateful"
     if result.get("crashed"):
@@ -843,6 +845,7 @@ class Agent:
         self._cancel_lock = threading.Lock() # synchronizes cancel() with _proc / _abort registration
         self._proc: subprocess.Popen | None = None    # only while executing, so cancel() leaves idle Python alone
         self._python: _python_repl.Worker | None = None
+        self._interrupts = _python_repl.InterruptHold()
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
@@ -1845,7 +1848,7 @@ class Agent:
                     self.log(f"Python shutdown ended with status {worker.proc.returncode}; writes may be incomplete")
 
     def _run_python(self, args: dict[str, Any], outfile: Path, cwd: str, env: dict[str, str],
-                    timeout: int) -> _python_repl.Result:
+                    timeout: int, report: dict[str, Any]) -> _python_repl.Result:
         self._check_cancel()  # A slow policy hook can be cancelled without disturbing the live namespace.
         mode = self.cfg["python_repl"]
         persistent = _python_repl.lifetime(mode) == "stateful"
@@ -1867,13 +1870,11 @@ class Agent:
         try:
             try:
                 result = worker.execute(args["code"], outfile, timeout, final=not persistent,
-                                        ref=env["FREEHAND_TOOL_REF"])
+                                        ref=env["FREEHAND_TOOL_REF"], report=report)
             finally:
                 with self._cancel_lock:
                     self._proc = None
-                    interrupted = self._cancel.is_set()
-            if interrupted:
-                raise Cancelled()
+            self._check_cancel()
         except BaseException:
             self.close_python()
             raise
@@ -1925,10 +1926,33 @@ class Agent:
             return "unknown tool bash"
         return self._command("bash", args, k)
 
-    def tool_python(self, args: dict[str, Any], k: int) -> str:
+    def tool_python(self, args: dict[str, Any], k: int, report: dict[str, Any] | None = None) -> str:
         if _python_repl.lifetime(self.cfg["python_repl"]) == "off":
             return "unknown tool python"
-        return self._command("python", args, k)
+        if report is None:
+            try:
+                return self.tool_python(args, k, {})
+            finally:
+                self._interrupts.release()
+        started = now()
+        details: dict[str, Any] = {}
+        try:
+            result = self._command("python", args, k, details)
+        except (Cancelled, KeyboardInterrupt):
+            # Keep confirmed edits and visible output for the interfaces. Only interrupted() pairs the
+            # unfinished tool call in the model transcript, with its usual interruption notice.
+            self._interrupts.hold()  # another Ctrl+C must not separate the record from the display
+            text = ""
+            if "output" in details:  # no new log before the snapshot gate or the command policy hook
+                with contextlib.suppress(OSError):
+                    text, details["output_bytes"] = self._command_output(Path(details["output"]), "# python\n")
+            self.journal("tool_result", tool="python", interrupted=True, ok=False, duration_s=round(now() - started, 1),
+                         **details)
+            shown = (text.rstrip("\n") + "\n" if text else "") + "[stopped]"
+            self.observe("tool_end", name="python", args=args, result=shown, interrupted=True, **details)
+            raise
+        report.update({key: details[key] for key in ("edits", "edits_truncated") if key in details})
+        return result
 
     def _wait_for_snapshot(self) -> None:
         gate = self.tools_gate
@@ -1972,7 +1996,22 @@ class Agent:
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         return shown + "\n" + command_tail(details)
 
-    def _command(self, name: str, args: dict[str, Any], k: int) -> str:
+    @staticmethod
+    def _command_output(outfile: Path, prefix: str) -> tuple[str, int]:
+        size = outfile.stat().st_size
+        with open(outfile, "rb") as f:
+            if size <= 4_000_000:
+                raw = f.read(size)
+            else:
+                omitted = f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n"
+                raw = f.read(2_000_000) + omitted.encode()
+                f.seek(size - 2_000_000)
+                raw += f.read(2_000_000)
+        text = raw.decode("utf-8", errors="replace")
+        text = text[len(prefix):] if text.startswith(prefix) else text
+        return text, size
+
+    def _command(self, name: str, args: dict[str, Any], k: int, report: dict[str, Any] | None = None) -> str:
         self._wait_for_snapshot()
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
@@ -1998,6 +2037,8 @@ class Agent:
                 return f"{name}: blocked by hook: {blocked}"
         t1 = now()
         details: dict[str, Any] = {}
+        if report is None:
+            report = {}
         if name == "python":
             prefix = "# python\n"
             reset = bool(args.get("reset"))
@@ -2007,36 +2048,34 @@ class Agent:
                 notice = "[Python interpreter exited between calls; state discarded, starting fresh]\n"
             outfile.write_text(prefix + notice, encoding="utf-8")
             reused = self._python is not None and not reset
-            result = self._run_python(args, outfile, cwd, env, timeout)
+            report["output"] = str(outfile)
+            result = self._run_python(args, outfile, cwd, env, timeout, report)
             rc, killed = result.exit_code, result.timed_out
+            details.update(report)
             details.update(mode=self.cfg["python_repl"], tool_format=_providers.python_tool_format(self.cfg),
                            reset=reset, reused_worker=reused, crashed=result.crashed, peak_bytes=result.peak_bytes)
         else:
             prefix = f"$ {cmd}\n"
             rc, killed = self._run_bash(cmd, outfile, cwd, env, timeout)
-        self._check_cancel()                   # a cancelled command's output is not shown to the model
+            details["output"] = str(outfile)
         dur = now() - t1
+        self._check_cancel()  # A cancelled command's output is not shown to the model.
         self._post_hook(cmd, rc, dur)
-        size = outfile.stat().st_size
-        with open(outfile, "rb") as f:
-            if size <= 4_000_000:
-                raw = f.read(size)
-            else:
-                raw = f.read(2_000_000) + f"\n…[{size - 4_000_000} bytes omitted here; full output: {outfile}]…\n".encode()
-                f.seek(size - 2_000_000)
-                raw += f.read(2_000_000)
-        text = raw.decode("utf-8", errors="replace")
-        text = text[len(prefix):] if text.startswith(prefix) else text
-        counter = f"{name}_calls"
-        self.meta[counter] = self.meta.get(counter, 0) + 1
+        text, size = self._command_output(outfile, prefix)
         details.update(exit_code=rc, killed=killed, duration_s=round(dur, 1))
         if name == "python":
             details["output_bytes"] = size  # inherited descriptors may still append after this call returns
         if killed:
             details["timeout_s"] = timeout
-        self.journal("tool_result", tool=name, chars=len(text), output=str(outfile), **details)
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = command_tail(details)
+        if name == "python":
+            self._check_cancel()  # Stop may have arrived during a post hook or while reading the log.
+            # From here on the call has this one outcome. run_turn() lets go once the transcript and display have it.
+            self._interrupts.hold()
+        self.journal("tool_result", tool=name, chars=len(text), **details)
+        counter = f"{name}_calls"
+        self.meta[counter] = self.meta.get(counter, 0) + 1
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     @contextlib.contextmanager
@@ -2379,26 +2418,30 @@ class Agent:
                 shown_args = args if isinstance(args, dict) else {}
                 self.observe("tool_start", name=label, args=shown_args,
                              output=str(self.out_path(k)) if name in ("bash", "python") and not result else None)
-                if result is None:
-                    try:
-                        if name == "bash":
-                            result = self.tool_bash(args, k)
-                        elif name == "python":
-                            result = self.tool_python(args, k)
-                        elif name in _filetools.NAMES:
-                            result = self.tool_file(name, args, k)
-                        else:
-                            result = f"unknown tool {name}"
-                    except Cancelled:
-                        raise
-                    except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
-                        result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
-                        self.journal("tool_error", tool=name, error=result[:3000])
-                tagged = result
-                if name in enabled:
-                    tagged += f"\n[tool {self.tool_ref(k)}]"
-                self.items.append(self.provider.tool_result(call.get("call_id"), tagged, custom=custom))
-                self.observe("tool_end", name=label, args=shown_args, result=result)
+                report: dict[str, Any] = {}
+                try:
+                    if result is None:
+                        try:
+                            if name == "bash":
+                                result = self.tool_bash(args, k)
+                            elif name == "python":
+                                result = self.tool_python(args, k, report)
+                            elif name in _filetools.NAMES:
+                                result = self.tool_file(name, args, k)
+                            else:
+                                result = f"unknown tool {name}"
+                        except Cancelled:
+                            raise
+                        except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
+                            result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+                            self.journal("tool_error", tool=name, error=result[:3000])
+                    tagged = result
+                    if name in enabled:
+                        tagged += f"\n[tool {self.tool_ref(k)}]"
+                    self.items.append(self.provider.tool_result(call.get("call_id"), tagged, custom=custom))
+                    self.observe("tool_end", name=label, args=shown_args, result=result, **report)
+                finally:
+                    self._interrupts.release()
             self.load_transcript_if_edited(when="mid-turn")
             self.flush_notes()
             status = self.status_line()

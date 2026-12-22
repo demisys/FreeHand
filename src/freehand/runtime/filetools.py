@@ -3,17 +3,21 @@ from __future__ import annotations
 
 import codecs
 import difflib
+import hashlib
 import io
+import json
 import os
 import re
 import stat
+import sys
 import tempfile
+import threading
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Any, BinaryIO, Callable
+from typing import Any, BinaryIO, Callable, Iterator
 
 
 NAMES = ("write_file", "edit_file", "apply_patch")
@@ -144,20 +148,386 @@ class _File:
         assert self.after is not None
         return (codecs.BOM_UTF8 if self.bom else b"") + self.after.encode("utf-8")
 
-    def diff(self) -> str:
+    def diff(self, hunks: str) -> str:
         before = self.name if self.before is not None else "/dev/null"
         after = self.name if self.after is not None else "/dev/null"
         if self.move_to:
             after = self.move_to.name
-        old = _lines(self.before or "")
-        new = _lines(self.after or "")
-        lines = difflib.unified_diff(old, new, before, after, n=2)
-        text = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
-        if text:
-            return text.replace("\r\n", "\n").rstrip("\n")
+        if hunks:
+            return f"--- {before}\n+++ {after}\n{hunks}"
         if self.move_to:
             return f"Moved {before} to {after}"
         return f"{self.name}: {'created' if self.before is None else 'deleted'} empty file"
+
+
+def _hunks(before: str | None, after: str | None) -> str:
+    lines = difflib.unified_diff(_lines(before or ""), _lines(after or ""), n=2)
+    body = islice(lines, 2, None)
+    text = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in body)
+    return text.replace("\r\n", "\n").rstrip("\n")
+
+
+_PRIVATE_NAMES = {
+    "auth.json", "credentials", "credentials.json", "application_default_credentials.json", "secrets.json",
+    ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".envrc", "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa",
+    "kubeconfig", ".kubeconfig", ".dockercfg", ".pgpass", ".htpasswd", "secrets.yaml", "secrets.yml",
+    "secrets.toml", "credentials.toml", "credentials.tfrc.json", "_netrc", ".vault-token", ".my.cnf",
+}
+_MAX_HUNK_CHARS = 96_000
+_MAX_PATHS = 128
+_MAX_BASELINES = 1024
+
+
+def _private_path(path: Path) -> bool:
+    name = path.name.casefold()
+    return (name in _PRIVATE_NAMES or name == ".env" or name.startswith(".env.")
+            or name.endswith((".env", ".pem", ".key", ".p12", ".pfx"))
+            or name == "hosts.yml" and path.parent.name.casefold() in ("gh", "github cli")  # GitHub's CLI
+            or any(part.casefold() in (".ssh", ".aws", ".gnupg", ".docker", ".kube") for part in path.parts))
+
+
+def _fingerprint(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8")).digest()
+
+
+def _identity(info: os.stat_result) -> tuple[int, int, int]:
+    return info.st_dev, info.st_ino, info.st_mtime_ns
+
+
+@dataclass
+class _Edit:
+    source: str
+    # Once out of snapshot space, keep only fingerprints to detect reverts.
+    before: str | bytes | None
+    moved_text: str | bytes | None
+    private: bool
+    entry: dict[str, Any] | None
+    header_bytes: int
+    body_bytes: int
+
+
+class _CellEdits:
+    def __init__(self, notify: Callable[[dict[str, Any]], None] | None):
+        self.notify = notify
+        self.owner = os.getpid()
+        self.lock = threading.RLock()
+        self.pending: list[_Publication] = []
+        self.visible: dict[str, dict[str, Any]] = {}
+        self.truncated = self.omitted = False
+        self.files: dict[str, _Edit] = {}
+        self.snapshot_bytes = 1_000_000
+        self.header_bytes = self.body_bytes = 512_000
+        # Files with private content, by identity: a path can change hands before its writer reports it.
+        self.private_files: set[tuple[int, int, int]] | None = set()
+
+    def _register(self, publication: _Publication) -> None:
+        f, staged = publication.file, publication.staged
+        paths = (f.path, (f.move_to or f).path, publication.source, publication.target)
+        prior = self.files.get(str(publication.source))
+        known = self.private_files
+        publication.private = (known is None or any(map(_private_path, paths)) or bool(prior and prior.private)
+                               or bool(f.info and _identity(f.info) in known))
+        self.pending.append(publication)
+        if known is None:
+            return
+        for info in (f.info, staged) if publication.private else ():
+            if info:
+                known.add(_identity(info))
+        if staged and not publication.private:
+            known.discard(_identity(staged))  # a reused inode
+        if len(known) > 2 * _MAX_BASELINES:
+            self.private_files = None  # can no longer tell; withhold everything from here on
+
+    def _snapshot(self, text: str | bytes | None, private: bool) -> str | bytes | None:
+        if not isinstance(text, str):
+            return text
+        size = sys.getsizeof(text, len(text) * 4)
+        if private or size > self.snapshot_bytes:
+            return _fingerprint(text)
+        self.snapshot_bytes -= size
+        return text
+
+    def _pop(self, path: str) -> _Edit | None:
+        edit = self.files.pop(path, None)
+        if edit:
+            self.header_bytes += edit.header_bytes
+            self.body_bytes += edit.body_bytes
+            for text in (edit.before, edit.moved_text):
+                if isinstance(text, str):
+                    self.snapshot_bytes += sys.getsizeof(text, len(text) * 4)
+        return edit
+
+    def _notify(self) -> None:
+        # Only the first 128 net edits are visible. A revert can promote an edit that didn't fit earlier.
+        entries = ((key, edit.entry) for key, edit in self.files.items() if edit.entry is not None)
+        previous, truncated = self.visible, self.truncated
+        self.visible = dict(islice(entries, _MAX_PATHS))
+        self.truncated = self.omitted or len(self.files) > len(self.visible)
+        if self.notify:
+            removed = [key for key in previous if key not in self.visible]
+            edits = [entry for key, entry in self.visible.items() if previous.get(key) is not entry]
+            if removed or edits or self.truncated != truncated:
+                self.notify({"removed": removed, "edits": edits, "edits_truncated": self.truncated})
+
+    def publish(self, source: str, path: str, before: str | None, after: str | None, body: str | None,
+                private: bool) -> None:
+        move = source != path
+        creating = move or before is None
+        # A rename has two known paths, even after we stop taking new baselines.
+        dest = None
+        if creating:
+            dest = next((key for key, edit in self.files.items() if edit.source == path and key != path), None)
+        if self.omitted and ((path not in self.files and not dest) or (move and source not in self.files)):
+            # An untracked file might have been created in this cell. Don't invent a deletion for it.
+            if move:
+                self._pop(path)
+                self._pop(source)
+                if dest:
+                    self._pop(dest)
+            return
+        if creating and path in self.files and self.files[path].source != path:
+            # E.g. A -> B, raw unlink(B), C -> B: A is gone, but the new B came from C.
+            self._record(path, path, None, None, None, False)
+        moved = None
+        if dest and dest != source:
+            # Recreating a move's source makes its former destination a separate addition.
+            moved = self._pop(dest)
+            if moved:
+                self._store(dest, dest, None, moved.moved_text, None, moved.private)
+        if moved or (move and path in self.files):
+            # A move onto a previously deleted path replaces that file.
+            if move:
+                self._record(source, source, before, None, None, private)
+            self._record(path, path, moved.before if moved else None, after, None,
+                         private or bool(moved and moved.private))
+        else:
+            self._record(source, path, before, after, body, private)
+
+    def _record(self, path: str, destination: str, before: str | bytes | None, after: str | None,
+                body: str | None, private: bool) -> None:
+        previous = self._pop(path)
+        original = previous.before if previous else before
+        source = previous.source if previous else path
+        if original is None:
+            source = destination
+        if after is None:
+            destination = source
+        latest = _fingerprint(after) if after is not None and isinstance(original, bytes) else after
+        reverted = source == destination and original == latest
+        if not reverted:
+            if previous:
+                private |= previous.private
+                body = None
+            self._store(source, destination, original, after, body, private)
+
+    def _store(self, source: str, path: str, before: str | bytes | None, after: str | bytes | None,
+               body: str | None, private: bool) -> None:
+        # A non-UTF-8 source is safe to describe in a header; never send a lossy destination as a real path.
+        old = json.dumps("a/" + source.encode("utf-8", "backslashreplace").decode("utf-8"), ensure_ascii=False)
+        new = json.dumps("b/" + path, ensure_ascii=False)
+        rename = f"diff --git {old} {new}\n" if source != path else ""
+        headers = (f"{rename}--- {old if before is not None else '/dev/null'}\n"
+                   f"+++ {new if after is not None else '/dev/null'}\n")
+        entry: dict[str, Any] = {"path": path, "patch": headers}
+        header_bytes = len(json.dumps(entry))
+        if header_bytes > self.header_bytes or len(self.files) >= _MAX_BASELINES:
+            self.omitted = True
+            return
+        self.header_bytes -= header_bytes
+        if isinstance(before, bytes) or isinstance(after, bytes):
+            body = None
+        elif body is None and self.body_bytes and abs(len(before or "") - len(after or "")) <= _MAX_HUNK_CHARS:
+            body = _hunks(before, after)
+        # Never persist partial hunks or anything from a credential file, including removed lines.
+        size = 0
+        if private:
+            entry.update(hidden=True, truncated=True)
+            if body is not None:
+                entry.update(added=body.count("\n+"), removed=body.count("\n-"))
+            elif before is None or after is None:
+                # A net creation/deletion can be counted even when a hunk would exceed the budget.
+                content = before if after is None else after
+                if isinstance(content, str):
+                    count = content.count("\n") + int(bool(content) and not content.endswith("\n"))
+                    entry.update(added=count if after else 0, removed=count if before else 0)
+        elif body != "":
+            if body and len(body) <= _MAX_HUNK_CHARS:
+                size = len(json.dumps(body)) - 2
+            if body and 0 < size <= self.body_bytes:
+                entry["patch"] += body
+                self.body_bytes -= size
+            else:
+                size = 0
+                entry["truncated"] = True
+        original = self._snapshot(before, private)
+        moved_text = self._snapshot(after, private) if rename else None
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            # Keep the baseline in case a later helper reverts or moves it to an encodable path.
+            entry = None
+        self.files[path] = _Edit(source, original, moved_text, private, entry, header_bytes, size)
+
+
+# The workspace interpreter runs one cell at a time, including calls on reused threads and asyncio contexts.
+_cell: _CellEdits | None = None
+
+
+@dataclass(eq=False)
+class _Publication:
+    file: _File
+    source: Path
+    target: Path
+    staged: os.stat_result | None
+    body: str
+    private: bool = False
+    unlinking: bool = False
+    copied: bool = False
+    finishing: bool = False
+    # What other helpers have since reported at our source: the file, and its text if there is one.
+    replacement: os.stat_result | None = None
+    latest: tuple[str | None] | None = None
+
+    def produced(self, f: _File) -> bool:
+        return bool(self.staged and f.info and _identity(f.info) == _identity(self.staged))
+
+    def observed_by(self, f: _File) -> bool:
+        return not self.copied and self.produced(f)
+
+    def follows(self, other: _Publication, pending: list[_Publication]) -> bool:
+        """Whether this started from the other's result, possibly through more unreported changes."""
+        f = self.file
+        for _ in range(len(pending) + 1):
+            if other.produced(f):
+                return True
+            producer = next((p for p in pending if p.produced(f)), None)
+            if producer is None:
+                break
+            f = producer.file
+        return False
+
+    def finish(self, cell: _CellEdits, *, copy_only: bool = False, delete_only: bool = False,
+               inferred: bool = False) -> None:
+        if copy_only or inferred:
+            # Seeing the destination proves only the link. The source unlink can still succeed or fail.
+            # Finding the source gone doesn't prove who removed it: ours can still remove its successor.
+            self.copied = True
+        self.finishing = True
+        f = self.file
+        source = self.target if copy_only else self.source
+        target = self.source if delete_only else self.target
+        before = None if copy_only else f.before
+        after = None if delete_only else f.after
+        body = None if copy_only or delete_only or f.bom else self.body
+        if f.bom:
+            # Reads strip the signature; writes to an absent path include it in the supplied text.
+            before = "\ufeff" + before if before is not None else None
+            after = "\ufeff" + after if after is not None else None
+        # A later writer can read our inode (or recreate an unlinked path) before the syscall returns.
+        # Fold those predecessors first, but never infer an unlink from a move still waiting to link,
+        # or from one that is about to remove what we published.
+        behind = self.latest is None
+        for earlier in cell.pending.copy():
+            if earlier.finishing or earlier not in cell.pending:
+                continue
+            if behind and earlier.observed_by(f):
+                earlier.finish(cell, copy_only=bool(earlier.file.move_to))
+            elif (earlier.unlinking and earlier.source == target
+                  and (copy_only or f.before is None or source != target)
+                  and not earlier.follows(self, cell.pending)):
+                earlier.finish(cell, delete_only=earlier.copied, inferred=True)
+        if self.latest and not copy_only:
+            # We passed the check before another change landed, e.g. a replace after a deletion.
+            before, body = self.latest[0], None
+        self.finishing = False
+        if not (copy_only or inferred):
+            cell.pending.remove(self)
+        prior = cell.files.get(str(self.source))
+        if before is not None or after is not None:
+            private = self.private or bool(prior and prior.private)
+            cell.publish(str(source), str(target), before, after, body, private)
+        for other in cell.pending:
+            if other is self:
+                continue
+            if other.source == target:
+                other.replacement, other.latest = self.staged if after is not None else None, (after,)
+            elif other.source == source:
+                other.replacement, other.latest = None, (None,)
+
+    def complete(self, cell: _CellEdits, success: bool) -> None:
+        while True:
+            # Never hold the reporting lock across a filesystem hook. If another publication won
+            # while we checked the staged inode, sample again rather than reverse the two writes.
+            version = cell.visible
+            linked = self.staged and not self.copied and self.still_linked(success)
+            removed = self.unlinking and (success or not self.source.exists()) and not self.replaced()
+            with cell.lock:
+                if self not in cell.pending:
+                    return
+                if cell is not _cell:
+                    cell.pending.remove(self)
+                    return
+                if version is not cell.visible:
+                    continue
+                # Two replaces can pass preflight against the same original. A superseded inode only
+                # matters if a pending successor read it, and doesn't know a newer state of the path.
+                linked = linked or any(p.latest is None and self.observed_by(p.file) for p in cell.pending)
+                if linked or removed:
+                    self.finish(cell, copy_only=bool(self.file.move_to and not removed),
+                                delete_only=bool(self.file.move_to and not linked))
+                if self in cell.pending:
+                    cell.pending.remove(self)
+                cell._notify()
+                return
+
+    def replaced(self) -> bool:
+        # A replace that checked the path before our unlink can still land after it.
+        try:
+            return bool(self.replacement and os.path.samestat(self.source.lstat(), self.replacement))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
+    def still_linked(self, success: bool) -> bool:
+        try:
+            return (os.path.samestat(self.target.lstat(), self.staged)
+                    and (success or self.target.read_bytes() == self.file.encode()))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
+
+@contextmanager
+def _publishing(f: _File, staged: Path | None, body: str) -> Iterator[_Publication | None]:
+    cell = _cell
+    if cell is None or cell.owner != os.getpid():
+        yield None
+        return
+    source = f.path.resolve()
+    target = f.move_to.path.resolve() if f.move_to else source
+    publication = _Publication(f, source, target, staged.stat() if staged else None, body)
+    with cell.lock:
+        cell._register(publication)
+    success = False
+    try:
+        yield publication
+        success = True
+    finally:
+        if cell.owner == os.getpid():
+            publication.complete(cell, success)
+
+
+@contextmanager
+def collect_edits(notify: Callable[[dict[str, Any]], None] | None = None) -> Iterator[list[dict[str, Any]]]:
+    global _cell
+    cell = _CellEdits(notify)
+    result: list[dict[str, Any]] = []
+    _cell = cell
+    try:
+        yield result
+    finally:
+        if os.getpid() == cell.owner:
+            with cell.lock:
+                _cell = None
+                result.extend(cell.visible.values())
 
 
 def _noop() -> None:
@@ -171,7 +541,9 @@ def _commit(files: list[_File], check_cancel: Callable[[], None]) -> Changes:
         touched.append(f)
         if f.move_to:
             touched.append(f.move_to)
-    result = Changes(tuple(f.name for f in touched), "\n".join(f.diff() for f in changed) or "No changes")
+    hunks = [_hunks(f.before, f.after) for f in changed]
+    text = "\n".join(f.diff(body) for f, body in zip(changed, hunks))
+    result = Changes(tuple(f.name for f in touched), text or "No changes")
     # Publication is atomic per path. Cancellation or a conflict can leave earlier changes in place.
     with ExitStack() as cleanup:
         staged = {}
@@ -192,22 +564,26 @@ def _commit(files: list[_File], check_cancel: Callable[[], None]) -> Changes:
         for f in touched:
             check_cancel()
             f.check_unchanged()
-        for f in changed:
-            if f.move_to or f.before is None:
-                # The destination must still be absent at the instant the file becomes visible.
+        for f, body in zip(changed, hunks):
+            with _publishing(f, staged.get(f.path), body) as publication:
+                if f.move_to or f.before is None:
+                    # The destination must still be absent at the instant the file becomes visible.
+                    check_cancel()
+                    os.link(staged[f.path], (f.move_to or f).path)
+                    if not f.move_to:
+                        continue
+                # Other paths may have been published since preflight, including this move's destination.
+                f.check_unchanged()
                 check_cancel()
-                os.link(staged[f.path], (f.move_to or f).path)
-                if not f.move_to:
-                    continue
-                if not os.path.samestat(staged[f.path].stat(), f.move_to.path.lstat()):
+                if f.move_to and (not os.path.samestat(staged[f.path].stat(), f.move_to.path.lstat())
+                                  or staged[f.path].read_bytes() != f.encode()):
                     raise ValueError(f"{f.move_to.name}: destination changed during move")
-            # Other paths may have been published since preflight, including this move's destination.
-            f.check_unchanged()
-            check_cancel()
-            if f.move_to or f.after is None:
-                f.path.unlink()
-            else:
-                os.replace(staged[f.path], f.path)
+                if f.move_to or f.after is None:
+                    if publication:
+                        publication.unlinking = True
+                    f.path.unlink()
+                else:
+                    os.replace(staged[f.path], f.path)
     return result
 
 

@@ -1,6 +1,8 @@
 """Real interpreter processes, no model needed."""
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -20,6 +22,27 @@ def worker(tmp_path):
     finally:
         worker.close()
     assert worker.proc.poll() is not None
+
+
+def test_worker_replies_in_released_format_to_unversioned_parent(tmp_path):
+    # An already-running agent launches the current on-disk script when it needs a new interpreter.
+    parent, child = socket.socketpair()
+    with parent, child:
+        proc = subprocess.Popen([sys.executable, "-u", python_repl.__file__, str(child.fileno()), "1", "-1"],
+                                cwd=tmp_path, pass_fds=(child.fileno(),))
+        child.close()
+        parent.settimeout(5)
+        try:
+            with parent.makefile("rb") as replies:
+                for code in ("x = 42\n_ = write_file('created', 'hello')", "print(x)"):
+                    request = [code, str(tmp_path / "out"), False, "", python_repl._cell_clock() + 5]
+                    parent.sendall(json.dumps(request).encode() + b"\n")
+                    rc, peak = map(int, replies.readline(128).split())
+                    assert rc == 0 and peak > 0
+            assert (tmp_path / "out").read_text() == "42\n"
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_namespace_environment_and_last_expression(worker, tmp_path):
@@ -85,6 +108,256 @@ def test_file_helpers_load_before_workspace_modules(tmp_path, explicit_path):
         result = worker.execute(code, out, 5)
         assert not (tmp_path / "shadowed").exists()
         assert result.exit_code == 0 and "+42" in out.read_text()
+    finally:
+        worker.close()
+
+
+def test_helper_edits_follow_the_cell_not_the_thread_context(tmp_path):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    out = tmp_path / "out"
+    try:
+        setup = """import contextvars, concurrent.futures
+ctx = contextvars.copy_context()
+pool = concurrent.futures.ThreadPoolExecutor(1)
+_ = pool.submit(write_file, 'file', 'first').result()"""
+        first = worker.execute(setup, out, 5)
+        second = worker.execute("_ = ctx.run(write_file, 'file', 'second')", out, 5)
+        assert (tmp_path / "file").read_text() == "second"
+        assert first.edits[0]["patch"].startswith("--- /dev/null\n")
+        assert "-first\n" in second.edits[0]["patch"] and "+second\n" in second.edits[0]["patch"]
+        assert not worker.execute("pool.shutdown()", out, 5).edits
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_timeout_keeps_published_helper_edits(tmp_path, final):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    code = """import atexit, time
+_ = write_file("landed", "one")
+_ = edit_file("landed", "one", "two")
+_ = write_file("scratch", "temp")
+_ = apply_patch("*** Begin Patch\\n*** Delete File: scratch\\n*** End Patch")
+"""
+    code += "_ = atexit.register(time.sleep, 30)" if final else "time.sleep(30)"
+    try:
+        result = worker.execute(code, tmp_path / "out", 1, final=final)
+        assert result.timed_out and (result.peak_bytes > 0) == final
+        assert (tmp_path / "landed").read_text() == "two" and not (tmp_path / "scratch").exists()
+        landed, = result.edits
+        assert landed["path"] == str(tmp_path / "landed")
+        assert "+two\n" in landed["patch"] and "one" not in landed["patch"]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_stateless_edits_include_shutdown_threads_and_exit_handlers(tmp_path, timeout):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    code = """import atexit, threading, time
+_ = write_file("file", "one")
+if TIMEOUT:
+    _ = atexit.register(time.sleep, 30)
+@atexit.register
+def finish():
+    write_file("extra", "three")
+def later():
+    threading.main_thread().join()
+    write_file("file", "two")
+threading.Thread(target=later).start()""".replace("TIMEOUT", str(timeout))
+    try:
+        result = worker.execute(code, tmp_path / "out", 1 if timeout else 5, final=True)
+        assert result.timed_out == timeout and not result.crashed and result.peak_bytes > 0
+        assert (tmp_path / "file").read_text() == "two" and (tmp_path / "extra").read_text() == "three"
+        file, extra = result.edits
+        assert "+two\n" in file["patch"] and "one" not in file["patch"]
+        assert extra["path"] == str(tmp_path / "extra") and "+three\n" in extra["patch"]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_delayed_parent_drains_available_replies_at_deadline(tmp_path, monkeypatch, finished):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    out = tmp_path / "out"
+    clock = python_repl._cell_clock
+    calls = 0
+
+    def delayed():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            # Suspend the reader until both writes and (for a finished cell) its reply are queued.
+            deadline = time.monotonic() + 3
+            while True:
+                frames = worker.channel.recv(8192, socket.MSG_PEEK).splitlines()
+                if len(frames) >= (3 if finished else 2):
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+        return clock() + (10 if calls >= 2 else 0)
+
+    try:
+        assert worker.execute("import time", out, 5).exit_code == 0
+        code = "_ = write_file('first', 'a')\n_ = write_file('second', 'b')"
+        monkeypatch.setattr(python_repl, "_cell_clock", delayed)
+        result = worker.execute(code if finished else code + "\ntime.sleep(30)", out, 5)
+        assert result.timed_out != finished and not result.crashed
+        assert [Path(e["path"]).name for e in result.edits] == ["first", "second"]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("final, late", [(False, "body"), (True, "body"), (True, "atexit"), (True, "_exit"),
+                                         (True, None)])
+def test_deadline_depends_on_when_the_worker_finished_not_when_the_parent_reads(tmp_path, monkeypatch, final, late):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    out = tmp_path / "out"
+    clock = python_repl._cell_clock
+    calls = 0
+
+    def delayed():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if final:
+                worker.proc.wait(timeout=5)
+            else:
+                until = time.monotonic() + 5
+                worker.channel.settimeout(5)
+                while b"\x1e[" not in worker.channel.recv(8192, socket.MSG_PEEK):
+                    assert time.monotonic() < until
+                    time.sleep(.01)
+        return clock() + (10 if calls >= 2 else 0)
+
+    try:
+        assert worker.execute("import atexit, time", out, 5).exit_code == 0
+        monkeypatch.setattr(python_repl, "_cell_clock", delayed)
+        code = "time.sleep(.3)\n_ = write_file('landed', 'done')"
+        if late == "atexit":
+            code = "_ = atexit.register(write_file, 'landed', 'done')\n_ = atexit.register(time.sleep, .3)"
+        elif late == "_exit":  # skips the handler that reports when the process ended
+            code = ("import os\n_ = write_file('landed', 'done')\n"
+                    "_ = atexit.register(os._exit, 0)\n_ = atexit.register(time.sleep, .3)")
+        result = worker.execute(code, out, .15 if late else 5, final=final)
+        assert result.timed_out == bool(late) and not result.crashed
+        assert (result.exit_code == 0) == (not late) and worker.proc.poll() is not None
+        assert [e["path"] for e in result.edits] == [str(tmp_path / "landed")]
+    finally:
+        worker.close()
+
+
+def test_an_exit_handler_can_end_a_stateless_cell_in_time(tmp_path):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    result = worker.execute("import atexit, os\n_ = atexit.register(os._exit, 0)", tmp_path / "out", 5, final=True)
+    assert result.exit_code == 0 and not result.timed_out and not result.crashed
+
+
+def test_stateless_completion_does_not_wait_for_inherited_descriptor(tmp_path):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    code = """import os, stat, time
+for fd in range(3, 256):
+    try:
+        if stat.S_ISSOCK(os.fstat(fd).st_mode):
+            duplicate = os.dup(fd)
+            break
+    except OSError:
+        pass
+assert duplicate
+if not os.fork():
+    write_file('child', 'outside cell')
+    time.sleep(30)
+else:
+    write_file('parent', 'done')"""
+    try:
+        result = worker.execute(code, tmp_path / "out", 3, final=True)
+        assert not result.timed_out and result.exit_code == 0
+        assert [Path(e["path"]).name for e in result.edits] == ["parent"]
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("count, incomplete", [(150, False), (1050, True)])
+def test_promote_later_edits_without_inventing_removals_at_either_limit(tmp_path, count, incomplete):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    code = """for i in range(128):
+    write_file(str(i), "temp")
+_ = write_file("keep", "permanent")
+for i in range(128, COUNT):
+    write_file(str(i), "temp")
+for i in range(COUNT):
+    apply_patch(f"*** Begin Patch\\n*** Delete File: {i}\\n*** End Patch")""".replace("COUNT", str(count))
+    try:
+        result = worker.execute(code, tmp_path / "out", 10)
+        assert result.exit_code == 0 and result.edits_truncated == incomplete
+        kept, = result.edits
+        assert kept["path"] == str(tmp_path / "keep") and "+permanent" in kept["patch"]
+    finally:
+        worker.close()
+
+
+def test_continuous_edits_cannot_extend_deadline(tmp_path):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    code = """import time
+end = time.monotonic() + 6
+while time.monotonic() < end:
+    write_file('counter', str(time.monotonic()))"""
+    try:
+        start = time.monotonic()
+        result = worker.execute(code, tmp_path / "out", 1)
+        assert result.timed_out and len(result.edits) == 1 and time.monotonic() - start < 4
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("revert", [False, True])
+def test_signal_interrupting_edit_frame_does_not_corrupt_next_reply(tmp_path, revert):
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    code = """import socket, signal
+send = socket.socket.sendall
+def send_half(sock, data, *args):
+    socket.socket.sendall = send
+    send(sock, data[:len(data)//2], *args)
+    signal.raise_signal(signal.SIGALRM)
+def alarm(*args):
+    raise TimeoutError("alarm")
+_ = signal.signal(signal.SIGALRM, alarm)
+socket.socket.sendall = send_half
+try:
+    _ = write_file("first", "some text")
+except TimeoutError:
+    print("caught")
+if REVERT:
+    _ = apply_patch("*** Begin Patch\\n*** Delete File: first\\n*** End Patch")
+_ = write_file("second", "more text")""".replace("REVERT", str(revert))
+    try:
+        out = tmp_path / "out"
+        result = worker.execute(code, out, 5)
+        assert out.read_text() == "caught\n" and result.exit_code == 0 and not result.crashed
+        assert len(result.edits) == (1 if revert else 2)
+        assert "+more text\n" in result.edits[-1]["patch"]
+        assert worker.execute("print('ok')", out, 5).exit_code == 0
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_batch_edits_do_not_retain_each_file_in_memory(tmp_path, existing):
+    if existing:
+        for i in range(16):
+            (tmp_path / str(i)).write_text("z" * 1_000_000)
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    out = tmp_path / "out"
+    try:
+        code = """import tracemalloc
+tracemalloc.start()
+for i in range(16):
+    write_file(str(i), str(i % 10) * 1_000_000)
+print(tracemalloc.get_traced_memory()[0])"""
+        result = worker.execute(code, out, 15)
+        assert result.exit_code == 0 and len(result.edits) == 16
+        assert all(e["truncated"] and "@@" not in e["patch"] for e in result.edits)
+        assert int(out.read_text()) < 8_000_000
     finally:
         worker.close()
 

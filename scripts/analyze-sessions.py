@@ -171,6 +171,8 @@ def steps(directory: Path):
                 tool = event.get("tool")
                 raw = pending.get("args") if pending and pending.get("tool") == tool else None
                 pending = None
+                if event.get("interrupted"):
+                    continue
                 args = export._args(raw) if isinstance(raw, str) else {}
                 if tool == "python":
                     activity.cell(args.get("code"), event, counts)

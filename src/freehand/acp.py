@@ -112,6 +112,44 @@ COMPACTION_DIAGNOSTICS = {ui.compaction_note({"error": reason}) for reason in (
 )}
 
 
+def edit_content(edits: list[dict]) -> list[dict]:
+    blocks = []
+    for edit in edits:
+        if not isinstance(edit, dict):
+            continue
+        path, patch = edit.get("path"), edit.get("patch")
+        if not isinstance(path, str) or not isinstance(patch, str):
+            continue
+        if edit.get("hidden") or edit.get("truncated"):
+            # Only the headers and counts: an entry in an older journal can also have a part of the body.
+            headers = re.match(r"(?:diff --git .*\n)?--- .*\n\+\+\+ .*(?:\n|$)", patch)
+            edit = {"path": path, "patch": headers[0] if headers else "", "truncated": True,
+                    **({"hidden": True} if edit.get("hidden") else {}),
+                    **{k: edit[k] for k in ("added", "removed") if type(edit.get(k)) is int and edit[k] >= 0}}
+            # Equal sides prevent clients without metadata support from inferring a deletion.
+            placeholder = "[Diff hidden]" if edit.get("hidden") else "[Diff truncated]"
+            blocks.append({"type": "diff", "path": path, "oldText": placeholder, "newText": placeholder,
+                           "_meta": {"freehand/patch": edit}})
+            continue
+        # Other clients can compare the excerpts; the patch preserves exact file ranges, moves and deletions.
+        old, new = [], []
+        sides: list[list[str]] = []
+        for line in patch.partition("\n@@")[2].split("\n")[1:]:
+            if line.startswith("@@"):
+                old.append("…\n")
+                new.append("…\n")
+            elif line.startswith("\\") and sides:
+                for side in sides:
+                    side[-1] = side[-1].removesuffix("\n")
+            elif line:
+                sides = [old, new] if line[0] == " " else [old] if line[0] == "-" else [new]
+                for side in sides:
+                    side.append(line[1:] + "\n")
+        blocks.append({"type": "diff", "path": path, "oldText": None if patch.startswith("--- /dev/null\n")
+                       else "".join(old), "newText": "".join(new), "_meta": {"freehand/patch": edit}})
+    return blocks
+
+
 class Conversation:
     def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
         self.ctl, self.broker, self.write = ctl, broker, write
@@ -216,10 +254,26 @@ class Conversation:
                     kind="execute" if name in ("bash", "python") else "other",
                     status="in_progress", rawInput=args)
 
-    def tool_update(self, text: str, status: str) -> None:
+    def tool_update(self, text: str, status: str, event: dict[str, Any] | None = None) -> None:
         if self.tool:
-            self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status,
-                        content=[{"type": "content", "content": {"type": "text", "text": text}}])
+            blocks = [{"type": "content", "content": {"type": "text", "text": text}}]
+            meta = {}
+            if event:
+                if isinstance(event.get("edits"), list):
+                    blocks.extend(edit_content(event["edits"]))
+                if event.get("interrupted"):
+                    meta["freehand/interrupted"] = True
+                if event.get("edits_truncated"):
+                    meta["freehand/editsTruncated"] = True
+            self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status, content=blocks,
+                        **({"_meta": meta} if meta else {}))
+
+    def end_tool(self, event: dict[str, Any]) -> None:
+        text = event.get("output", "")
+        if event.get("interrupted") and not text:
+            text = self.output
+        self.tool_update(text, "completed" if event.get("ok") else "failed", event)
+        self.tool = None
 
     def event(self, event: dict[str, Any]) -> None:
         with self.lock:
@@ -265,8 +319,7 @@ class Conversation:
                 self.output = (self.output + event.get("delta", ""))[:control.OUTPUT_MAX]
                 self.tool_update(self.output, "in_progress")
             elif kind == "tool_end":
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
-                self.tool = None
+                self.end_tool(event)
             elif kind == "turn_end":
                 self.status = event["status"]
                 # Only the ACP client may start the next prompt with unread input, not Controller.work.
@@ -357,7 +410,7 @@ class Conversation:
             self.cancel_done.set()
 
     def replay(self) -> None:
-        for event in control.history(self.ctl.dir):
+        for event in control.history(self.ctl.dir, include_edits=True):
             kind = event["type"]
             if kind in ("user", "assistant", "thought"):
                 self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",
@@ -368,8 +421,7 @@ class Conversation:
                                                                             "data": base64.b64encode(data).decode()})
             elif kind == "tool":
                 self.start_tool(event)
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
-                self.tool = None
+                self.end_tool(event)
 
     def close(self) -> None:
         self.cancel()
@@ -513,7 +565,7 @@ class Server:
             directory = session.create(cwd, interactive=True, overrides=self.overrides, orca=self.is_orca)
         broker = acp_mcp.Broker(directory, specs)
         try:
-            ctl = control.Controller(directory, cwd, persist_user_defaults=False)
+            ctl = control.Controller(directory, cwd, persist_user_defaults=False, include_edits=True)
             if ctl.locked_elsewhere():
                 ctl.closed = True
                 raise RpcError(SESSION_IN_USE, "Session is running in another Freehand process.")

@@ -1160,12 +1160,20 @@ class Renderer:
         commands = [c["command"] for c in g.calls if c["name"] == "bash"]
         running = bool(g.calls) and g.calls[-1]["result"] is None
         line = summary_text(commands, active=running, python_cells=len(g.calls) - len(commands))
-        failed = [c for c in g.calls if c["result"] not in (None, STOPPED) and not bash_parts(c["result"])[1]]
+        failed = []
+        stopped = False
+        for call in g.calls:
+            if call["result"] is not None:
+                _, ok, status = bash_parts(call["result"])
+                if status == "stopped":
+                    stopped = True
+                elif not ok:
+                    failed.append(call)
         if not running:
             line.stylize("dim")
         if failed:
             line.append(f" · {len(failed)} failed", style="err")
-        if any(c["result"] == STOPPED for c in g.calls):
+        if stopped:
             line.append(" · stopped", style="dim")
         t = gutter(self.c, Text(BRANCH, style="rule"), line, Text(PIPE + "  ", style="rule"))
         for c in failed[:FAILED_SHOWN]:

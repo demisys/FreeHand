@@ -163,6 +163,30 @@ After a successful `/compact` or rolling compaction, `kind` is `compaction`; a t
 context is `transcript_edit`. For both, `used` is the post-edit estimate. `tokensBefore` replaces the request and
 cache fields. Summary calls, failed compactions and `session/load` replay do not generate usage updates.
 
+### Files changed by Python cells (Freehand extension)
+
+The final `tool_call_update` of a [Python tool](config.md#experimental-python-tool) call can include standard `diff`
+blocks alongside the tool output. Each block reports a net change made by `write_file`, `edit_file` or `apply_patch`.
+Confirmed writes can be reported even after an error, timeout or Stop. A file restored to its original contents
+is left out. Writes through `open()` or a subprocess are not tracked. `session/load` replays the same blocks.
+
+`oldText` and `newText` are excerpts: the changed lines with two lines of context. The block's `_meta["freehand/patch"]`
+has the `path` and the same excerpts as a unified `patch` with line numbers. Follow the line counts in each `@@` header
+when parsing; changed lines can themselves look like file headers. If `truncated` is true, the patch has only file
+headers and the excerpts show identical placeholders:
+
+- `[Diff hidden]`: `hidden` is true. The path is a known credential file or folder, such as `.env`, `auth.json`, `*.pem`
+  or `.ssh`, or the file was moved from or to one. `added` and `removed` give line counts when known.
+- `[Diff truncated]`: the preview exceeded the size or snapshot budget.
+
+Only the path is checked, never the content: a credential in any other file is shown like the rest of the diff. Hiding
+applies to the edit report, not to the Python source or any output the cell explicitly displays.
+
+The update's own `_meta` can include:
+
+- `"freehand/interrupted": true`: the person stopped the cell, with or without edits. The status is `failed`.
+- `"freehand/editsTruncated": true`: other files changed too, or may have. At most 128 are listed per cell.
+
 ### Command sources (Freehand extension)
 
 Each `AvailableCommand` in `available_commands_update` includes `_meta["freehand/command"]`. Clients can ignore

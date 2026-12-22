@@ -57,6 +57,13 @@ def test_score_requires_distinct_reproducers_for_the_reported_lines():
     assert not bench.score(json.dumps([*FINDINGS, key]))["passed"]
 
 
+def test_interrupted_python_has_no_exit_to_count():
+    events = [{"kind": "tool_call", "tool": "python", "args": '{"code":"pass"}'},
+              {"kind": "tool_result", "tool": "python", "interrupted": True}]
+    stats = bench.python_stats(events)
+    assert stats["python_cells"] == 1 and stats["nonzero_exits"] == stats["tool_errors"] == 0
+
+
 def test_raw_python_syntax_failures_are_separate_from_nonzero_exits(tmp_path, monkeypatch):
     replies = [[custom(0, {"code": "print(1)"})], [custom(1, "n = 1")], [custom(2, "print(")], [custom(3, "1 / 0")],
                [custom(4, "assert n == 1")], [say(json.dumps(FINDINGS))]]

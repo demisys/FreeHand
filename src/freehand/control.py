@@ -123,7 +123,7 @@ def edit_event(data: dict[str, Any], you: bool) -> dict[str, Any]:
             "tokens_before": before, "tokens_after": after}
 
 
-def history(d: Path) -> list[dict[str, Any]]:
+def history(d: Path, *, include_edits: bool = False) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
@@ -135,7 +135,7 @@ def history(d: Path) -> list[dict[str, Any]]:
     for ev in export.journal(d):
         if ev.get("kind") == "user" and int(ev.get("images") or 0):
             pictures[ev.get("ts")] = [p.name for p in (next(stored, None) for _ in range(int(ev["images"]))) if p]
-    for e in export.timeline(d):
+    for e in export.timeline(d, include_edits=include_edits):
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
@@ -182,6 +182,10 @@ def history(d: Path) -> list[dict[str, Any]]:
                 entry.update(output=clip(export.command_output(e).rstrip("\n")), ok=ok, status=status)
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
+            if k == "python" and e.get("stopped"):
+                entry["interrupted"] = True
+            if k == "python" and include_edits:
+                entry.update({key: r[key] for key in ("edits", "edits_truncated") if r.get(key)})
             if "legacy_patch" in e:
                 text = e["legacy_patch"]
                 if r.get("ok") is False:
@@ -256,8 +260,10 @@ def _restore_when_idle(method: Callable) -> Callable:
 
 
 class Controller:
-    def __init__(self, session_dir: Path, cwd: Path, *, persist_user_defaults: bool = True) -> None:
+    def __init__(self, session_dir: Path, cwd: Path, *, persist_user_defaults: bool = True,
+                 include_edits: bool = False) -> None:
         self.dir, self.cwd = session_dir, cwd
+        self.include_edits = include_edits
         self.persist_user_defaults = persist_user_defaults
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -332,7 +338,7 @@ class Controller:
                 self.transport_notice = None
             self.seq += 1
             event = {**event, "seq": self.seq}
-            self.buffer.append(event)
+            self.buffer.append({k: v for k, v in event.items() if k != "edits"} if "edits" in event else event)
             listeners = list(self.listeners)
         for listener in listeners:
             try:
@@ -508,6 +514,12 @@ class Controller:
             elif str(data["name"]).endswith(" (disabled)"):
                 ok, status = False, "not run"
             event = {"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status}
+            if data.get("interrupted"):
+                event["interrupted"] = True
+            if self.include_edits:
+                for key in ("edits", "edits_truncated"):
+                    if data.get(key):
+                        event[key] = data[key]
             if data["name"] == "python" and status not in ("not run", "stopped"):
                 event["reset"] = data["args"].get("reset") is True
             self.emit(event)

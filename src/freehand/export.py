@@ -91,7 +91,7 @@ def _known_calls(d: Path) -> dict[str, Any]:
     return out
 
 
-def timeline(d: Path) -> Iterator[dict[str, Any]]:
+def timeline(d: Path, *, include_edits: bool = False) -> Iterator[dict[str, Any]]:
     """Entries: user, shared, assistant, reasoning, bash, python, not_run, file tools, view_image, finish, edit,
     interrupt, refusal, changes, step, turn_end. A rewind drops everything from the selected message onward."""
     out: list[dict[str, Any]] = []
@@ -99,9 +99,16 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
         if e["kind"] == "apply_patch" and not e.get("native") and not (e.get("result") or {}).get("output"):
             # Older sessions stored the patch only in the call. A native call can lack a result if interrupted.
             e["legacy_patch"] = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
-        if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
-            # Requests blocked by a hook, validation or interruption did not confirm a reset.
-            e["args"].pop("reset", None)
+        if e["kind"] == "python":
+            result = e.get("result") or {}
+            if not result.get("reset"):
+                # Requests blocked by a hook, validation or interruption did not confirm a reset.
+                e["args"].pop("reset", None)
+            if not include_edits:
+                # Rewind needs the whole timeline in memory, not every patch in the journal.
+                result.pop("edits", None)
+            if result.get("interrupted"):
+                e["stopped"] = True
         if e["kind"] == "transcript_revert":
             # The restored prefix moved every follow-up since compaction. Their file checkpoints were
             # taken against the short prefix, and a repeated message can also match at the old offset.
@@ -218,6 +225,8 @@ def command_source(name: str, args: dict[str, Any]) -> str:
 
 
 def command_status(result: dict[str, Any]) -> str:
+    if result.get("interrupted"):
+        return "interrupted"
     if result.get("crashed") or (result.get("killed") and result.get("tool") == "python"):
         return command_tail(result)[1:-1]
     return "killed (timeout)" if result.get("killed") else f"exit {result.get('exit_code')}"

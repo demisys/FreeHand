@@ -977,7 +977,8 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             if len(body) > max_output_lines:
                 body = body[: max_output_lines // 2] + [f"… {len(body) - max_output_lines} lines …"] + body[-max_output_lines // 2:]
             status = export.command_status(ev)
-            out += [*body, f"[{status}, {ev.get('duration_s')}s]", fence, ""]
+            duration = f", {ev['duration_s']}s" if ev.get("duration_s") is not None else ""
+            out += [*body, f"[{status}{duration}]", fence, ""]
             open_console = False
         elif kind == "transcript_edit" and ev.get("viewed"):
             from freehand.ui import viewed_note

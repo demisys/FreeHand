@@ -970,6 +970,224 @@ def test_python_cells_use_execute_events_and_keep_state_across_prompts(peers, tm
         srv.close()
 
 
+def test_python_reports_landed_edits_separately_from_output_live_and_on_load(peers, tmp_path):
+    source = tmp_path / "file"
+    source.write_text("unrelated\n1\n2\nold\n")
+    code = """edit_file('file', 'old', 'middle')
+apply_patch('''*** Begin Patch
+*** Update File: file
+-middle
++new
+*** Add File: added
++another
+*** End Patch''')
+write_file('scratch', 'temporary')
+apply_patch('*** Begin Patch\\n*** Delete File: scratch\\n*** End Patch')
+print('done')"""
+    srv = FakeResponses([[call("python", 1, code=code)],
+                         [call("python", 2, code="write_file('added', 'end'); 1/0")],
+                         [call("python", 3, code="edit_file('file', 'missing', 'bad')")], [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "change files"))["result"]["stopReason"] == "end_turn"
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        results = [u for u in updates(peer, "tool_call_update") if u["status"] != "in_progress"]
+        assert len(results) == 6
+        for first, second, third in (results[:3], results[3:]):
+            text, changed, added = first["content"]
+            assert first["status"] == "completed" and text["content"]["text"] == "done"
+            assert changed["type"] == "diff" and changed["path"] == str(source)
+            assert changed["oldText"] == "1\n2\nold\n" and changed["newText"] == "1\n2\nnew\n"
+            assert changed["_meta"]["freehand/patch"]["patch"].endswith("@@ -2,3 +2,3 @@\n 1\n 2\n-old\n+new")
+            assert added["path"] == str(tmp_path / "added") and added["oldText"] is None
+            assert added["newText"] == "another\n"
+            error, landed = second["content"]
+            assert second["status"] == "failed" and "ZeroDivisionError" in error["content"]["text"]
+            assert landed["oldText"] == "another\n" and landed["newText"] == "end"
+            assert third["status"] == "failed" and len(third["content"]) == 1
+        assert "unrelated" not in json.dumps(results)
+        assert "freehand/patch" not in json.dumps(srv.requests)
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_cancel_python_reports_only_landed_edits_live_and_on_load(peers, tmp_path, published):
+    code = "import time\n"
+    if published:
+        code += "_ = write_file('landed', 'one')\n_ = edit_file('landed', 'one', 'two')\n"
+    code += "print('ready', flush=True)\ntime.sleep(30)"
+    srv = FakeResponses([[call("python", 1, code=code)], [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "change then wait")
+        peer.until(lambda m: any(c.get("content", {}).get("text", "").strip() == "ready"
+                                 for c in m.get("params", {}).get("update", {}).get("content", [])
+                                 if isinstance(c, dict)))
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+        assert (tmp_path / "landed").exists() == published
+        folder = session.sessions_dir() / sid
+        journal = list(export.journal(folder))
+        results = [e for e in journal if e["kind"] == "tool_result"]
+        assert len(results) == 1
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        final = [u for u in updates(peer, "tool_call_update") if u["status"] != "in_progress"]
+        assert journal.index(results[0]) < next(i for i, e in enumerate(journal) if e["kind"] == "interrupt")
+        assert results[0]["interrupted"] and len(final) == 2
+        for update in final:
+            assert update["status"] == "failed" and update["_meta"]["freehand/interrupted"] is True
+            text, *diffs = update["content"]
+            assert text["content"]["text"] == "ready"
+            if published:
+                diff, = diffs
+                assert diff["type"] == "diff" and diff["oldText"] is None and diff["newText"] == "two"
+                assert results[0]["edits"] == [diff["_meta"]["freehand/patch"]]
+            else:
+                assert not diffs and not results[0].get("edits")
+        assert peer.response(peer.prompt(sid, "again"))["result"]["stopReason"] == "end_turn"
+        outputs = [i["output"] for i in srv.requests[-1]["input"] if i.get("type") == "function_call_output"]
+        assert outputs == ["[interrupted by the user before this finished]"]
+    finally:
+        srv.close()
+
+
+def test_path_overflow_is_distinct_from_a_truncated_patch_live_and_on_load(peers, tmp_path):
+    code = """_ = write_file('large', 'x' * 100000)
+for i in range(130):
+    write_file(str(i), 'small')"""
+    srv = FakeResponses([[call("python", 1, code=code)],
+                         [call("python", 2, code="_ = write_file('large', 'tiny')")], [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "edit"))["result"]["stopReason"] == "end_turn"
+        first, second = [e for e in export.journal(session.sessions_dir() / sid) if e["kind"] == "tool_result"]
+        assert first.get("edits_truncated") and not second.get("edits_truncated")
+        assert len(first["edits"]) == 128 and len(second["edits"]) == 1
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        results = [u for u in updates(peer, "tool_call_update") if u["status"] == "completed"]
+        assert len(results) == 4
+        for batch, single in (results[:2], results[2:]):
+            assert batch["_meta"]["freehand/editsTruncated"] is True
+            assert not single.get("_meta", {}).get("freehand/editsTruncated")
+            for update, saved in ((batch, first), (single, second)):
+                assert len(update["content"]) == len(saved["edits"]) + 1
+                clipped = update["content"][1]
+                assert clipped["oldText"] == clipped["newText"] == "[Diff truncated]"
+                assert clipped["_meta"]["freehand/patch"]["truncated"]
+                assert "xxx" not in json.dumps(clipped) and "@@" not in json.dumps(clipped)
+        assert "edits_truncated" not in json.dumps(srv.requests)
+    finally:
+        srv.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires support for non-UTF-8 file names")
+def test_move_with_undecodable_source_does_not_break_journal_or_model_output(peers, tmp_path):
+    (tmp_path / os.fsdecode(b"old-\xff")).write_text("old\n")
+    code = r"""import os
+source = os.fsdecode(b"old-\xff")
+_ = apply_patch(f"*** Begin Patch\n*** Update File: {source}\n*** Move to: new\n-old\n+updated\n*** End Patch")
+print("done")"""
+    srv = FakeResponses([[call("python", 1, code=code)], [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "move"))["result"]["stopReason"] == "end_turn"
+        assert (tmp_path / "new").read_text() == "updated\n"
+        output, = [i["output"] for i in srv.requests[-1]["input"] if i.get("type") == "function_call_output"]
+        assert output.startswith("done\n[exit 0")
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        results = [u for u in updates(peer, "tool_call_update") if u["status"] == "completed"]
+        assert len(results) == 2
+        for update in results:
+            assert update["content"][1]["path"] == str(tmp_path / "new")
+            json.dumps(update, ensure_ascii=False).encode("utf-8")
+    finally:
+        srv.close()
+
+
+def test_credential_files_stay_out_of_edits_in_history_and_acp(peers, tmp_path):
+    (tmp_path / ".env.local").write_text("PRIVATE_ENV_SENTINEL\nmode=dev\n")
+    (tmp_path / "auth.json").write_text("PRIVATE_FILE_SENTINEL")
+    (tmp_path / "config.py").write_text('API_KEY = "nearby"\nmode = 1\n')
+    code = """_ = edit_file('.env.local', 'dev', 'test')
+_ = write_file('auth.json', '')
+_ = edit_file('config.py', 'mode = 1', 'mode = 2')
+_ = write_file('public.py', 'ok')"""
+    srv = FakeResponses([[call("python", 1, code=code)], [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "edit"))["result"]["stopReason"] == "end_turn"
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        results = [u for u in updates(peer, "tool_call_update") if u["status"] == "completed"]
+        assert len(results) == 2
+        assert all(u["content"][-1]["newText"] == "ok" for u in results)
+        assert "PRIVATE_" not in json.dumps(results)
+        saved, = [e for e in export.journal(session.sessions_dir() / sid) if e["kind"] == "tool_result"]
+        assert "PRIVATE_" not in json.dumps(list(export.journal(session.sessions_dir() / sid)))
+        for update in results:
+            assert [diff["_meta"]["freehand/patch"] for diff in update["content"][1:]] == saved["edits"]
+            _, *hidden, config, public = update["content"]
+            assert len(hidden) == 2
+            assert config["oldText"] == 'API_KEY = "nearby"\nmode = 1\n'
+            assert config["newText"] == 'API_KEY = "nearby"\nmode = 2\n'
+            assert public["oldText"] is None
+            for diff in hidden:
+                entry = diff["_meta"]["freehand/patch"]
+                assert entry["hidden"] and entry["truncated"] and "@@" not in entry["patch"]
+                assert diff["oldText"] == diff["newText"] == "[Diff hidden]"
+        assert "PRIVATE_" not in json.dumps(srv.requests)
+    finally:
+        srv.close()
+
+
+def test_hidden_diff_never_forwards_a_body_or_unrelated_metadata():
+    from freehand import acp
+
+    headers = "diff --git a/from b/to\n--- a/from\n+++ b/to\n"
+    entry = {"path": "to", "patch": headers, "hidden": True, "truncated": True, "added": 0, "removed": 1}
+    block, = acp.edit_content([{**entry, "patch": headers + "@@ -1 +0,0 @@\n-OMIT", "other": "OMIT"}])
+    assert block["oldText"] == block["newText"] == "[Diff hidden]"
+    assert block["_meta"]["freehand/patch"] == entry
+
+
+def test_oversized_entry_from_an_older_journal_forwards_only_its_headers():
+    from freehand import acp
+
+    headers = '--- "a/large"\n+++ "b/large"\n'
+    entry = {"path": "large", "patch": headers + "@@ -1 +1,2 @@\n-OMIT\n+OMIT", "truncated": True, "other": "OMIT"}
+    block, = acp.edit_content([entry])
+    assert "OMIT" not in json.dumps(block) and block["oldText"] == block["newText"] == "[Diff truncated]"
+    assert block["_meta"]["freehand/patch"] == {"path": "large", "patch": headers, "truncated": True}
+
+
+def test_truncated_edit_does_not_claim_a_deletion(tmp_path):
+    from freehand import acp
+    from freehand.runtime.filetools import collect_edits, write_file
+
+    path = tmp_path / "large"
+    path.write_text("x" * 100_000)
+    with collect_edits() as edits:
+        write_file(path, "short")
+    block, = acp.edit_content(edits)
+    assert block["_meta"]["freehand/patch"]["truncated"]
+    assert block["oldText"] == block["newText"] and "truncated" in block["newText"].lower()
+
+
 def test_skill_commands_are_advertised_on_new_and_load(peers, tmp_path, isolated_home, manual_skill, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
