@@ -66,6 +66,49 @@ def test_utf8_bom_mode_and_line_endings(tmp_path, newline, bom):
     assert list(tmp_path.iterdir()) == [path]
 
 
+@pytest.mark.parametrize("umask", [0o002, 0o022, 0o077])
+def test_new_files_get_the_permissions_open_would_give_them(tmp_path, umask):
+    previous = os.umask(umask)
+    try:
+        (tmp_path / "expected").touch()
+        write_file(tmp_path / "written", "a\n")
+        write_file(tmp_path / "appended", "a\n", mode="append")
+        apply_patch("*** Begin Patch\n*** Add File: added\n+a\n*** End Patch", root=tmp_path)
+    finally:
+        os.umask(previous)
+    modes = {p.name: stat.S_IMODE(p.stat().st_mode) for p in tmp_path.iterdir()}
+    assert modes == dict.fromkeys(("expected", "written", "appended", "added"), 0o666 & ~umask)
+
+
+def test_changing_directory_while_publishing_leaves_no_staged_file(tmp_path, monkeypatch):
+    (tmp_path / "other").mkdir()
+    monkeypatch.chdir(tmp_path)
+    link = os.link
+
+    def move_away(staged, target):
+        os.chdir(tmp_path / "other")
+        link(staged, tmp_path / target)
+
+    monkeypatch.setattr(os, "link", move_away)
+    write_file("new", "a\n")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new", "other"]
+
+
+def test_the_staged_copy_of_a_private_file_is_never_readable_by_others(tmp_path, monkeypatch):
+    path = tmp_path / "private"
+    path.write_text("old")
+    path.chmod(0o600)
+    chmod, staged = os.chmod, []
+
+    def record(target, mode, **kwargs):
+        staged.append(stat.S_IMODE(os.stat(target).st_mode))
+        chmod(target, mode, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", record)
+    write_file(path, "new")
+    assert staged == [0o600] and stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_create_literal_edits_and_order(tmp_path):
     path = tmp_path / "sub" / "nested" / "file"
     write_file(path, "a\r\nb\nc")

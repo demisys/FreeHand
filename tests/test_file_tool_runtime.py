@@ -3,7 +3,6 @@ import io
 import json
 import os
 import shlex
-import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -233,17 +232,20 @@ def test_cancellation_while_staging_prevents_publication(tmp_path, monkeypatch, 
     old = work / "old"
     old.write_text("a")
     a.cfg.update(file_tools={"enabled": True}, workdir=str(work))
-    mkstemp = tempfile.mkstemp
+    real_open, staged = os.open, []
 
-    def cancel_during_staging(*args, **kwargs):
-        staged = mkstemp(*args, **kwargs)
-        a.cancel()
-        return staged
+    def cancel_during_staging(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        if os.path.basename(path).startswith(".freehand-"):
+            staged.append(path)
+            a.cancel()
+        return fd
 
     with monkeypatch.context() as patch:
-        patch.setattr(tempfile, "mkstemp", cancel_during_staging)
+        patch.setattr(os, "open", cancel_during_staging)
         with pytest.raises(Cancelled):
             a.tool_file(name, args, 1)
+    assert len(staged) == 1
     assert list(work.iterdir()) == [old] and old.read_text() == "a"
     assert not a.meta["patches"] and not any(e["kind"] == "tool_result" for e in export.journal(a.h))
     a.reset_cancel()

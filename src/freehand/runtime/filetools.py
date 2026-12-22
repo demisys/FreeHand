@@ -10,7 +10,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import threading
 from collections import deque
 from contextlib import ExitStack, contextmanager
@@ -554,10 +553,14 @@ def _commit(files: list[_File], check_cancel: Callable[[], None]) -> Changes:
             data = f.encode()
             parent = (f.move_to or f).path.parent
             parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=parent, prefix=".freehand-")
-            staged[f.path] = Path(tmp)
-            cleanup.callback(staged[f.path].unlink, missing_ok=True)
-            with os.fdopen(fd, "wb") as stream:
+            # Not the secrets module: loaded in the worker, it would hide a project's own secrets.py from cells.
+            tmp = parent.absolute() / f".freehand-{os.urandom(8).hex()}"
+            # The kernel applies the umask and default ACLs to new files; reading the umask here would change it for
+            # other threads. A copy of an existing file stays private until it gets that file's mode.
+            mode = 0o666 if f.info is None else 0o600
+            with open(tmp, "xb", opener=lambda path, flags, mode=mode: os.open(path, flags, mode)) as stream:
+                staged[f.path] = tmp
+                cleanup.callback(tmp.unlink, missing_ok=True)
                 stream.write(data)
             if f.info is not None:
                 os.chmod(tmp, stat.S_IMODE(f.info.st_mode))

@@ -618,11 +618,12 @@ before removing the source. If removing the source fails, both files remain.
 See [Codex tool comparisons](codex-tools.md) for differences from the Codex CLI.
 
 The tools handle regular UTF-8 text files, not symlinks or binary data. They preserve existing permissions,
-BOM and LF/CRLF style. All changes are validated before publishing any file. Replacement is atomic **per file**;
-a cancellation, conflict or filesystem error can leave earlier files changed. Existing files are rechecked before
-replacement or deletion, but these checks cannot lock out concurrent writers. Avoid editing the same files in
-another process during a patch. Native calls use the session working directory,
-run with your permissions and pass the tool name and shell-quoted JSON arguments to command hooks. Full native
+BOM and LF/CRLF style. New files get the default permissions your umask allows.
+All changes are validated before publishing any file.
+Replacement is atomic **per file**; a cancellation, conflict or filesystem error can leave earlier files changed.
+Existing files are rechecked before replacement or deletion, but these checks cannot lock out concurrent writers.
+Avoid editing the same files in another process during a patch. Native calls use the session working directory, run with
+your permissions and pass the tool name and shell-quoted JSON arguments to command hooks. Full native
 diffs are saved in the session's `log/outputs/`. In Python, hooks see the cell, not individual helper calls.
 
 ### Commands, trust and hooks

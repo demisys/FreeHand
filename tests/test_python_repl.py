@@ -45,6 +45,17 @@ def test_worker_replies_in_released_format_to_unversioned_parent(tmp_path):
             proc.wait(timeout=5)
 
 
+def test_file_helpers_leave_a_projects_secrets_module_importable(tmp_path):
+    (tmp_path / "secrets.py").write_text("API_KEY = 'mine'\n")
+    worker = Worker(str(tmp_path), dict(os.environ), helpers=True)
+    try:
+        out = tmp_path / "out"
+        code = "_ = write_file('created', 'x')\nfrom secrets import API_KEY\nprint(API_KEY)"
+        assert worker.execute(code, out, 5).exit_code == 0 and out.read_text() == "mine\n"
+    finally:
+        worker.close()
+
+
 def test_namespace_environment_and_last_expression(worker, tmp_path):
     (tmp_path / "local_example.py").write_text("count = 40\n")
     out = tmp_path / "first"
