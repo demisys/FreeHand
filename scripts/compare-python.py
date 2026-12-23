@@ -74,7 +74,7 @@ def read_run(session: Path) -> tuple[str, Counter, float | None, float | None]:
         elif kind == "tool_error":
             stats["tool_errors"] += 1
             pending = {}
-        elif kind == "tool_result":
+        elif kind == "tool_result" and not event.get("interrupted"):
             # A call alone may have been rejected by argument checks or a policy hook.
             tool = event.get("tool")
             raw = pending.get("args") if pending.get("tool") == tool else None

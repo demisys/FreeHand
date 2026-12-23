@@ -38,6 +38,8 @@ When changing `desktop/`, run `python3 ../.github/scripts/npm_audit.py`, `npm ru
 - `src/freehand/mcp.py`: the MCP client behind `freehand mcp`. Servers are reached from bash; they are never turned
   into tools of the model.
 - `src/freehand/prompt.md`: the system prompt.
+- `scripts/`: for offline session diagnostics (turns, reasoning, Python helper reuse), start with
+  `uv run python scripts/analyze-sessions.py --help`. See `docs/benchmarks.md` for examples and `compare-python.py`.
 - `tests/`: offline tests. `fakes.py` and `fake_providers.py` script the model APIs; `repl_driver.py` drives the
   interactive interface in a pseudo-terminal.
 

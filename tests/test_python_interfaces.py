@@ -59,6 +59,82 @@ def test_live_history_replay_and_exports(client):
         srv.close()
 
 
+def test_web_history_events_and_replay_buffer_do_not_carry_python_patches(client):
+    code = "_ = write_file('large', 'abcd' * 20000)"
+    srv = FakeResponses([[call("python", 1, code=code)], [say("Done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.save_setting("python_repl", "stateful-only")
+        c = client.hub.controller(wb.create(client))
+        events = []
+        c.listeners.append(events.append)
+        c.send("Write a file")
+        wait_until(lambda: not c.busy, what="the turn to end")
+        result, = [e for e in export.journal(c.dir) if e["kind"] == "tool_result"]
+        assert len(result["edits"][0]["patch"]) > 80000
+        tool, = [e for e in export.timeline(c.dir) if e["kind"] == "python"]
+        assert "edits" not in tool["result"]
+        for source in (events, c.buffer, control.history(c.dir)):
+            tool, = [e for e in source if e["type"] in ("tool", "tool_end")]
+            assert tool["ok"] and "edits" not in tool
+    finally:
+        srv.close()
+
+
+def test_stop_preserves_partial_python_output_in_web_history_and_exports(client):
+    code = "import time\n_ = write_file('large', 'abcd' * 20000)\nprint(6*7, flush=True)\ntime.sleep(30)"
+    srv = FakeResponses([[call("python", 1, code=code)]])
+    session.save_setting("api_base", srv.url)
+    session.save_setting("python_repl", "stateful-only")
+    c = client.hub.controller(wb.create(client))
+    events = []
+    c.listeners.append(events.append)
+    try:
+        c.send("Change then wait")
+        wait_until(lambda: any(e.get("delta") == "42\n" for e in events), what="streamed output")
+        c.interrupt()
+        wait_until(lambda: not c.busy, what="interrupted turn")
+        stopped, = [e for e in export.journal(c.dir) if e["kind"] == "tool_result"]
+        assert stopped["interrupted"] and len(stopped["edits"][0]["patch"]) > 80000
+        with open(stopped["output"], "a") as log:  # inherited output descriptors may still be open
+            log.write("appended later\n")
+        for source in (events, c.replay_after(0), control.history(c.dir)):
+            tool, = [e for e in source if e["type"] in ("tool", "tool_end")]
+            assert not tool["ok"] and tool["status"] == "stopped" and tool["output"] == "42"
+            assert tool["interrupted"] and "edits" not in tool
+        tool, = [e for e in export.timeline(c.dir) if e["kind"] == "python"]
+        assert "edits" not in tool["result"] and export.command_output(tool).strip() == "42"
+        r = ui.Renderer(Console(file=io.StringIO(), width=110), live=True)
+        r.replay(tool)
+        assert "stopped" in r.group_text(r.group).plain and "failed" not in r.group_text(r.group).plain
+        assert "42" in r.group_detail(r.group).plain
+        for view in (session.export_markdown(c.dir), export.export_html(c.dir)):
+            assert "42" in view and "exit None" not in view and "interrupted" in view
+    finally:
+        c.interrupt()
+        srv.close()
+
+
+def test_terminal_stopped_output_is_not_a_failure():
+    r = ui.Renderer(Console(file=io.StringIO(), width=110), live=True)
+    args = {"code": "calculate()"}
+    r.tool_start("python", args)
+    r.tool_end("python", args, "partial\n[stopped]")
+    assert "Ran 1 Python cell · stopped" in r.group_text(r.group).plain
+    assert "partial" in r.group_detail(r.group).plain
+
+
+def test_interrupted_result_has_no_exit_in_exports(tmp_path):
+    d = session.create(tmp_path, interactive=True)
+    a = control.Agent(d)
+    a.journal("tool_call", tool="python", args='{"code":"run()"}')
+    a.journal("tool_result", tool="python", interrupted=True)
+    a.journal("interrupt")
+    md = session.export_markdown(d)
+    assert "exit None" not in md and "[interrupted]" in md
+    assert "exit None" not in export.export_html(d)
+
+
 def test_web_defaults_branch_rewind_undo_and_trash(client):
     srv = FakeResponses([[call("python", 1, code="x = 5\nfrom pathlib import Path\nPath('a').touch()")],
                          [say("made")]])

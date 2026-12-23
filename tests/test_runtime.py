@@ -271,9 +271,16 @@ context.remove("12.1", "12.2")""" in sent
     assert 'source = context.output("15.1").splitlines(keepends=True)' in sent
     assert r'context.replace("15.1", "parser.py:41-60\n" + "".join(source[40:60]))' in sent
     assert "context.save()\nPY\n```" in sent
+    assert "`context.inventory()` lists `(ref, output_chars)`" in unwrapped
+    assert "`context.inventory(preview=40)`" in sent
     assert "context.cancel()" in sent
+    assert "automatically discards all reasoning blocks from the earliest point you change onward" in unwrapped
+    assert "Before saving, preserve important conclusions, decisions, findings and outstanding work" in unwrapped
+    assert "Do not duplicate information that is already available." in sent
     assert "Unchanged prefixes of the conversation can be cached." in sent
     assert "Prefer trimming obsolete material while it is recent." in sent
+    assert "cache hits are not guaranteed" in unwrapped
+    assert "one substantial trim over repeated small edits" in unwrapped
     assert "If tracking a plan in context" not in sent
     assert 'context.view("before.png", "after.png")' in sent
     assert "an input_image part on the next turn" in unwrapped and "context.images()" in sent
@@ -283,6 +290,16 @@ context.remove("12.1", "12.2")""" in sent
     assert sent.rstrip().endswith("say what was produced and where.")
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
     assert "setsid" not in json.dumps(srv.requests[0]["tools"])     # not on macOS; nohup is everywhere
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai-chat", "copilot", "openai-responses"])
+def test_no_reasoning_edit_advice_without_responses_reasoning(tmp_path, provider):
+    h = make_session(tmp_path, "http://127.0.0.1:1", provider=provider,
+                     keep_reasoning_items=provider != "openai-responses")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    assert "reasoning blocks" not in agent.prompt
+    assert "stops recording.\n\nUnchanged prefixes" in agent.prompt
 
 
 def test_gateway_model_names_get_the_builtin_price(tmp_path):
@@ -768,8 +785,8 @@ def test_image_order_depends_on_the_edit_not_the_caption_limit(tmp_path, length,
     first = {"role": "user", "content": "check the screenshot"}
     agent.items = [first]
     agent.save_transcript()
-    tail = {"type": "reasoning", "id": "rs_1"}
-    agent.items.append(tail)
+    reasoning, reply = {"type": "reasoning", "id": "rs_1"}, {"role": "assistant", "content": "viewing it"}
+    agent.items += [reasoning, reply]
     image = {"role": "user", "content": [{"type": "input_text", "text": "x" * length},
                                         {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}
     note = {"role": "user", "content": "separate message"}
@@ -777,27 +794,17 @@ def test_image_order_depends_on_the_edit_not_the_caption_limit(tmp_path, length,
     (h / "transcript.json").write_text(json.dumps({"items": edited}))
     agent.load_transcript_if_edited(when="mid-turn")
     if edit == "append":
-        assert agent.items == [first, tail, image]
+        assert agent.items == [first, reasoning, reply, image]
         event = json.loads((h / "log" / "journal.jsonl").read_text().splitlines()[-1])
         assert (event["viewed"] is not None) == (length == 400)
     else:
-        assert agent.items == edited + [tail]
+        assert agent.items == edited + [reply]        # the reasoning is not valid after a changed prefix
 
 
 @pytest.mark.parametrize("empty", [False, True], ids=["tool-call", "empty-retry"])
 def test_rejected_reasoning_from_input_transformations_is_pruned_from_transcript(tmp_path, empty):
     """Reasoning items removed by the API via input_transformations are dropped from transcript.json and later calls."""
     seen: list[dict] = []
-    rewrite_cmd = "\n".join([
-        "python3 - <<'PY'",
-        "import json, os",
-        "from pathlib import Path",
-        "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'",
-        "t = json.loads(p.read_text())",
-        "t['items'][0]['content'] = [{'type': 'input_text', 'text': 'shortened task'}]",
-        "p.write_text(json.dumps(t))",
-        "PY",
-    ])
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -810,7 +817,7 @@ def test_rejected_reasoning_from_input_transformations_is_pruned_from_transcript
             if k == 0:
                 out = [
                     {"type": "reasoning", "id": "rs_0", "summary": [], "encrypted_content": "enc_0"},
-                    call("bash", 1, command=rewrite_cmd),
+                    call("bash", 1, command="true"),
                 ]
                 xform = None
             elif k == 1:
@@ -818,7 +825,8 @@ def test_rejected_reasoning_from_input_transformations_is_pruned_from_transcript
                     {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc_1"},
                     call("bash", 2, command="true"),
                 ]
-                xform = [{"type": "reasoning", "id": "rs_0", "action": "removed", "reason": "prefix_mismatch"}]
+                xform = [{"type": "reasoning", "id": "rs_0", "action": "removed",
+                          "reason": "organization_mismatch"}]
             elif k == 2:
                 out = [
                     {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "enc_2"},

@@ -17,13 +17,20 @@ RESPONSE_RESULTS = tuple(kind + "_output" for kind in RESPONSE_CALLS)
 _LABEL = re.compile(r"\n\[tool (\d+\.\d+)\]\Z")
 _IMAGE_REF = re.compile(r"(\d+\.\d+)\.\d+")
 
+REASONING_EDITS = (
+    "\nWhen you edit the conversation, the framework automatically discards all reasoning blocks from the earliest\n"
+    "point you change onward. Before saving, preserve important conclusions, decisions, findings and outstanding\n"
+    "work in the remaining conversation or tool summaries. Do not duplicate information that is already available.\n"
+)
+
 
 def example_frame(python_repl: str) -> tuple[str, str]:
     """Wrap the shared trim example in the syntax for the session's editing tool."""
     if python_repl == "stateful":
-        return ("Use the Python tool's predefined `context`. You can work across cells. `context.save()` removes\n"
-                "every successful Python cell and its output from the start of the trim through the save.\n\n"
-                "```python", "```")
+        return ("Use the Python tool's predefined `context`. Prefer a single cell when you know what to keep.\n"
+                "You can work across cells, but scratch output still costs input tokens until you save.\n"
+                "`context.save()` removes every successful Python cell and its output from the start of the trim\n"
+                "through the save.\n\n```python", "```")
     if python_repl == "stateless":
         return ("Use the Python tool's predefined `context` and complete the trim in one Python call.\n"
                 "`context.save()` removes the successful editing call and its output.\n\n```python", "```")
@@ -281,6 +288,13 @@ class Context:
         for item in data["items"]:
             map_content(item, collect)
         return saved + [p["_context_image"] for p in data.get("_context_views", [])]
+
+    def inventory(self, preview: int = 0) -> list[tuple[str, int] | tuple[str, int, str]]:
+        """List saved pairs by reference and output length, optionally with the first preview characters."""
+        if type(preview) is not int or preview < 0:
+            raise ValueError("preview must be a nonnegative number of characters")
+        return [(ref, len(text), text[:preview]) if preview else (ref, len(text))
+                for ref, _, _, text in _pairs(self._read()["items"])]
 
     def output(self, ref: str) -> str:
         for label, _, _, text in _pairs(self._read()["items"]):

@@ -227,12 +227,13 @@ class HistoryIndex:
 
 
 def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0,
-            image_offset: int = 0) -> list[dict[str, Any]]:
+            image_offset: int = 0, *, include_edits: bool = False) -> list[dict[str, Any]]:
     """The session so far as the events an interface shows, from its journal. "at" is when each happened, where the
     journal says: how long a turn took is read from it."""
     out: list[dict[str, Any]] = []
     asked = first
-    for e in export.timeline(d, records, first, image_offset=image_offset):
+    for e in export.timeline(d, records, first, image_offset=image_offset,
+                             include_edits=include_edits):
         k = e["kind"]
         if k == "user":
             entry = {"type": "user", "text": e["text"], "queued": bool(e.get("queued")), "images": e.get("images", 0),
@@ -287,6 +288,10 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
                 entry["asked_at"] = e.get("called")          # the wait for an answer is not the model's work
             elif not r:
                 entry.update(ok=False, status="stopped" if e.get("stopped") else "no result")
+            if k == "python" and e.get("stopped"):
+                entry["interrupted"] = True
+            if k == "python" and include_edits:
+                entry.update({key: r[key] for key in ("edits", "edits_truncated") if r.get(key)})
             if "legacy_patch" in e:
                 text = e["legacy_patch"]
                 if r.get("ok") is False:
@@ -362,8 +367,9 @@ def _restore_when_idle(method: Callable) -> Callable:
 
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path, *, user_input: bool = False,
-                 persist_user_defaults: bool = True) -> None:
+                 persist_user_defaults: bool = True, include_edits: bool = False) -> None:
         self.dir, self.cwd = session_dir, cwd
+        self.include_edits = include_edits
         self.persist_user_defaults = persist_user_defaults
         self.history_index = HistoryIndex()
         self.lock = threading.RLock()
@@ -454,7 +460,7 @@ class Controller:
             if kind == "returned":
                 event["return_id"] = uuid.uuid4().hex
                 self.pending_returns[event["return_id"]] = event
-            self.buffer.append(event)
+            self.buffer.append({k: v for k, v in event.items() if k != "edits"} if "edits" in event else event)
             listeners = list(self.listeners)
         for listener in listeners:
             try:
@@ -688,6 +694,10 @@ class Controller:
                 event["request"] = questions.pending_id(output)
                 status, output = questions.receipt(output)
                 ok = bool(status)
+            if data.get("interrupted"):
+                event["interrupted"] = True
+            if self.include_edits:
+                event.update({key: data[key] for key in ("edits", "edits_truncated") if data.get(key)})
             self.emit({**event, "output": clip(output), "ok": ok, "status": status})
         elif kind in ("compaction_start", "invalid_prompt", "turn_resume"):
             self.emit({"type": kind})

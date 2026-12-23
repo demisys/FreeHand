@@ -130,7 +130,7 @@ def asked_count(d: Path) -> int:
 
 
 def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int = 0, *,
-             image_offset: int | None = None) -> Iterator[dict[str, Any]]:
+             image_offset: int | None = None, include_edits: bool = False) -> Iterator[dict[str, Any]]:
     """Entries: user, shared, assistant, reasoning, bash, python, not_run, file tools, view_image, finish, edit,
     interrupt, refusal, changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back
     before.
@@ -138,13 +138,27 @@ def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int
     entries = _timeline(d, journal(d) if events is None else events)
     if image_offset is not None:
         entries = _with_pictures(d, entries, image_offset)
+    if not include_edits:
+        entries = _without_edits(entries)
     for e in after_rewinds(_shift_checkpoints(entries), first):
         if e["kind"] == "apply_patch" and not e.get("native") and not (e.get("result") or {}).get("output"):
             # Older sessions stored the patch only in the call. A native call can lack a result if interrupted.
             e["legacy_patch"] = str(e["args"].get("patch") or e["args"].get("_truncated") or "")
-        if e["kind"] == "python" and not (e.get("result") or {}).get("reset"):
-            # Requests blocked by a hook, validation or interruption did not confirm a reset.
-            e["args"].pop("reset", None)
+        if e["kind"] == "python":
+            result = e.get("result") or {}
+            if not result.get("reset"):
+                # Requests blocked by a hook, validation or interruption did not confirm a reset.
+                e["args"].pop("reset", None)
+            if result.get("interrupted"):
+                e["stopped"] = True
+        yield e
+
+
+def _without_edits(entries: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Rewinds need the whole timeline in memory, not every patch in the journal."""
+    for e in entries:
+        if e["kind"] == "python":
+            (e.get("result") or {}).pop("edits", None)
         yield e
 
 
@@ -290,6 +304,8 @@ def command_source(name: str, args: dict[str, Any]) -> str:
 
 
 def command_status(result: dict[str, Any]) -> str:
+    if result.get("interrupted"):
+        return "interrupted"
     if result.get("crashed") or (result.get("killed") and result.get("tool") == "python"):
         return command_tail(result)[1:-1]
     return "killed (timeout)" if result.get("killed") else f"exit {result.get('exit_code')}"

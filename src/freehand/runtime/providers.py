@@ -380,6 +380,10 @@ class Responses:
         "Common `type` values are message (role, content array), reasoning, function_call (name, arguments as\n"
         "a JSON string) and function_call_output (output). Calls and results share call_id."
     )
+    custom_transcript_schema = (
+        "Common `type` values are message (role, content array), reasoning, custom_tool_call (name, input as\n"
+        "raw Python source) and custom_tool_call_output (output). Calls and results share call_id."
+    )
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "message", "role": "user", "content": parts}
@@ -488,11 +492,17 @@ class Responses:
             it["content"] = kept
         return removed
 
-    def strip_reasoning(self, items: list[dict[str, Any]]) -> int:
-        kept = [it for it in items if it.get("type") != "reasoning"]
-        removed = len(items) - len(kept)
-        items[:] = kept
-        return removed
+    def strip_reasoning(self, items: list[dict[str, Any]], *,
+                        keep_prefix_of: list[dict[str, Any]] | None = None) -> int:
+        # Replaying reasoning outside its original prefix can cause prefix_mismatch even for later responses.
+        prefix = 0
+        for old, new in zip(keep_prefix_of or (), items):
+            if old != new:
+                break
+            prefix += 1
+        before = len(items)
+        items[prefix:] = [it for it in items[prefix:] if it.get("type") != "reasoning"]
+        return before - len(items)
 
     @staticmethod
     def prune_transformations(items: list[dict[str, Any]], entries: list[Any],

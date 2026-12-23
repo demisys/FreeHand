@@ -1,7 +1,7 @@
 # Running benchmarks
 
-For a local comparison using a ChatGPT sign-in, see [the Python tool pilot](#local-python-tool-pilot)
-or [the ten-turn harness benchmark](#ten-turn-harness-benchmark).
+For a local comparison using a ChatGPT sign-in, see [the Python tool pilot](#local-python-tool-pilot),
+[the ten-turn harness benchmark](#ten-turn-harness-benchmark) or [the reviewer pilot](#reviewer-pilot).
 
 Use the [headless runtime](../src/freehand/runtime/) inside each task environment. If your benchmark uses Harbor,
 [the adapter](#using-harbor) sets up the session and collects the results for you. Otherwise, your runner can start
@@ -219,6 +219,71 @@ excluding setup and independent verification. Costs use Freehand's API price est
 The subscription's actual quota usage can differ. Each JavaScript cell counts as one tool call even when it
 invokes several helpers. `js_helper_mentions` counts matching text in JavaScript, so loops and aliases can
 make execution counts differ. Compare model calls and input and output tokens alongside tool counts.
+
+### Reviewer pilot
+
+Can a model use raw Python to review a small change? Each trial gets the same temporary Git workspace, with a
+CLI contract and an unstaged `report.py` patch. The reviewer must find correctness bugs and supply concrete CLI
+arguments and JSON records for each, without being told the bug count. The task is identical across four trials:
+
+```bash
+uv run python scripts/benchmark-review.py  # offline preview
+out="$HOME/.freehand/benchmarks/review-01"
+uv run python scripts/benchmark-review.py --out "$out" --run sol-freehand
+uv run python scripts/benchmark-review.py --out "$out" --run sol-codex
+uv run python scripts/benchmark-review.py --out "$out" --run astra-freehand
+uv run python scripts/benchmark-review.py --out "$out" --run astra-codex
+```
+
+Each `--run` spends ChatGPT plan quota on **one** review. Use a new root for repetitions and alternate which
+harness goes first. Sol is `gpt-6.2-sol` at medium effort, Astra is `gpt-6.3-astra` at max.
+
+- Freehand uses `stateful-only`, `custom` Python with tool descriptions and progress updates off. Shell and file
+  helpers are available inside Python. Generated code runs locally **with your permissions**. The runner limits
+  Freehand to 16 model calls and checks estimated cost between calls ($0.20 for Sol, $0.80 for Astra).
+- Codex requires a ChatGPT sign-in and `codex` on PATH. It runs `codex exec` in ephemeral read-only mode with user
+  config, web search and subagents disabled. The CLI has a 180-second timeout, not a per-call cost limit.
+
+Each trial saves `metrics.json` and, on reply, `review.txt`. The grader checks the reported line and replays the
+structured input against the original patch and a copy with **just that defect** fixed. A pass requires all three
+defects with no duplicate or unmatched findings. Inspect the prose separately: this check does not grade explanations
+or prove that the reviewer actually ran the examples.
+
+For Freehand, `syntax_errors` counts cells that do not compile. `nonzero_exits` includes syntax failures, runtime
+errors and nonzero shell results. Codex counts completed commands, not Python cells or tool wrappers. Compare token
+usage, elapsed time and estimated API prices, not raw command counts or subscription charges. This is a smoke test
+of tool use and straightforward bug detection, not a measure of recall on real reviews.
+
+### Analyze session activity offline
+
+To see when the model edited its context, what it kept and which Python helpers it reused:
+
+```bash
+uv run python scripts/analyze-sessions.py --steps --schedule ~/.freehand/sessions/SESSION_ID
+uv run python scripts/analyze-sessions.py --names jobs/pilot-a jobs/pilot-b
+```
+
+Pass session directories or parent directories. The script finds `log/journal.jsonl` recursively and counts
+overlapping paths once. Forks still share history, so including both branches counts the common prefix twice.
+The per-session reports and totals include activity removed by later edits. The script never runs recorded code
+or prints messages or tool output. `--names` also prints imported names and helper identifiers.
+
+- `--steps` groups usage and events by journal turn, including compaction requests. `cached` is part of `input`;
+  `rTok` counts reasoning tokens and `summ` counts reasoning summary events, not reasoning blocks. `drop` counts
+  distinct reasoning IDs the API reported removing for a prefix mismatch. `+new` and `-gone` compare that set
+  with the preceding turn. Disappearance does not imply restoration: the item may have been edited out locally.
+- `--schedule` shows only the **current** `transcript.json`, in order. `R` is retained reasoning; `R!12` means
+  the first recorded mismatch for that item was on turn 12. `t5.1` represents the first tool result on turn 5,
+  `A` an assistant message and `summary` a tool summary.
+- `--names` groups definitions, calls and imports by name across sessions. `later` counts calls in a later cell
+  than the most recent definition, on the same worker. A reset or new worker clears the helper and import history
+  used for `later`, `redefs` and `reimports`.
+
+Python statistics count source patterns in cells with recorded results, including failed cells. Missing or
+unparseable source counts as `unparsed`. A loop counts once; function and class bodies are skipped. `rereads`
+matches identical `read_file` path and range expressions, not resolved paths. `numbered`, `printed` and `displayed`
+count `numbered=True`, direct arguments to `print` and final expressions, respectively. `guards` counts checks
+for `'context' in globals()` or its negation. `git_status` matches text in Bash calls and literal `bash()` commands.
 
 ### Compare recorded sessions offline
 

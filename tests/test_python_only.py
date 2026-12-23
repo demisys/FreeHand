@@ -173,9 +173,12 @@ edit_file('value', 'second', 'changed', expected=source.text)
 read_file('value', 2, 2, numbered=True)'''
     assert live.tool_python({"code": code}, 1).startswith("2: changed\n[exit 0")
     assert live.tool_python({"code": "read_file('value', -1)"}, 2).startswith("third\n[exit 0")
+    ranges = "read_file('value', [(1, 1), (3, -1)])"
+    assert live.tool_python({"code": ranges}, 3).startswith("first\n--\nthird\n[exit 0")
     spec, = live.tools
     assert spec["name"] == "python"
     assert "read_file(path, start=1, end=None, *, numbered=False)" in spec["description"]
+    assert "read_file('app.py', [(40, 80), (120, -1)])" in spec["description"]
 
 
 def test_python_patch_example_runs_verbatim(live):

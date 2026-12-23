@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
 from fake_providers import FakeAnthropic, FakeChat, text, tool_use
-from fakes import FakeResponses, call, developer_texts, make_session, meta, run_runner, say, transcript
+from fakes import FakeResponses, call, custom, developer_texts, make_session, meta, run_runner, say, transcript
 from freehand.runtime import context_edit, providers
 from freehand.runtime.agent import image_part
 from test_progress_updates import agent
@@ -24,6 +25,10 @@ PY''')
 
 def results(items):
     return [i["output"] for i in items if i.get("type") == "function_call_output"]
+
+
+def reasoning(items):
+    return [i["encrypted_content"] for i in items if i.get("type") == "reasoning"]
 
 
 def submit(tmp_path, srv, provider=providers.RESPONSES, mode="stateful"):
@@ -80,11 +85,121 @@ context.save()'''
     assert "context.save" in (a.log_dir / "journal.jsonl").read_text()
 
 
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC, providers.COPILOT])
+def test_inventory_lists_only_saved_pairs_in_result_order(tmp_path, monkeypatch, provider):
+    monkeypatch.setenv("FREEHAND_SESSION", str(tmp_path))
+    editor = context_edit.Context()
+    editor._start_cell("5.1")
+    api = providers.Responses()
+    first = "αβγ\n[tool 9.1]\n[exit 0, 0.1s]"
+    second = "z"
+    items = [call("bash", 1, command="echo text"), custom(2, "print('z')"),
+             api.tool_result("call_2", second + "\n[tool 3.2]", custom=True),
+             api.tool_result("call_bash_1", first + "\n[tool 3.1]"),
+             say("Not a result\n[tool 4.1]")]
+    path = tmp_path / "transcript.json"
+    path.write_text(json.dumps({"items": providers.convert(items, providers.RESPONSES, provider)}))
+    before = path.read_bytes()
+    editor.beginTrim()
+    editor.replace("3.1", "checked")
+    read = Mock(wraps=editor._read)
+    monkeypatch.setattr(editor, "_read", read)
+    assert editor.inventory() == [("3.2", len(second)), ("3.1", len(first))]
+    assert read.call_count == 1
+    assert editor.inventory(preview=2) == [("3.2", 1, "z"), ("3.1", len(first), "αβ")]
+    assert read.call_count == 2
+    with pytest.raises(ValueError, match="preview"):
+        editor.inventory(preview=-1)
+    assert path.read_bytes() == before
+    editor.save()
+    assert editor.inventory() == [("3.2", len(editor.output("3.2")))]
+    assert "checked" in path.read_text()
+
+
+def test_trimmed_source_survives_provider_switch_for_tracebacks_and_inspect(tmp_path):
+    line = "return 1 / n  # original definition"
+    source = f"def divide(n):\n    {line}\n"
+    srv = FakeResponses([
+        [cell(1, source)],
+        [cell(2, 'context.beginTrim()\ncontext.remove("1.1")\ncontext.save()')],
+        [say("ready")],
+    ])
+    chat = FakeChat([
+        {"tool_calls": [("python", {"code": "divide(0)"})]},
+        {"tool_calls": [("python", {"code": "import inspect\nprint(inspect.getsource(divide))"})]},
+        {"content": "done"},
+    ])
+    a = agent(tmp_path, srv, python_repl="stateful")
+    try:
+        assert a.submit("define and trim") == ("replied", "ready")
+        assert line not in json.dumps(srv.requests[-1]["input"])
+        a.switch_api("fake", providers.CHAT, api_base=chat.url, auth="none")
+        assert a.submit("check") == ("replied", "done")
+    finally:
+        a.close_python()
+        srv.close()
+        chat.close()
+    before, failed, inspected = [r["messages"] for r in chat.requests]
+    assert line not in json.dumps(before)
+    error, = [m["content"] for m in failed if m["role"] == "tool"]
+    assert "ZeroDivisionError" in error and line in error
+    assert source in [m["content"] for m in inspected if m["role"] == "tool"][-1]
+
+
+def test_trim_drops_reasoning_from_later_calls_and_the_editing_turn(tmp_path):
+    srv = FakeResponses([
+        [cell(1, "x = 40")],
+        [cell(2, 'print("long listing")')],
+        [say("Checked the listing"), cell(3, "print(x + 1)")],
+        [say("Keeping the finding"), cell(4, 'context.replace("2.1", "Found it")\ncontext.save()'),
+         cell(5, "print(x + 2)")],
+        [cell(6, "print(x + 3)")],
+        [say("done")],
+    ])
+    a = submit(tmp_path, srv)
+    before, after, next_call = [req["input"] for req in srv.requests[3:]]
+    assert reasoning(before) == ["enc0", "enc1", "enc2"]
+    assert reasoning(after) == ["enc0"]
+    assert reasoning(next_call) == ["enc0", "enc4"]
+    assert reasoning(transcript(a.h)) == ["enc0", "enc4", "enc5"]
+    assert [output.splitlines()[0] for output in results(after)[1:]] == ["41", "42"]
+    assert [i["content"][0]["text"] for i in after if i.get("role") == "assistant"] == [
+        "[Tool summary] Found it", "Checked the listing", "Keeping the finding"]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("edit", ["replace", "append", "reformat"])
+def test_direct_edit_keeps_reasoning_in_the_unchanged_prefix(tmp_path, edit, resume):
+    srv = FakeResponses([[say("first")], [say("second")], [say("done")]])
+    a = agent(tmp_path, srv)
+    try:
+        assert a.submit("one") == ("replied", "first")
+        assert a.submit("two") == ("replied", "second")
+        items = transcript(a.h)
+        if edit == "replace":
+            items[2]["content"][0]["text"] = "revised"
+        elif edit == "append":
+            items.append(a.provider.note("additional context"))
+        (a.h / "transcript.json").write_text(json.dumps({"items": items}, sort_keys=True))
+        if resume:
+            assert a.start()
+        assert a.submit("three") == ("replied", "done")
+    finally:
+        srv.close()
+    sent = srv.requests[-1]["input"]
+    assert reasoning(sent) == (["enc0"] if edit == "replace" else ["enc0", "enc1"])
+    assert sent[2]["content"] == items[2]["content"]
+    assert ("additional context" in developer_texts(sent)) == (edit == "append")
+
+
 def test_bash_only_references_survive_truncation_and_earlier_edits(tmp_path):
     srv = FakeResponses([
         [call("bash", 1, command="echo gone"), call("bash", 2, command="printf 'excerpt%0400d' 42")],
         [shell(3, 'context.remove("1.1")\ncontext.save()')],
-        [shell(4, 'context.replace("1.2", "Keep: " + context.output("1.2")[:7])\ncontext.save()')],
+        [shell(4, '''(ref, size, start), = context.inventory(preview=7)
+assert ref == "1.2" and size == len(context.output(ref))
+context.replace(ref, "Keep: " + start)
+context.save()''')],
         [say("done")],
     ])
     try:
@@ -226,6 +341,8 @@ def test_view_owns_only_its_images_across_parallel_calls_and_trims(tmp_path, pro
     key = "input" if provider == providers.RESPONSES else "messages"
     sent = [r[key] for r in srv.requests]
     assert [len(images(items)) for items in sent] == [1, 5, 3, 3, 2, 1]
+    if provider == providers.RESPONSES:
+        assert reasoning(sent[1]) == ["enc0"]  # view() adds its images after this turn's output.
     assert "_context_image" not in json.dumps(sent)
     # Anthropic adds a cache breakpoint to the last block of some messages on the wire.
     for items in sent:
