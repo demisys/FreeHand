@@ -21,7 +21,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
-from freehand import attachments, export, hooks, inputs, questions, session, ui, workbench_state
+from freehand import attachments, connections, export, hooks, inputs, questions, session, ui, workbench_state
 from freehand.runtime import imagefiles, osutil
 from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, image_part
 from freehand.runtime.context_edit import RESPONSE_CALLS, RESPONSE_RESULTS
@@ -251,7 +251,8 @@ def history(d: Path, records: list[dict[str, Any]] | None = None, first: int = 0
         elif k == "finish":
             out.append({"type": "finish", "summary": e["summary"], "at": e.get("ts")})
         elif k == "edit":
-            keys = ("tokens_before", "tokens_after_est", "before", "after", "viewed", "images_before", "images_after")
+            keys = ("tokens_before", "tokens_after_est", "before", "after", "viewed", "images_before", "images_after",
+                    "rewound_to")
             out.append(edit_event({key: e.get(key) for key in keys}, bool(e.get("you"))))
         elif k in ("compaction", "compaction_failed"):
             out.append({"type": "compaction", "note": ui.compaction_note(e)})
@@ -1496,20 +1497,26 @@ class Controller:
 
     def move(self, connection: Any, model: Any) -> None:
         """Continue this conversation on *model* of another saved connection."""
-        from freehand import connections
-        from freehand.workbench import WorkbenchError
-        if not isinstance(model, str) or not model:
-            raise ControlError("model cannot be set here.")
         try:
-            changes, removed = connections.session_route(
-                connection, model, Path(self.agent.cfg.get("workdir") or self.cwd),
-                self.agent.cfg.get("reasoning_effort"))
-            with self.agent.between_turns():
-                connections.move_session(self.agent, changes, removed)
-                connections.write_session_route(self.dir / "config.json", changes, removed)
-        except (WorkbenchError, ValueError, SessionBusy) as exc:
+            connections.move(self.agent, connection, model)
+        except (ValueError, SessionBusy) as exc:
             raise ControlError(str(exc)) from None
         self.mine()                                  # the move is journaled
+
+    def next_config(self) -> dict[str, Any]:
+        """The session's settings with a model chosen mid-turn already in place."""
+        cfg, model = self.agent.cfg, self.pending.get("model")
+        if not model:
+            return dict(cfg)
+        connection = self.pending.get("connection")
+        if not connection:
+            return {**cfg, "model": model}
+        try:
+            changes, removed = connections.session_route(connection, model, Path(cfg.get("workdir") or self.cwd),
+                                                         cfg.get("reasoning_effort"))
+        except ValueError:                              # no longer usable: said when the turn is over
+            return {**cfg, "model": model}
+        return {**{k: v for k, v in cfg.items() if k not in removed}, **changes}
 
     def configure(self, key: str, value: Any, connection: Any = None, *, between_turns: bool = False) -> None:
         """Validate a session setting now, but never change the model or its instructions halfway through a turn.
@@ -1518,8 +1525,8 @@ class Controller:
         if key != "model" or connection == (self.agent.cfg.get("connection_id") or "current"):
             connection = None
         if key == "reasoning_effort":
-            model = self.pending.get("model") or self.agent.cfg.get("model")
-            offered = session.model_efforts(self.agent.cfg, model)
+            cfg = self.next_config()
+            model, offered = cfg.get("model"), session.model_efforts(cfg)
             if value not in offered:
                 raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
                                    else f"The reasoning effort of {model} cannot be set.")
@@ -1534,6 +1541,11 @@ class Controller:
                 raise ControlError(str(exc)) from None
         elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:
             raise ControlError(f"{key} cannot be set here.")
+        if connection and self.busy and not between_turns:
+            try:
+                connections.prepare_move(self.agent.cfg, connection, value)
+            except ValueError as exc:                    # said now: the running turn would hide a later refusal
+                raise ControlError(str(exc)) from None
         with self.lock:
             if self.busy and not between_turns:
                 if self.persist_user_defaults and key in COMMUNICATION_SETTINGS:
@@ -1548,6 +1560,8 @@ class Controller:
 
     def _apply_setting(self, key: str, value: Any, connection: Any = None, *, deferred: bool = False) -> None:
         self.suggestions.cancel()
+        if key in ("model", "reasoning_effort"):
+            self.agent.sync()                            # another window may have moved the session elsewhere
         if connection:
             self.move(connection, value)
             return
@@ -1567,7 +1581,7 @@ class Controller:
         cfg.update(changes)
         session._atomic_write_json(self.dir / "config.json", cfg)
         self.agent.cfg.update(changes)
-        if key == "progress_updates":
+        if key in ("progress_updates", "model"):     # the prompt can name prices of the model
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled
         if self.persist_user_defaults:

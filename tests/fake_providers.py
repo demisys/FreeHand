@@ -110,7 +110,7 @@ class FakeAnthropic(_Server):
 
     def events(self, blocks, stop, model, details=None):
         yield "message_start", {"type": "message_start", "message": {
-            "id": "msg_1", "type": "message", "role": "assistant", "model": model, "content": [],
+            "id": f"msg_{len(self.requests)}", "type": "message", "role": "assistant", "model": model, "content": [],
             "stop_reason": None, "stop_sequence": None, "usage": {**self.usage, "output_tokens": 1}}}
         for i, b in enumerate(blocks):
             if b["type"] == "text":

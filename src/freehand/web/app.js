@@ -3468,8 +3468,9 @@ function modelName(name, text) {
 // shortest limit and hovering lists them all; a service that reports nothing is a name only.
 const serviceLimits = { name: null, item: null, at: 0, asking: false, drawn: "" };
 function limitName(w) {
-  return w.minutes >= 10080 ? "Weekly limit" : w.minutes >= 1440 ? `${Math.round(w.minutes / 1440)}-day limit`
+  const name = w.minutes >= 10080 ? "Weekly limit" : w.minutes >= 1440 ? `${Math.round(w.minutes / 1440)}-day limit`
     : w.minutes ? `${Math.round(w.minutes / 60)}h limit` : "Limit";
+  return w.part ? `${name} · ${w.part}` : name;       // a week can have a limit for one model beside that for all
 }
 function resetsIn(t) {
   const mins = Math.max(0, Math.round((t * 1000 - Date.now()) / 60000)), d = Math.floor(mins / 1440);
@@ -3479,7 +3480,7 @@ function resetsIn(t) {
 function paintService() {
   const name = serviceLimits.name, item = serviceLimits.item, node = $("service"), card = $("service-card");
   const windows = item && item.state === "ok" ? item.windows : [];
-  const left = (w) => Math.round(100 - w.used_percent);
+  const left = (w) => Math.max(0, Math.round(100 - w.used_percent));      // paid extra use goes past 100%
   const ring = (n) => {
     const mark = el("span", "quota-ring" + (n <= 10 ? " low" : ""));
     mark.style.setProperty("--left", String(n));

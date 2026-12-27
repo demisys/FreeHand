@@ -172,7 +172,7 @@ jobs:
       - run: |
           uv run --no-project --python 3.9 python -I -c "
           import sys; sys.path.insert(0, 'src/freehand/runtime')
-          import agent, providers, auth, shellenv, osutil, wsclient, calltrace
+          import agent, providers, auth, shellenv, osutil, wsclient, calltrace, claude, claude_relay
           print('runtime imports on', sys.version.split()[0])"
 
   install-script:

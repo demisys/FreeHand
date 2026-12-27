@@ -23,8 +23,8 @@ Set defaults through Freehand's normal configuration, or put per-process overrid
 freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model acp
 ```
 
-Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. ACP model/mode
-selectors are not exposed in this version. Clients launched outside a terminal may have a different `PATH` and
+Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. ACP modes are not
+exposed in this version. Clients launched outside a terminal may have a different `PATH` and
 environment; use an absolute executable path and arrange for any required API-key environment variable to be
 inherited. Do not put keys in command-line arguments.
 
@@ -86,6 +86,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   an `effort` select in `configOptions`. Send `sessionId`, `configId: "effort"` and an advertised `value`. The response
   contains the updated `configOptions`. Changes persist in this session only. During a prompt the selected
   level applies after the turn ends, even if the client cancels it.
+  Both also return a `model` select: the models of the session's connection and those of the other saved connections,
+  whose name is the option's `description`. Picking one of those moves the session to that connection (see
+  [config.md](config.md)); one that cannot sign its requests is refused. When a move picked during a prompt fails after
+  it, a `config_option_update` gives the model the session is still on.
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.

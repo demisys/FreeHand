@@ -16,7 +16,7 @@ git diff | freehand -p -  # headless: the task is read from standard input
 freehand check            # a few small live requests that confirm the sign-in works end to end
 freehand --provider anthropic        # Claude through the Anthropic API (ANTHROPIC_API_KEY)
 freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --model <id> --api-key-env OPENROUTER_API_KEY
-freehand models           # the models you can use (--provider for another provider's, --sync to refresh catalog)
+freehand models           # the models you can use, of every saved connection (--provider: all of one provider's)
 freehand skills           # the skills a session here is told about
 freehand acp              # ACP v1 over stdio for editors and other clients (see acp.md)
 freehand web              # the same sessions in a browser window (see below)
@@ -45,9 +45,10 @@ estimates costs from token totals at standard rates. `+ unpriced` means some usa
 |---|---|---|
 | OpenAI Responses (default) | none | `freehand login` (ChatGPT plan), `freehand login openai` or `OPENAI_API_KEY` |
 | Anthropic Messages | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
+| Claude subscription (experimental) | `--provider claude` | Claude Code's sign-in; `freehand login claude` checks it |
 | OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
 
-Claude subscriptions cannot be used; Claude models need an API key.
+A Claude subscription is used through the Claude Code installed on your computer: [claude.md](claude.md).
 
 Choose a frontier model, such as GPT-6-astra, Claude Opus 5.5 or Gemini 4 Carbon. Freehand leaves the decisions to the
 model; with lower-tier models (GPT-6 Sol, Claude Sonnet 5.5, DeepSeek V4.1 Flash) the paper found each model's
@@ -563,6 +564,24 @@ A single-cell trim avoids sending scratch output back to the model before the sa
 the model can filter it locally to show just the results it needs. Editing recent history leaves more of the
 request available for prefix caching, but a matching prefix does not guarantee a cache hit. For older history,
 one larger edit can avoid reprocessing the same retained material after several small edits.
+
+### Rewinding with Claude Code
+
+Sessions on a Claude subscription (`"provider": "claude"`) rewind instead of trimming, because Claude Code can only
+continue a conversation natively from one of its earlier points. `context.rewind(12, notes, keep=[...])` cuts the
+conversation back to the end of turn 12 and goes on from there with the model's notes, verbatim copies of the results
+in `keep`, and the current request. It works like an automatic compaction, except that the model decides when to do it
+and writes the notes itself, so it is not interrupted in the middle of its work. What stays is still read from the
+cache.
+
+For every 100,000 tokens that are added, Freehand asks the model once after a call and once with a new request whether
+rewinding would cost less than keeping the history. In long series of independent tasks this made sessions 25 to 30%
+cheaper, and 13 to 32% slower on average; where each step builds on the last one, it saved nothing.
+
+The whole conversation stays visible to you, and you can still go back to your earlier messages: the transcript from
+before each rewind is kept in `<session>/log/outputs/rewind-*.json`. (Not after a move to an API with another
+transcript format, nor to the messages of headless runs.) Set `"context_rewind": false` in
+`~/.freehand/config.json` to have new sessions trim like those of the other providers.
 
 ### Viewing and trimming images
 

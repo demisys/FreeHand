@@ -7,6 +7,7 @@
     "Override context_window": "覆盖上下文窗口", "Override max_output_tokens": "覆盖输出 Token 上限",
     "Override request_extra": "覆盖请求参数", "Custom compatible service": "自定义兼容服务",
     "ChatGPT sign-in": "ChatGPT 登录", "Ollama (local)": "Ollama（本地）", "LM Studio (local)": "LM Studio（本地）",
+    "Claude subscription": "Claude 订阅", "Claude Code (your API settings)": "Claude Code（你的 API 设置）",
     "Current connection": "当前连接", "Gateway": "网关",
     "Through your gateway": "通过你的网关", "Authentication": "认证方式",
     "Endpoint key": "接口密钥", "Available models": "可用模型",
@@ -575,7 +576,8 @@
   });
   patterns.push(
     [/^(\d+)% left$/, "剩余 $1%"], [/^Resets in (.+)$/, "$1 后重置"], [/^(\d+)h limit$/, "$1 小时限额"],
-    [/^(\d+)-day limit$/, "$1 天限额"], [/^Weekly limit$/, "每周限额"],
+    [/^(\d+)-day limit$/, "$1 天限额"], [/^Weekly limit$/, "每周限额"], [/^Limit$/, "限额"],
+    [/^Weekly limit · (.+)$/, "每周限额 · $1"], [/^(\d+)h limit · (.+)$/, "$1 小时限额 · $2"], [/^Limit · (.+)$/, "限额 · $1"],
     [/^(.+) · Through your gateway$/, "$1 · 通过你的网关"],
     [/^(.+) · The (.+) API, at (.+)$/, "$1 · $2 接口，地址 $3"],
     [/^(.+) · The (.+) API$/, "$1 · $2 接口"],

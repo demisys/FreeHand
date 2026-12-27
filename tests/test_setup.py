@@ -54,7 +54,8 @@ def test_print_mode_without_credentials_says_how_to_get_them_and_sends_nothing(t
     err = capsys.readouterr().err
     assert "freehand login " in err and "freehand login openai" in err and "freehand login anthropic" in err
     assert cli.main(["--provider", "anthropic", "-p", "say hi"]) == 2
-    assert "freehand login anthropic" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "freehand login anthropic" in err and "freehand login claude" in err
     assert not list(session.sessions_dir().iterdir())                         # no session is left behind
 
 

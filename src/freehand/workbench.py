@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, attachments, gitpaths, limits, safepath, session, workbench_state
-from freehand.runtime import auth, filetools, osutil, python_repl
+from freehand.runtime import auth, filetools, osutil, providers, python_repl
 from freehand.terminals import Terminal
 
 
@@ -357,7 +357,6 @@ def validate_advanced(values: dict) -> None:
             require(isinstance(key_env, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key_env),
                     "Choose the environment variable containing the gateway key.")
         elif key == "provider":
-            from freehand.runtime import providers
             require(value in providers.PROVIDERS, "Unknown provider.")
         elif key == "auth":
             require(value in ("auto", "chatgpt", "api_key", "google", "none"), "Unknown authentication method.")
@@ -508,10 +507,15 @@ class Workbench:
             return {"items": rows,
               "note": "Local session estimates, not a provider bill or remaining subscription quota."}
         if action == "limits":
-            rows = []
+            rows, settings = [], session.load_settings()
+            profiles = settings.get("connections")
+            configs = [p.get("config") for p in (profiles.values() if isinstance(profiles, dict) else ())
+                       if isinstance(p, dict)]
+            used = [c.get("provider") for c in (settings, *configs) if isinstance(c, dict)]
             for cred in self.hub.credentials():      # a service nothing can report on has no row: none is made up
                 found = limits.read(cred["id"], data.get("fresh") == "1") if cred["present"] else None
-                if found:
+                # Claude Code can be installed for other uses than Freehand's
+                if found and (found["state"] != "unknown" or cred.get("provider") in used):
                     rows.append({"id": cred["id"], "name": cred["name"], **found})
             return {"items": rows}
         if action == "model-metadata":
@@ -524,7 +528,7 @@ class Workbench:
             return {"values": {k: v for k, v in settings.items() if k in ADVANCED},
                     "defaults": {"models": session.DEFAULT_MODELS,
                                  "reasoning_effort": session.DEFAULT_CONFIG["reasoning_effort"]},
-                    "providers": ["openai-responses", "openai-chat", "anthropic", "copilot"]}
+                    "providers": ["openai-responses", "openai-chat", "anthropic", "copilot", "claude"]}
         if action == "skills":
             root = auth.home() / "skills"
             rows = []
@@ -695,6 +699,9 @@ class Workbench:
                         settings.pop(key, None)
                     else:
                         settings[key] = value
+                if settings.get("provider") == providers.CLAUDE:
+                    problem = providers.Claude.check_settings(settings)
+                    require(not problem, problem or "")
                 session.sync_connection(settings)
                 session.write_settings(settings)
             return {"ok": True}

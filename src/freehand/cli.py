@@ -112,7 +112,8 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     from freehand import session
     store = auth.Store()
     from freehand.runtime import copilot
-    others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+    others = (store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEY_SERVICES.values())
+              or session.load_settings().get("provider") == providers.CLAUDE)
     store.set_api_key(name, key)
     said = [f"Saved in {store.path} (only your account can read it). It is used when "
             f"{name} is not set in the environment."]
@@ -264,7 +265,56 @@ def login_copilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_claude() -> str:
+    """Whether Claude Code can be used, in words. Raises claude.ClaudeError, which says what to do, if it cannot."""
+    from freehand import session
+    from freehand.runtime import claude
+    api_settings = session.load_settings().get("claude_api_settings") is True
+    plan = claude.describe(api_settings)["plan"]
+    if api_settings:
+        return ("Claude Code is ready. It gets the API settings of your environment (claude_api_settings in "
+                f"{session.settings_path()}), so its use can be billed to an API account.")
+    signed_in = f"Claude Code is signed in ({plan})." if plan else "Claude Code is signed in."
+    return (f"{signed_in}\nFreehand runs the Claude Code installed on this computer, and its requests "
+            "count toward your Claude plan. To change the sign-in, run `claude`.")
+
+
+def login_claude(args: argparse.Namespace) -> int:
+    """Only looks whether Claude Code is signed in: signing in and out is its own business."""
+    from freehand import session
+    from freehand.runtime import claude
+    try:
+        print(check_claude())
+    except claude.ClaudeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if args.default:
+        session.set_default_provider(providers.CLAUDE)
+        print("New sessions use the Claude subscription.")
+    else:
+        print("Use `freehand --provider claude`, or `freehand login claude --default` for new sessions.")
+    return 0
+
+
+def claude_usage_line() -> str:
+    """How much of the Claude plan's limits is used, as Claude Code reported it last; "" if that is not known."""
+    from freehand import limits
+    found = limits.read("claude") or {}
+    if found.get("state") != "ok":
+        return ""
+    said = []
+    for window in found["windows"]:
+        name = {300: "5 hours", 10080: "week"}.get(window["minutes"], "")
+        name, resets = " · ".join(filter(None, (name, window.get("part")))), window["resets_at"]
+        said.append(f"{name} {window['used_percent']:g}% used" + (
+            f" (resets {time.strftime('%a %d %b %H:%M', time.localtime(resets))})" if resets else ""))
+    reported = time.strftime("%a %d %b %H:%M", time.localtime(found["checked"]))
+    return f"Claude plan, as reported {reported}: {', '.join(said)} · Manage usage: {found['manage']}"
+
+
 def cmd_login(args: argparse.Namespace) -> int:
+    if args.service == "claude" and not args.key_env:
+        return login_claude(args)
     if args.service == "copilot" and not args.key_env:
         return login_copilot(args)
     if args.service in GOOGLE_SERVICES and not args.key_env:
@@ -358,14 +408,30 @@ def cmd_status(args: argparse.Namespace) -> int:
     if copilot_ready:
         print("GitHub Copilot: configured (official runtime verifies credentials when used).")
     settings = session.load_settings()
+    from freehand.runtime import claude
+    uses_claude = False
+    if claude.find_program():
+        if settings.get("provider") == providers.CLAUDE:            # looking takes a second, so only if it matters
+            try:
+                claude.describe(settings.get("claude_api_settings") is True)
+                uses_claude = True
+                print("Claude Code: ready.")
+            except claude.ClaudeError as exc:
+                print(exc)
+        else:
+            print("Claude Code: installed (`freehand login claude` checks its sign-in).")
+        usage = claude_usage_line()
+        if usage:
+            print(usage)
     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found or copilot_ready else 1
+    return 0 if signed_in or found or copilot_ready or uses_claude else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
-    """The models of the provider new sessions use (or --provider), with whatever credential a session would."""
+    """The models a new session can use: the default connection's (its saved list, else what its service lists) and the
+    other saved connections'. With --provider, everything that one lists."""
     from freehand import connections, session
     if getattr(args, "sync", False):
         try:
@@ -378,8 +444,31 @@ def cmd_models(args: argparse.Namespace) -> int:
         else:
             print("Catalog sync is disabled (`model_catalog_url` is empty/null) or returned no entries.")
         return 0
-    settings, gw = session.load_settings(), None if args.provider else session.gateway()
-    name = args.provider or settings.get("provider") or providers.RESPONSES
+    if args.provider:
+        return print_models(listed_models(args.provider))
+    cfg = session.new_config(Path.cwd(), interactive=True)
+    saved = connections.saved_models(cfg)
+    rows = [(name, name) for name in saved] if saved is not None else listed_models(None)
+    # What --model and /model take besides: a list saved in Settings, or the model a connection is set to.
+    others = [(name, name) for name, _, _ in connections.other_models(cfg)]
+    if rows is None and not others:
+        return 1
+    listed = {name for name, _ in rows or ()}
+    return print_models([*(rows or ()), *dict.fromkeys(row for row in others if row[0] not in listed)])
+
+
+def print_models(rows: list[tuple[str, str]] | None) -> int:
+    for slug, name in rows or ():
+        print(slug if name == slug else f"{slug}  ({name})")
+    return 1 if rows is None else 0
+
+
+def listed_models(provider: str | None) -> list[tuple[str, str]] | None:
+    """The models that *provider*, else the default connection, lists now, with their names. None, with the reason on
+    stderr, when it cannot be asked."""
+    from freehand import connections, session
+    settings, gw = session.load_settings(), None if provider else session.gateway()
+    name = provider or settings.get("provider") or providers.RESPONSES
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         try:
@@ -387,10 +476,16 @@ def cmd_models(args: argparse.Namespace) -> int:
             copilot.remember(result["status"])
         except copilot.CopilotError as exc:
             print(f"Could not list Copilot models: {exc}", file=sys.stderr)
-            return 1
-        for model in result["models"]:
-            print(model["slug"])
-        return 0
+            return None
+        return [(m["slug"], m["slug"]) for m in result["models"]]
+    if name == providers.CLAUDE:
+        from freehand.runtime import claude
+        try:
+            offered = claude.describe(settings.get("claude_api_settings") is True)["models"]
+        except claude.ClaudeError as exc:
+            print(exc, file=sys.stderr)
+            return None
+        return [(m["slug"], m["name"]) for m in offered]
     prov = providers.get(name)
     mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
     base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
@@ -398,7 +493,7 @@ def cmd_models(args: argparse.Namespace) -> int:
                                  or (mine and settings.get("api_key_env"))}, prov) or "")
     if not base:
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
-        return 1
+        return None
     try:
         if name == providers.RESPONSES and not gw and auth.Store().has_login():
             # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s
@@ -410,12 +505,12 @@ def cmd_models(args: argparse.Namespace) -> int:
             key = providers.request_key(env)
             if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
                 print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
-                return 1
+                return None
             if name == providers.ANTHROPIC:
                 if not key:  # the SDK would fall back to ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN for this address
                     print(f"Set {env}." if env else 'Name the variable that holds the key for this address '
                           '("api_key_env" in config.json).', file=sys.stderr)
-                    return 1
+                    return None
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}
                           for m in session.refresh_models(key, base, name, timeout=5)]
             else:
@@ -423,16 +518,15 @@ def cmd_models(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001  (a sign-in problem, the network, a service without a model list)
         _, message = connections.discovery_error(exc)
         print(message, file=sys.stderr)
-        return 1
-    for m in models:
-        print(m["slug"] if m["name"] == m["slug"] else f"{m['slug']}  ({m['name']})")
-    return 0
+        return None
+    return [(m["slug"], m["name"]) for m in models]
 
 
 def _tool_outputs(items: list[dict[str, Any]], prov_name: str) -> list[str]:
-    if prov_name == providers.RESPONSES:
+    kind = providers.transcript_format(prov_name)
+    if kind == providers.RESPONSES:
         return [str(i.get("output") or "") for i in items if i.get("type") in providers.RESPONSE_RESULTS]
-    if prov_name == providers.ANTHROPIC:
+    if kind == providers.ANTHROPIC:
         return [str(b.get("content") or "") for i in items
                 if i.get("role") == "user" and isinstance(i.get("content"), list)
                 for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
@@ -503,7 +597,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         except auth.NeedLogin as exc:
             print(exc, file=sys.stderr)
             return 1
-        print(f"Freehand {__version__} check: {prov_name} at {base}")
+        where = "Claude subscription" if prov_name == providers.CLAUDE else f"{prov_name} at {base}"
+        print(f"Freehand {__version__} check: {where}")
         slugs = []
         try:
             if prov_name == providers.COPILOT:
@@ -511,6 +606,9 @@ def cmd_check(args: argparse.Namespace) -> int:
                 result = copilot.invoke("models")
                 copilot.remember(result["status"])
                 listed = result["models"]
+            elif prov_name == providers.CLAUDE:
+                from freehand.runtime import claude
+                listed = claude.describe(cfg.get("claude_api_settings") is True)["models"]
             else:
                 listed = sess.refresh_models(key or "", base, prov_name)
             slugs = [str(m.get("slug")) for m in listed if m.get("slug")]
@@ -767,6 +865,8 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
             print(f"Ignored for a resumed session: {', '.join('--' + k.replace('_', '-') for k in bound)}.", file=sys.stderr)
         # model and effort apply to it, without becoming defaults
         session.apply_run_overrides(app.agent.cfg, {k: v for k, v in overrides.items() if k not in bound})
+        if overrides:
+            app.agent.load_prompt()                  # it can name prices of the model
     try:
         return app.run()
     except Exception as exc:                         # the class exists on Windows only, so it is known by its name
@@ -1438,17 +1538,20 @@ def main(argv: list[str] | None = None) -> int:
                              "potentially higher cost, on supported models only)")
     parser.add_argument("--provider", choices=list(providers.PROVIDERS),
                         help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
-                             "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
+                             "(ANTHROPIC_API_KEY), Copilot (official SDK), Claude subscription (runs the Claude Code "
+                             "installed on this computer), or OpenAI-compatible Chat Completions "
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
-                                     "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
+                                     "`login openai`, `login anthropic`, sign in with `login copilot`, or check Claude "
+                                     "Code's sign-in with `login claude`")
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", "claude", *KEY_SERVICES,
                                                                      *GOOGLE_SERVICES],
                    help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
-                        "vertex and vertex-claude use the Google Cloud sign-in")
+                        "vertex and vertex-claude use the Google Cloud sign-in; claude checks that Claude Code is "
+                        "signed in")
     p.add_argument("--key-env", metavar="NAME", help="save a key under this variable's name instead, for a gateway "
                    'or another service that config.json names with "api_key_env"')
     p.add_argument("--default", action="store_true", help="make this the provider of new sessions")
@@ -1469,7 +1572,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
     p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
     p.add_argument("--provider", choices=list(providers.PROVIDERS),
-                   help="default: the provider of new sessions")
+                   help="all models of this provider (default: those of every saved connection)")
     p.add_argument("--sync", action="store_true",
                    help="refresh models.json context windows and pricing from the model catalog (models.dev)")
     p.add_argument("--catalog-url", help="override the catalog JSON URL for --sync")

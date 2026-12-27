@@ -3,6 +3,7 @@
 Each provider keeps the transcript in its own API's native format, so what the model edits in transcript.json is what
 is sent. The agent loop only uses this interface:
 
+  transcript_format           whose native format its transcript has: RESPONSES, ANTHROPIC or CHAT
   image_part                  what an image is called in this API's transcript format (fills {image_part} in the prompt)
   transcript_schema           the item fields and tool pairing keys for this API (fills {transcript_schema})
   user(parts)                 a user message from Responses-style parts (input_text / input_image)
@@ -37,24 +38,31 @@ import urllib.request
 import uuid
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth, imagefiles, osutil as _osutil
     from .calltrace import mark_cache_points
-    from .context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content, valid_call_id
+    from .compaction import SummaryRequest, fingerprint, overflow, user_start
+    from .context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content, valid_call_id, without_costs
     from .images import image_mime
+    from .claude import RESULT_CHARS, TOOL_PREFIX, hour_tokens, remember_usage, sound_time
     from .python_repl import python_only
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     import imagefiles  # noqa: E402
     import osutil as _osutil  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
-    from context_edit import RESPONSE_CALLS, RESPONSE_RESULTS, map_content, valid_call_id  # noqa: E402
+    from compaction import SummaryRequest, fingerprint, overflow, user_start  # noqa: E402
+    from context_edit import (RESPONSE_CALLS, RESPONSE_RESULTS, map_content, valid_call_id,  # noqa: E402
+                              without_costs)
     from images import image_mime  # noqa: E402
+    from claude import RESULT_CHARS, TOOL_PREFIX, hour_tokens, remember_usage, sound_time  # noqa: E402
     from python_repl import python_only  # noqa: E402
 
-COPILOT = "copilot"
+COPILOT, CLAUDE = "copilot", "claude"
+CLAUDE_LIMIT_CODE = "claude_plan_limit_reached"     # the error code of a call that the limits of a Claude plan ended
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
 
 
@@ -235,9 +243,11 @@ _REDIRECT_ERROR = "The API returned a redirect. Configure the final API address 
 class HTTPStatusError(Exception):
     """An API answered with an error status. call_model turns it into a ModelError and decides on retries."""
 
-    def __init__(self, status: int, body: str, retry_after: float | None = None) -> None:
+    """*final*: not to be sent again, e.g. because the program that sent it has retried already."""
+
+    def __init__(self, status: int, body: str, retry_after: float | None = None, final: bool = False) -> None:
         super().__init__(f"HTTP {status}")
-        self.status, self.body, self.retry_after = status, body, retry_after
+        self.status, self.body, self.retry_after, self.final = status, body, retry_after, final
 
 
 def _retry_after(headers: Any) -> float | None:
@@ -370,7 +380,7 @@ def _response_arguments(item: dict[str, Any]) -> str:
 class Responses:
     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
 
-    name = RESPONSES
+    name = transcript_format = RESPONSES
     PERSISTENT_MODELS = {"gpt-6.3-astra"}
     TIMING = ("reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output")
     api_base = "https://api.openai.com/v1"
@@ -541,7 +551,7 @@ class Responses:
         effort = cfg.get("reasoning_effort") or "medium"
         persistent = effort == "persistent"
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(_wire_items(imagefiles.outgoing(agent, self.name)))
+                 for it in self.sendable(_wire_items(imagefiles.outgoing(agent, self.transcript_format)))
                  if persistent or it.get("type") not in self.TIMING]
         status = agent.meta.get("pending_status_line")
         if status and cfg.get("status_line", True):
@@ -1104,7 +1114,7 @@ class Chat:
     """OpenAI-compatible Chat Completions (OpenRouter, Gemini, DeepSeek, Kimi, Qwen, vLLM, Ollama, ...). The transcript
     is the `messages` list without the system message, which comes from prompt.md."""
 
-    name = CHAT
+    name = transcript_format = CHAT
     api_base = ""                 # no default: set api_base for the service you use
     api_key_env = "OPENAI_API_KEY"
     image_part = "an image_url part"
@@ -1236,7 +1246,7 @@ class Chat:
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(_wire_items(imagefiles.outgoing(agent, self.name))):
+        for it in self.normalize_parts(_wire_items(imagefiles.outgoing(agent, self.transcript_format))):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
@@ -1483,7 +1493,7 @@ class Anthropic:
     """Claude through the Messages API, using the official `anthropic` SDK. The transcript is the `messages` list
     (assistant turns are kept exactly as returned, thinking blocks and signatures included)."""
 
-    name = ANTHROPIC
+    name = transcript_format = ANTHROPIC
     api_base = "https://api.anthropic.com"
     api_key_env = "ANTHROPIC_API_KEY"
     image_part = "an image block"
@@ -1727,7 +1737,7 @@ class Anthropic:
         model = cfg["model"]
         old = claude_name(model).startswith(NO_ADAPTIVE_THINKING)
         max_tokens = int(cfg.get("max_output_tokens") or (64000 if old else MAX_TOKENS))
-        outgoing = _wire_items(imagefiles.outgoing(agent, self.name))
+        outgoing = _wire_items(imagefiles.outgoing(agent, self.transcript_format))
         messages = self.materialize_images(self.joined_results(self.sendable(outgoing)),
                                            cfg.get("workdir") or "/app")
         system = takes_system(model)
@@ -1944,7 +1954,7 @@ class Copilot(Chat):
         if self.bridge is None:
             self.bridge = copilot.Bridge()
         body = {"model": cfg["model"], "prompt": agent.prompt,
-                "items": _wire_items(imagefiles.outgoing(agent, self.name)),
+                "items": _wire_items(imagefiles.outgoing(agent, self.transcript_format)),
                 "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
         agent.sending(body, "items")
         agent._last_transport = "copilot-sdk"
@@ -1969,11 +1979,522 @@ class Copilot(Chat):
             agent._resp = None
 
 
-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot}
+TOLD = "[harness] Earlier part of this conversation, oldest first, shown as text. The tool calls in it have already run"
+TOLD_CALLS = "; make new ones with the tool, not in this format."
+TOLD_OPEN = " If its latest user request is unfinished, continue with it."
+MEANWHILE = "[harness] The user sent this message while you were working:"
+
+
+class Claude(Anthropic):
+    """The Claude Code that the person installed and signed in to (claude.py), with Anthropic's transcript format.
+
+    Claude Code keeps the conversation itself and only takes new messages. So each call compares the transcript with
+    what was delivered before. New items at its end are passed on. After an edit, a copy of Claude Code's session goes
+    on from the last position before it, or a new session starts, and the rest is told as text."""
+
+    name = CLAUDE
+    api_key_env = None                      # Claude Code signs in by itself
+    IDLE_SECONDS = 300                      # a waiting process takes memory; starting one takes a second
+    ATTEMPTS = 3                            # positions to try before a new session
+    # What prompt.md says about being sent the transcript, and what is true here.
+    RESENT = ("if the file changes, your version is what gets sent next.",
+              "if the file changes, the conversation goes on from\n"
+              "your version. Everything from your first change onward is then sent to you again as text.")
+    FRAMEWORK = ("The framework writes it after every turn", "Freehand, the framework that runs your tool calls, "
+                 "writes it after every turn")
+
+    def __init__(self) -> None:
+        self._code: Any = None
+        self._settings: Any = None          # what the process was started with
+        self._state_id: str | None = None   # the state on disk that describes the process
+        self._idle: threading.Timer | None = None
+        self._limit: dict[str, Any] = {}    # the plan's, as reported last during this call
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        if self._idle is not None:
+            self._idle.cancel()
+        code, self._code = self._code, None
+        if code is not None:
+            code.close()
+
+    def rest(self) -> None:
+        """The turn has ended. The next message is the person's: it cannot go into the result of a call that Claude
+        Code may still wait for."""
+        code = self._code
+        if code is None or code.calls:
+            self.close()
+            return
+
+        def expire() -> None:
+            with self._lock:
+                if self._idle is timer:             # else the next message has come first
+                    self.close()
+        timer = self._idle = threading.Timer(self.IDLE_SECONDS, expire)
+        timer.daemon = True
+        timer.start()
+
+    def add_note(self, agent: Any, text: str) -> None:
+        # Always an item of its own: adding to one that has been delivered would be an edit.
+        agent.items.append({"role": "system", "content": text})
+
+    def adapt_prompt(self, prompt: str) -> str:
+        """prompt.md as it is true with Claude Code, which introduces the model itself and has its own tool names."""
+        prompt = re.sub(r"\AYou are a coding agent\. You run inside a minimal framework.*\n+", "", prompt)
+        for general, here in (self.RESENT, self.FRAMEWORK):
+            prompt = prompt.replace(general, here, 1)
+
+        def full_names(line: re.Match[str]) -> str:
+            return line[1] + ", ".join(TOOL_PREFIX + name for name in line[2].split(", ")) + "."
+        return re.sub(r"(?m)^(Tools?: )([\w, ]+)\.$", full_names, prompt, count=1)
+
+    @staticmethod
+    def without_known(text: str) -> str:
+        """A session's first message without the lines about the environment that Claude Code gives the model as well.
+        The transcript keeps them for other providers, which a session can switch to."""
+        found = re.match(r"<context>\n<environment>\n(.*?)</environment>", text, re.DOTALL)
+        if not found:
+            return text
+        return text[:found.start(1)] + re.sub(r"(?m)^(cwd|os|date): .*\n", "", found[1]) + text[found.end(1):]
+
+    def digest(self, resp: dict[str, Any],
+               keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+        items, calls, text = [], [], ""
+        for message in resp.get("output") or []:
+            if message["role"] == "system":
+                items.append(message)
+                continue
+            blocks, called, said = super().digest({**resp, "output": message["content"]}, keep_reasoning)
+            items += [{**item, "role": message["role"]} for item in blocks]
+            if message["role"] == "assistant":
+                calls += [call for call in called if call["call_id"] in resp["calls"]]
+                text += said
+        return items, calls, text
+
+    # ---- what is compared and sent -------------------------------------------------------------------------------- #
+    @staticmethod
+    def check_items(items: list[dict[str, Any]]) -> None:
+        """Refuse a badly edited transcript as the API does, so that the agent goes back to the one before."""
+        def wrong(where: str, what: str) -> HTTPStatusError:
+            return HTTPStatusError(400, f"{where}: {what}", final=True)
+
+        def check(content: Any, where: str) -> None:
+            if content is None or isinstance(content, str):
+                return
+            if not isinstance(content, list):
+                raise wrong(where, "must be a string or a list of content blocks")
+            for i, block in enumerate(content):
+                at = f"{where}.{i}"
+                if not isinstance(block, dict):
+                    raise wrong(at, "must be a content block (an object)")
+                kind = block.get("type")
+                if kind not in ("text", "image", "document", "search_result", "tool_use", "tool_result", "thinking",
+                                "redacted_thinking"):
+                    raise wrong(at, f"unknown content block type {kind!r}")
+                if kind == "text" and not isinstance(block.get("text"), str):
+                    raise wrong(at, "text must be a string")
+                if kind == "tool_use" and not (isinstance(block.get("id"), str) and isinstance(block.get("name"), str)):
+                    raise wrong(at, "tool_use needs id and name")
+                if kind == "tool_result":
+                    if not isinstance(block.get("tool_use_id"), str):
+                        raise wrong(at, "tool_result needs tool_use_id")
+                    check(block.get("content"), f"{at}.content")
+
+        for i, item in enumerate(items):
+            if item.get("role") not in ("user", "assistant", "system"):
+                raise wrong(f"messages.{i}", "role must be user, assistant or system")
+            check(item.get("content"), f"messages.{i}.content")
+
+    def plain(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The transcript as it matters to Claude Code: without reasoning, which it keeps itself and which nobody can
+        change. `asked` marks the person's own messages."""
+        out = []
+        for raw, item in zip(items, _wire_items(items)):
+            content = item.get("content")
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+            out.append({"role": item.get("role"), "asked": user_start(raw), "content": [
+                {k: v for k, v in block.items() if k != "cache_control"} for block in blocks
+                if block["type"] not in ("thinking", "redacted_thinking")]})
+        for item in out:            # the output of a `!command` can come before the first message
+            if item["role"] == "assistant":
+                break               # what looks like it later was pasted by the person
+            for block in item["content"][:1]:
+                if block["type"] == "text":
+                    block["text"] = self.without_known(block["text"])
+        return self.sendable(out)
+
+    @staticmethod
+    def marks(items: list[dict[str, Any]]) -> list[str]:
+        return [fingerprint([item["role"], item["content"]])[:16] for item in items]
+
+    def with_images(self, items: list[dict[str, Any]], workdir: str) -> list[dict[str, Any]]:
+        def inline(blocks: list[Any]) -> list[Any]:
+            told = {"type": "text", "text": "[harness] image not sent: only a file or inline data can be, not a URL."}
+            return [told if isinstance(b, dict) and b.get("type") == "image" and b["source"]["type"] == "url" else b
+                    for b in blocks]
+        return [map_content(item, inline) for item in self.materialize_images(items, workdir)]
+
+    @staticmethod
+    def told(items: list[dict[str, Any]], aside: bool = False) -> list[dict[str, Any]]:
+        """Items as one user message: up to the model's last words or tool result as text, the rest as it is.
+        *aside*: a side request, which neither calls tools nor goes on with the task."""
+        def is_history(item: dict[str, Any]) -> bool:
+            return item["role"] == "assistant" or any(b.get("type") == "tool_result" for b in item["content"])
+
+        end = max((i + 1 for i, item in enumerate(items) if is_history(item)), default=0)
+        heading = TOLD + ("." if aside else TOLD_CALLS)
+        if not aside and not any(item["asked"] for item in items[end:]):
+            heading += TOLD_OPEN
+        blocks: list[dict[str, Any]] = [{"type": "text", "text": heading}] if end else []
+
+        def tell(label: str, content: Any) -> None:
+            for block in [{"type": "text", "text": content}] if isinstance(content, str) else content:
+                if block.get("type") == "text":
+                    text = block["text"] if block["text"].startswith("[harness]") else f"[{label}]: {block['text']}"
+                    if blocks[-1]["type"] == "text":
+                        blocks[-1] = {"type": "text", "text": f"{blocks[-1]['text']}\n\n{text}"}
+                    else:
+                        blocks.append({"type": "text", "text": text})
+                elif block.get("type") == "tool_use":
+                    arguments = json.dumps(block.get("input"), ensure_ascii=False)
+                    name = str(block.get("name")).removeprefix(TOOL_PREFIX)     # an edit can have added it
+                    tell("Assistant tool call", f"{TOOL_PREFIX}{name}({arguments})")
+                elif block.get("type") == "tool_result":
+                    tell("Tool result", block.get("content") or "(no output)")
+                else:
+                    blocks.append(block)
+
+        for item in items[:end]:
+            tell(str(item["role"]).title(), item["content"])
+        blocks += [block for item in items[end:] for block in item["content"]]
+        # A message that begins with a line like "/compact" can be taken as a command of Claude Code.
+        return [{**b, "text": "\n" + b["text"]} if b.get("type") == "text" and b["text"].startswith("/") else b
+                for b in blocks]
+
+    @staticmethod
+    def results(calls: list[str], items: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        """The tool results that Claude Code waits for, or None if the items are not just those. What else has come
+        since travels with the last one: Claude Code takes no message before the calls have ended. None also if that
+        is not possible, because a result can only hold text and images."""
+        found: dict[str, dict[str, Any]] = {}
+        others: list[dict[str, Any]] = []
+        for item in items:
+            if item["role"] == "assistant":
+                return None
+            if item["asked"]:
+                others.append({"type": "text", "text": MEANWHILE})
+            for block in item["content"]:
+                if block.get("type") != "tool_result":
+                    others.append(block)
+                elif block.get("tool_use_id") in calls and block["tool_use_id"] not in found:
+                    found[block["tool_use_id"]] = block
+                else:
+                    return None
+        held = [b for result in found.values() if isinstance(result.get("content"), list) for b in result["content"]]
+        if found.keys() != set(calls) or any(b.get("type") not in ("text", "image") for b in held + others):
+            return None
+        last = found[calls[-1]]
+        longest = max(len(_text(result.get("content"))) for result in found.values())
+        if longest + len(_text(others)) > RESULT_CHARS:     # Claude Code would put it in a file
+            return None
+        if others:
+            content = last.get("content") or []             # an empty text is refused by the API
+            found[calls[-1]] = {**last, "content": [
+                *([{"type": "text", "text": content}] if isinstance(content, str) else content), *others]}
+        return [found[call] for call in calls]
+
+    # ---- one call ------------------------------------------------------------------------------------------------- #
+    @staticmethod
+    def check_settings(cfg: dict[str, Any]) -> str | None:
+        if (cfg.get("gateway") or cfg.get("request_extra") or cfg.get("auth") not in (None, "auto")
+                or str(cfg.get("api_base") or Claude.api_base).rstrip("/") != Claude.api_base):
+            return ("The Claude subscription is used through Claude Code and its own sign-in; custom endpoints, "
+                    "gateways, authentication modes and request_extra are not supported.")
+        if not cfg.get("parallel_tool_calls", True):
+            return "Claude Code cannot turn off parallel tool calls (parallel_tool_calls)."
+        return None
+
+    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        try:
+            from . import claude
+        except ImportError:
+            import claude
+        problem = self.check_settings(agent.cfg)
+        if problem:
+            raise HTTPStatusError(0, problem, final=True)
+        self.check_items(agent.items)
+        with self._lock:
+            plain = self.plain(agent.items)
+            wire = self.with_images(imagefiles.outgoing(agent, self.transcript_format, plain),
+                                    agent.cfg.get("workdir") or "/app")
+            agent.sending({"model": agent.cfg["model"], "effort": agent.cfg.get("reasoning_effort"),
+                           "system": agent.prompt, "tools": agent.tools,
+                           "messages": [{"role": m["role"], "content": m["content"]} for m in wire]}, "messages")
+            agent._last_transport = "claude-code"
+            self._limit = {}
+            try:
+                if isinstance(agent, SummaryRequest):
+                    return self._summarize(claude, agent, plain, wire)
+                return self._converse(claude, agent, plain, wire)
+            except claude.ClaudeError as exc:
+                self._count_failed(agent, exc)
+                agent._check_cancel()               # stopping can surface as an error of the closed process
+                # An overloaded server is reported as "rejected", too, but without saying which limit it was.
+                if exc.status == 429 and self._limit.get("status") == "rejected" and self._limit.get("rateLimitType"):
+                    raise HTTPStatusError(429, json.dumps({"error": {
+                        "code": CLAUDE_LIMIT_CODE, "message": self.limit_text(str(exc), self._limit.get("resetsAt"))}}),
+                        final=True) from None
+                raise HTTPStatusError(exc.status, str(exc), final=True) from None
+
+    def _start(self, claude: Any, agent: Any, tools: list[dict[str, Any]], resume: tuple[str, str] | None,
+               **options: Any) -> Any:
+        cfg = agent.cfg
+        keep_as = None                              # side requests leave nothing behind
+        if not isinstance(agent, SummaryRequest):
+            keep_as = str(uuid.uuid4())
+            try:                                    # `freehand stats` counts these from Freehand's own records
+                with open(agent.state_dir / claude.SESSIONS_FILE, "a", encoding="utf-8") as f:
+                    f.write(keep_as + "\n")
+            except OSError:
+                pass
+        code = claude.ClaudeCode(
+            cfg.get("workdir") or "/app", cfg["model"], cfg.get("reasoning_effort"), agent.prompt, tools,
+            use_api_settings=cfg.get("claude_api_settings") is True, resume=resume,
+            summaries=bool(cfg.get("reasoning_summary")), max_output_tokens=cfg.get("max_output_tokens"),
+            keep_as=keep_as, **options)
+        code.start(agent._check_cancel)
+        return code
+
+    def _open(self, claude: Any, agent: Any, points: list[Any], new_tools: list[dict[str, Any]],
+              **options: Any) -> tuple[Any, Any]:
+        """A process that goes on in a copy of a session, from the last of *points* that can be used, or else in a new
+        session with *new_tools*; and that point."""
+        left, failed = points[-self.ATTEMPTS:], False
+        while left:
+            try:
+                return self._start(claude, agent, agent.tools, (left[-1][1], left[-1][2]), **options), left[-1]
+            except claude.ClaudeError as exc:
+                if exc.status:
+                    raise
+                # Its session can be deleted, or lack the message because the process was killed right after it.
+                # Another failure may not come again; if it does, a new session is left.
+                if claude.LOST.search(str(exc)):
+                    left = left[:-1]
+                elif failed:
+                    left = []
+                else:
+                    failed = True
+        return self._start(claude, agent, new_tools, None, **options), None
+
+    def _compare(self, agent: Any, marks: list[str]) -> tuple[dict[str, Any], int, list[Any]]:
+        """What was delivered, how much of it is unchanged, and the positions from which a session can go on."""
+        state = self._read(agent.state_dir / "claude.json",
+                           fingerprint([without_costs(agent.prompt), agent.tools, agent.cfg.get("workdir")]))
+        old = state["items"]
+        same = next((i for i, (a, b) in enumerate(zip(old, marks)) if a != b), min(len(old), len(marks)))
+        # Something has to be left to send: after an empty reply, the message before it is sent again.
+        return state, same, [point for point in state["points"] if point[0] <= same and point[0] < len(marks)]
+
+    @staticmethod
+    def _refuses_old(exc: BaseException, claude: Any) -> bool:
+        """Whether the API may object to what a resumed session holds, so that a new one can help."""
+        return (isinstance(exc, claude.ClaudeError) and exc.status == 400
+                and not overflow(HTTPStatusError(400, str(exc))))
+
+    def _summarize(self, claude: Any, agent: Any, plain: list[dict[str, Any]],
+                   wire: list[dict[str, Any]]) -> dict[str, Any]:
+        """A side request, in a process of its own: the conversation's goes on as if it had not been. /compact asks
+        about the conversation, which a copy of its session has in the prompt cache. The tools are part of what is
+        cached; nobody runs a call, and the process ends with it. Other side requests bring all they need."""
+        _, _, points = self._compare(agent, self.marks(plain))
+        while True:
+            # A summary that was cut off is of no use: Claude Code need not go on with it.
+            code, point = self._open(claude, agent, points, [], ends=("refusal", "max_tokens"))
+            start = point[0] if point else 0
+            try:
+                agent.trace.note(agent._req, "claude_code_aside", how="resumed" if point else "new", kept=start,
+                                 sent=len(wire) - start)
+                reply = code.send(self.told(wire[start:], aside=True), **self._waiting(agent))
+                return self._response(agent, reply, set())
+            except claude.ClaudeError as exc:
+                if not (point and self._refuses_old(exc, claude)):
+                    raise
+                self._count_failed(agent, exc)
+                points = []
+            finally:
+                code.close()
+
+    def _converse(self, claude: Any, agent: Any, plain: list[dict[str, Any]],
+                  wire: list[dict[str, Any]]) -> dict[str, Any]:
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+        path = agent.state_dir / "claude.json"
+        settings = [agent.cfg.get(key) for key in ("model", "reasoning_effort", "reasoning_summary",
+                                                   "max_output_tokens", "claude_api_settings")]
+        marks = self.marks(plain)
+        state, same, points = self._compare(agent, marks)
+        if self._code is not None and not (self._settings == settings and self._state_id == state["id"]
+                                           and same == len(state["items"]) < len(marks)):
+            self.close()
+        results = None
+        if self._code is not None and self._code.calls:
+            results = self.results(self._code.calls, wire[same:])
+            if results is None:
+                self.close()
+        waiting = self._waiting(agent)
+        while True:
+            point, how = None, "continued"
+            if self._code is None:
+                self._code, point = self._open(claude, agent, points, agent.tools)
+                how = "resumed" if point else "new"
+                self._settings = settings
+                state = {**state, "items": marks[:point[0]] if point else [],
+                         "points": [p for p in points if p[0] <= point[0]] if point else []}
+            start = len(state["items"])
+            message = self.told(wire[start:])
+            agent.trace.note(agent._req, "claude_code", how=how, kept=start, sent=len(marks) - start)
+            try:
+                if results is not None:
+                    reply = self._code.answer(results, **waiting)
+                else:
+                    reply = self._code.send(message, **waiting)
+                break
+            except BaseException as exc:
+                code, self._code = self._code, None
+                code.close()
+                if code.answered:                           # the results have arrived, whatever became of the reply
+                    self._write(path, state, marks, [[len(marks), code.session, code.answered]])
+                if point and self._refuses_old(exc, claude):
+                    self._count_failed(agent, exc)
+                    points = []
+                elif not (how == "continued" and getattr(exc, "ended", False) and not exc.usage and not code.answered):
+                    raise
+                # else it has died while it waited, before it asked the model anything: go on in a new process
+                results = None
+                agent._check_cancel()
+        code = self._code
+        resp = self._response(agent, reply, {b.get("tool_use_id") for m in plain for b in m["content"]
+                                             if b.get("type") == "tool_result"})
+        after = marks + self.marks(self.plain(self.digest(resp)[0]))
+        reached = [[len(marks), code.session, code.answered]] if code.answered else []
+        if resp["refusal"]:                 # the agent keeps nothing of the reply, and the process has ended
+            self._code, after = None, marks
+        elif code.said and not code.calls:
+            reached.append([len(after), code.session, code.said])
+        self._write(path, state, after, reached)
+        return resp
+
+    @staticmethod
+    def _read(path: Path, frame: str) -> dict[str, Any]:
+        """What Claude Code has of this conversation: a mark for each transcript item, and the positions from which a
+        session can go on, as [number of items, session, message]."""
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if state["frame"] == frame and all(len(point) == 3 for point in state["points"]):
+                return {"id": state["id"], "frame": frame, "items": list(state["items"]), "points": state["points"]}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return {"id": None, "frame": frame, "items": [], "points": []}
+
+    def _write(self, path: Path, state: dict[str, Any], items: list[str], points: list[Any]) -> None:
+        # The ID tells whether another window has used the conversation since.
+        state = {**state, "id": uuid.uuid4().hex, "items": items, "points": state["points"] + points}
+        temp = path.with_suffix(".tmp")
+        try:
+            temp.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(temp, path)
+        except OSError:                 # the reply matters more; the next call finds an older state and goes on from it
+            pass
+        self._state_id = state["id"]
+
+    def _count_failed(self, agent: Any, exc: Any) -> None:
+        """Requests that were answered before the one that failed."""
+        if exc.usage:
+            agent.account({"usage": self.usage(exc.usage), "model": agent.cfg["model"], "status": "failed"})
+
+    def _waiting(self, agent: Any) -> dict[str, Any]:
+        kinds: dict[int, str] = {}
+
+        def notify(event: dict[str, Any]) -> None:
+            if event["type"] == "stream_event":
+                agent._response_started = True
+                self.relay(agent, json.loads(json.dumps(event["event"]), object_hook=lambda d: SimpleNamespace(**d)),
+                           kinds)
+            elif event["type"] == "rate_limit_event":
+                self._limit = event.get("rate_limit_info") or {}
+                remember_usage(self._limit)
+            elif event.get("subtype") == "api_retry":
+                agent._summary, agent._pending_summaries = "", []       # the reply starts again
+                wait, status = float(event.get("retry_delay_ms") or 0) / 1000, event.get("error_status")
+                reason = f"HTTP {status}" if status else "no answer from the API"
+                attempt, limit = event.get("attempt") or 1, event.get("max_retries")
+                if status == 429 or (status or 0) >= 500:               # as Agent._backoff counts them
+                    agent.meta["throttle_waits"] += 1
+                    agent.meta["throttle_wait_s"] += wait
+                agent.log(f"model call failed ({reason}); Claude Code retries in {wait:.1f}s")
+                agent.observe("retry", reason=reason, status=status, wait_s=wait, attempt=attempt, max_retries=limit,
+                              detail=str(event.get("error") or ""), layer="request", retry_at=time.time() + wait,
+                              waiting_for_network=False)
+        return {"check": agent._check_cancel, "notify": notify, "timeout": stall_timeout(agent)}
+
+    @staticmethod
+    def limit_text(words: str, resets_at: Any) -> str:
+        """Claude Code's own words about a reached limit, with the time it resets if they lack it."""
+        if "reset" in words or not sound_time(resets_at):
+            return words
+        at = time.strftime("%Y-%m-%d at %H:%M", time.localtime(resets_at))
+        return f"{words.rstrip('.')}. The limit resets on {at}."
+
+    def _response(self, agent: Any, reply: dict[str, Any], answered: set[Any]) -> dict[str, Any]:
+        """*reply* as a normalized response. Claude Code refuses a call of an unknown tool, but can say so only after
+        the results of the other calls. The transcript gets that at once, so that no call is without a result."""
+        messages = []
+        for message in reply["messages"]:
+            content = [b for b in message["content"]
+                       if b["type"] != "tool_result" or b.get("tool_use_id") not in answered]
+            if content:
+                messages.append({"role": message["role"], "content": content})
+        settled = {b.get("tool_use_id") for m in messages for b in m["content"] if b["type"] == "tool_result"}
+        refused = [{"type": "tool_result", "tool_use_id": b["id"], "is_error": True,
+                    "content": f"No such tool available: {b['name']}"}
+                   for m in messages for b in m["content"]
+                   if b["type"] == "tool_use" and b["id"] not in settled and b["id"] not in reply["calls"]]
+        if refused:
+            messages.append({"role": "user", "content": refused})
+        # What Claude Code itself tells the model, e.g. after the output limit, is not the person's.
+        messages = [m if m["role"] == "assistant" or any(b["type"] == "tool_result" for b in m["content"]) else
+                    {"role": "system", "content": _text(m["content"])} for m in messages]
+        stop = reply["stop_reason"]
+        cut = stop in ("max_tokens", "model_context_window_exceeded")
+        return {"output": messages, "calls": reply["calls"], "model": agent.cfg["model"], "stop_reason": stop,
+                "status": "incomplete" if cut else "completed",
+                "incomplete_details": {"reason": stop} if cut or stop == "refusal" else None,
+                "refusal": {"type": "refusal"} if stop == "refusal" else None, "usage": self.usage(reply["usage"])}
+
+    @staticmethod
+    def usage(requests: list[dict[str, Any]]) -> dict[str, Any]:
+        """The sum of several requests, and each of them: they are billed one by one. The context is as large as the
+        input of the last: it holds the others."""
+        each = [token_usage(u.get("input_tokens"), u.get("output_tokens"), u.get("cache_read_input_tokens"),
+                            u.get("cache_creation_input_tokens"), separate_cache=True) for u in requests]
+        for usage, reported in zip(each, requests):
+            usage["input_tokens_details"]["cache_write_1h_tokens"] = hour_tokens(reported)
+        usage = token_usage(sum(u["input_tokens"] for u in each), sum(u["output_tokens"] for u in each),
+                            sum(u["input_tokens_details"]["cached_tokens"] for u in each),
+                            sum(u["input_tokens_details"]["cache_write_tokens"] for u in each))
+        usage["output_tokens_details"] = {"reasoning_tokens": 0}
+        if each:
+            usage["last_request"], usage["requests"] = each[-1], each
+        return usage
+
+
+PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot, CLAUDE: Claude}
 
 
 # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
-FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions"}
+FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions",
+                CLAUDE: "Anthropic Messages"}
 _OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format"
 _ANTHROPIC_TOOL_ID = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -2209,11 +2730,27 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
     """*items* in the transcript format of *dst*, or None when *src* or *dst* is unknown."""
     if src == dst and src in PROVIDERS:
         return items
-    to_resp = {RESPONSES: Responses.sendable, ANTHROPIC: to_responses,
-               CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
-    from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
-                 CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
+    old, new = transcript_format(src), transcript_format(dst)
+    if old == new == ANTHROPIC:
+        kept = json.loads(json.dumps(items))
+        Anthropic().strip_reasoning(kept)
+        kept = Anthropic.sendable(kept)
+        if dst == ANTHROPIC:                    # which takes a system message only after one of the user
+            for before, item in zip(kept, kept[1:]):
+                if item.get("role") == "system" and before.get("role") == "assistant":
+                    item["role"], said = "user", _plain(item.get("content"))
+                    if not said.startswith("[harness]"):        # Claude Code's words, not the person's
+                        item["content"] = "[harness] " + said
+        return kept
+    to_resp = {RESPONSES: Responses.sendable, ANTHROPIC: to_responses, CHAT: chat_to_responses}.get(old)
+    from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic, CHAT: responses_to_chat}.get(new)
     return from_resp(to_resp(items)) if to_resp and from_resp else None
+
+
+def transcript_format(name: Any) -> str | None:
+    """Whose native format a transcript of provider *name* has; None for a provider this version does not know."""
+    return getattr(PROVIDERS.get(name), "transcript_format", None)
+
 
 def get(name: str | None) -> Any:
     try:

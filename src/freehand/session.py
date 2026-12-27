@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto"}
+                  providers.COPILOT: "auto", providers.CLAUDE: "claude-opus-5-6"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -70,11 +70,14 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "tool_descriptions", "request_user_input", "next_question", "send_reasoning", "python_repl",
-                 "python_tool_format", "file_tools", "image_max_bytes", "context_window", "max_output_tokens",
-                 "model_options", "service_tier", "cache_instructions", "cache_keepalive_s", "cache_keepalive_max")
+                 "python_tool_format", "file_tools", "claude_api_settings", "context_rewind", "image_max_bytes",
+                 "context_window", "max_output_tokens", "model_options", "service_tier", "cache_instructions",
+                 "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
+# How the calls of a session on a subscription are signed (meta "auth"): its cost is an estimate at API prices, no bill.
+PLAN_SIGN_INS = ("chatgpt", "claude")
 INSTRUCTION_FALLBACKS = ["CLAUDE.md"]          # setting `instruction_fallbacks`: read when a directory has no AGENTS.md
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
@@ -149,7 +152,7 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "gpt-5.6-sol": 272000, "gpt-5.6-terra": 272000, "gpt-5.6-luna": 272000,
                    # Anthropic documented model context windows, 2026-11
                    "claude-fable-5-2": 1000000, "claude-fable-5-1": 1000000, "claude-fable-5": 1000000,
-                   "claude-opus-5-5": 1000000,
+                   "claude-opus-5-6": 1000000, "claude-sonnet-5-6": 1000000, "claude-opus-5-5": 1000000,
                    "claude-opus-5": 1000000, "claude-opus-4-8": 1000000, "claude-opus-4-7": 1000000,
                    "claude-opus-4-6": 1000000, "claude-sonnet-4-6": 1000000, "claude-sonnet-5-5": 1000000,
                    "claude-sonnet-5": 1000000, "claude-haiku-5-5": 1000000, "claude-haiku-4-5": 200000,
@@ -429,7 +432,7 @@ def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
     """A model selected in an older connection must not overwrite a different new-session default."""
     with _settings_lock():
         data = read_settings()
-        if data.get("active_connection") and config.get("connection_id") != data["active_connection"]:
+        if (config.get("connection_id") or "current") != (data.get("active_connection") or "current"):
             return
         if config.get("gateway") != data.get("gateway"):
             return
@@ -517,6 +520,9 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         if not copilot.available():
             return copilot.install_hint()
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
+    if name == providers.CLAUDE:                # whether it is signed in shows when it starts
+        from freehand.runtime import claude
+        return None if claude.find_program() else claude.INSTALL
     mode = str(cfg.get("auth") or "auto")
     env = str(providers.key_env(cfg, prov) or "")
     if mode == "google":
@@ -533,7 +539,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     if name == providers.ANTHROPIC:
         hint = "ANTHROPIC_API_KEY" if env == "ANTHROPIC_API_KEY" else "the configured key variable"
         return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {hint}.\n"
-                "(Claude subscriptions cannot be used; Claude models need an API key.)")
+                "With a Claude subscription, run `freehand login claude`: it uses the Claude Code you installed.")
     if mode == "chatgpt":
         return "Not signed in with ChatGPT. Run `freehand login`."
     hint = "OPENAI_API_KEY" if env == "OPENAI_API_KEY" else "the configured key variable"
@@ -758,6 +764,10 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
     if settings is None:
         settings = load_settings()
+    if (overrides or {}).get("model") and not any((overrides or {}).get(k) for k in
+                                                  ("provider", "api_base", "api_key_env", "auth")):
+        from freehand import connections
+        settings = connections.settings_for_model(settings, str(overrides["model"]), cwd)
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
@@ -1024,6 +1034,8 @@ def message_checkpoint(agent: Agent, text: str) -> dict[str, Any]:
     record = {"items": len(agent.items), "text": text[:4000], "time": time.time()}
     if agent.meta.get("python_state"):
         record["python_state"] = True
+    if agent.meta.get("growth"):
+        record["growth"] = agent.meta["growth"]
     return record
 
 
@@ -1061,6 +1073,10 @@ def rewind_state(meta: dict[str, Any], record: dict[str, Any] | None, users: int
     meta["transcript_edit_pending"] = False
     meta.pop("compaction_usage", None)
     meta.pop("pending_status_line", None)
+    growth = (record or {}).get("growth") or {}
+    if growth:          # as it was, but turn numbers go on
+        growth = {**growth, "since": meta.get("turn", 0) - growth.get("turns", 0)}
+    meta["growth"] = growth
     if "python_state" in meta:
         meta["python_state"] = bool(record and record.get("python_state"))
 
@@ -1081,7 +1097,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("config.json", "prompt.md", "snapshots.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
-    for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
+    for name in ("images", imagefiles.DIRECTORY, "snapshots.git", "log/outputs"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
@@ -1203,6 +1219,7 @@ def auto_title(d: Path) -> str | None:
 
     from freehand import export
     from freehand.runtime.agent import Agent
+    from freehand.runtime.compaction import SummaryRequest
     if json.loads(osutil.read_text((d / "session.json"))).get("title"):
         return None
     entries = list(export.timeline(d))
@@ -1224,10 +1241,15 @@ def auto_title(d: Path) -> str | None:
         try:
             agent.start()
             text = f"The person wrote:\n{asked[:2000]}" + (f"\n\nThe reply began:\n{said[:1000]}" if said else "")
-            agent.items = [agent.provider.user([{"type": "input_text", "text": text}])]
+            # The same request, marked as one aside: Claude Code then keeps no session of it.
+            request = agent._summary_request = SummaryRequest(agent, manual=True)
+            request.items = [agent.provider.user([{"type": "input_text", "text": text}])]
             _, calls, reply = agent.provider.digest(agent.call_model(), False)
         except Exception:  # noqa: BLE001  -- a name is a nicety: any failure leaves the session as it was
             return None
+        finally:
+            if hasattr(agent.provider, "close"):
+                agent.provider.close()
     title = clean_title(reply)
     if not title or calls or json.loads(osutil.read_text((d / "session.json"))).get("title"):
         return None                                   # named by the person meanwhile: theirs stays

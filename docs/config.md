@@ -118,7 +118,8 @@ The terminal shows one connection's list at a time: ←/→ or Tab move between 
 connection at once and names the connection of each match.
 Picking one moves that conversation alone: its next request goes to that connection's endpoint with that
 connection's credential, and the default for new conversations stays as it was. The transcript is converted when
-the two connections speak different API formats, and reasoning that the new service cannot read is left out. A pick
+the two connections speak different API formats, and earlier reasoning, which only its own service can read, is left
+out. A pick
 made while the model works takes effect when the turn is over. A connection without a usable credential is refused
 and the conversation stays where it is.
 
@@ -164,6 +165,13 @@ snapshot, including gateway routes and model overrides, until a model of another
 it. Picking a model in an older, different connection does not replace
 the current new-conversation default. Explicit model/effort selections in a session on the unchanged active
 connection retain the existing CLI behavior of also updating new-session defaults.
+
+ACP clients list the other connections' models as well (each one's saved **Model list**, or its configured model
+without a list; connections without a sign-in are left out). Whether anybody has signed in to a Claude subscription
+only Claude Code knows: picking one is refused if nobody has. `/model NAME` in the terminal also finds a model that
+only another connection offers. `freehand models` prints the models of all connections, and `--model` with one that
+only another connection offers starts the session there; a name both have stays with the default connection, and
+`--provider`, `--api-base`, `--api-key-env` or `--auth` turn this off.
 
 Credentials are stored in `auth.json`, not profile configuration. Custom connections without an explicit key
 variable receive a separate generated variable. Environment variables take precedence over saved keys; the UI
@@ -337,8 +345,10 @@ A model may return nothing when no natural follow-up is implied; suggestions are
 
 ### Optional context compaction
 
-Context remains model-managed by default: Freehand does not summarize or remove history on a schedule. The one
-exception is a last-resort fallback, described below, for a context that would no longer fit the model's window.
+Context remains model-managed by default: Freehand does not summarize or remove history on a schedule. With a Claude
+subscription, the model [rewinds the conversation](usage.md#rewinding-with-claude-code) when it decides to;
+`"context_rewind": false` makes it trim, as with the other providers. The one exception is a last-resort fallback,
+described below, for a context that would no longer fit the model's window.
 
 To compact just once between turns, use `/compact` in the terminal, browser, desktop app or an ACP chat. You can
 add a focus, for example `/compact keep the failing test, decisions and remaining work`. This makes a billable

@@ -150,6 +150,12 @@ def test_mcp_quotes_advanced_settings_and_skill_management(client):
     for value in ("http://remote.example/v1", "https://user:password@example.com", "file:///tmp/api"):
         assert post(client, "advanced", values={"api_base": value})[0] == 400
     assert post(client, "advanced", values={"unknown": True})[0] == 400
+    before = session.read_settings()
+    assert post(client, "advanced", values={"provider": "claude"})[0] == 400       # its address stays the gateway's
+    assert session.read_settings() == before
+    empty = {"api_base": None, "api_key_env": None, "request_extra": None}
+    assert post(client, "advanced", values={"provider": "claude", **empty})[0] == 200
+    assert post(client, "advanced", values=config)[0] == 200
     assert post(client, "skill", name="writer", text="# Writer\nUseful skill")[0] == 200
     assert post(client, "skill", name="writer", text="replacement")[0] == 409
     assert post(client, "skill", name="writer", text="replacement", replace=True)[0] == 200

@@ -11,7 +11,7 @@ import uuid
 import urllib.error
 
 from freehand import session
-from freehand.runtime import auth, osutil, providers
+from freehand.runtime import auth, claude, providers
 from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced
 
 
@@ -22,6 +22,8 @@ def config_of(settings: dict) -> dict:
 def label(config: dict) -> str:
     if config.get("provider") == providers.COPILOT:
         return "GitHub Copilot"
+    if config.get("provider") == providers.CLAUDE:
+        return "Claude subscription"
     if config.get("gateway"):
         return "Gateway"
     name, base, env = identity(config)[:3]
@@ -53,7 +55,9 @@ def materialize(settings: dict) -> dict:
     cid = data.get("active_connection")
     if not cid or cid not in profiles:
         require(len(profiles) < 100, "Choose an active connection in config.json before adding another.")
-        cid = "current" if "current" not in profiles else uuid.uuid4().hex[:12]
+        # The same ID each time, until a write keeps it: a picker lists it, and the pick comes back with it.
+        own = uuid.uuid5(uuid.NAMESPACE_OID, json.dumps(config_of(data), sort_keys=True)).hex[:12]
+        cid = next(i for i in ("current", own, uuid.uuid4().hex[:12]) if i not in profiles)
         profiles[cid] = {"name": label(config_of(data)), "config": config_of(data)}
         data["active_connection"] = cid
     session.sync_connection(data)
@@ -95,6 +99,9 @@ def credential(config: dict) -> dict:
         from freehand.runtime import copilot
         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",
                 "ready": copilot.ready(), "saved": False}
+    if prov.name == providers.CLAUDE:                       # Claude Code's own sign-in, which shows when it starts
+        ready = session.credentials_problem(config) is None
+        return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
     mode = config.get("auth") or "auto"
     if mode == "google":                                    # Vertex AI: the Google Cloud sign-in, never a saved key
         ready = auth.google_problem() is None
@@ -143,6 +150,8 @@ def overview() -> dict:
         {"id": "custom", "name": "Custom compatible service", "config": {"provider": providers.CHAT,
          "auth": "api_key"}},
         {"id": "copilot", "name": "GitHub Copilot", "config": {"provider": providers.COPILOT, "auth": "auto"}},
+        {"id": "claude", "name": "Claude subscription", "installed": claude.find_program() is not None,
+         "config": {"provider": providers.CLAUDE, "auth": "auto"}},
         {"id": "chatgpt", "name": "ChatGPT sign-in", "config": {"provider": providers.RESPONSES,
          "auth": "chatgpt"}},
         {"id": "ollama", "name": "Ollama (local)", "config": {"provider": providers.CHAT,
@@ -150,7 +159,8 @@ def overview() -> dict:
         {"id": "lmstudio", "name": "LM Studio (local)", "config": {"provider": providers.CHAT,
          "api_base": "http://localhost:1234/v1", "auth": "none"}},
     ]
-    return {"active": data["active_connection"], "items": items, "presets": presets}
+    return {"active": data["active_connection"], "items": items, "presets": presets,
+            "claude_api_settings": data.get("claude_api_settings") is True}
 
 
 def validate(config: Any) -> dict:
@@ -167,6 +177,10 @@ def validate(config: Any) -> dict:
                 and not config.get("request_extra") and not config.get("max_output_tokens")
                 and (config.get("api_base") or providers.Copilot.api_base)
                 .rstrip("/") == providers.Copilot.api_base, "Copilot uses the official SDK sign-in, not a custom API.")
+    if config["provider"] == providers.CLAUDE:
+        problem = providers.Claude.check_settings(config)
+        require(not problem, problem)
+        config.pop("api_key_env", None)                     # nothing would use it
     if config.get("auth") == "google":
         require(config["provider"] in (providers.CHAT, providers.ANTHROPIC) and not config.get("gateway"),
                 "The Google Cloud sign-in is for Vertex AI's Chat Completions or Claude.")
@@ -212,17 +226,106 @@ def saved_models(cfg: dict) -> list[str] | None:
     a connection or with a gateway that changed."""
     profiles = session.load_settings().get("connections")
     profile = profiles.get(cfg.get("connection_id")) if isinstance(profiles, dict) else None
+    models = _saved_list(profile)
+    if models is None:
+        return None
+    config = profile.get("config") if isinstance(profile, dict) else None
+    return models if isinstance(config, dict) and _same_service(cfg, config) else None
+
+
+def _saved_list(profile: Any) -> list[str] | None:
     models = profile.get("models") if isinstance(profile, dict) else None
     if not isinstance(models, list) or not models or not all(isinstance(m, str) and m for m in models):
         return None
-    config = profile.get("config") if isinstance(profile, dict) else None
-    if not isinstance(config, dict):
-        return None
-    if cfg.get("gateway") != config.get("gateway"):
-        return None
-    if not cfg.get("gateway") and identity(cfg) != identity(config):
-        return None
     return list(models)
+
+
+def _same_service(cfg: dict, config: dict) -> bool:
+    if cfg.get("gateway") or config.get("gateway"):
+        return cfg.get("gateway") == config.get("gateway")
+    return identity(cfg) == identity(config)
+
+
+def _saved(settings: dict) -> dict:
+    """Settings to read the saved connections from: with the default one among them, without the damaged ones."""
+    profiles = settings.get("connections")
+    sound = {cid: p for cid, p in (profiles if isinstance(profiles, dict) else {}).items()
+             if isinstance(p, dict) and isinstance(p.get("name"), str) and isinstance(p.get("config"), dict)
+             and (p["config"].get("provider") or providers.RESPONSES) in list(providers.PROVIDERS)}
+    return materialize({**settings, "connections": sound})
+
+
+def _usable(config: dict) -> bool:
+    """Whether requests can be signed, as far as is known here: an address that names no key may need none. A variable
+    that Freehand named itself (mutate) says nothing about that, unless a key was asked for."""
+    gw = config.get("gateway")
+    if credential(config)["ready"]:
+        return True
+    env = str((gw or config).get("api_key_env") or "")
+    named = env and not (env.startswith("FREEHAND_CONNECTION_") and (config.get("auth") or "auto") == "auto")
+    return not named and (bool(gw) or not session.credentials_problem(config))
+
+
+def other_models(cfg: dict, settings: dict | None = None) -> list[tuple[str, str, str]]:
+    """What the other saved connections offer a session with this config, as (model, connection ID, its name): their
+    saved lists, or the configured model of one without a list. Nothing is fetched; a damaged entry is left out, and so
+    is a service nobody has signed in to."""
+    try:
+        data = _saved(session.load_settings() if settings is None else settings)
+    except ValueError:
+        return []
+    found = []
+    for cid, profile in data["connections"].items():
+        config = profile["config"]
+        try:
+            if cid == cfg.get("connection_id") and _same_service(cfg, config):
+                continue
+            if not _usable(config):
+                continue
+            model = config.get("model") or session.DEFAULT_MODELS.get(config.get("provider") or providers.RESPONSES)
+        except (ValueError, TypeError, AttributeError):     # settings of a kind this version does not know
+            continue
+        names = _saved_list(profile) or ([model] if isinstance(model, str) and model else [])
+        found += [(name, cid, profile["name"]) for name in names]
+    return found
+
+
+def offered(cfg: dict, own: list[str]) -> list[tuple[str, str | None, str]]:
+    """What a session can switch to, each name once: *own*, the models of the connection it is on (ID None), then the
+    other connections'. A name both have is the session's own connection's."""
+    rows: dict[str, tuple[str, str | None, str]] = {name: (name, None, "") for name in own}
+    for row in other_models(cfg):
+        rows.setdefault(row[0], row)
+    return list(rows.values())
+
+
+def _on(settings: dict, cid: str, model: str) -> dict:
+    """*settings* as they would be with *model* on connection *cid* as the default; nothing is saved."""
+    data = _saved(settings)
+    activate(data, cid)
+    data["model"] = model
+    return data
+
+
+def settings_for_model(settings: dict, model: str, cwd: Path) -> dict:
+    """The settings a new session with `--model` *model* starts from. A model that the default connection does not
+    offer but another one does runs there: sent to the default one, it would only fail."""
+    if not isinstance(settings.get("connections"), dict) or model == settings.get("model"):
+        return settings
+    cfg = session.new_config(cwd, interactive=True, settings=settings)
+    cid = next((cid for name, cid, _ in other_models(cfg, settings) if name == model), None)
+    if cid is None:
+        return settings
+    if saved_models(cfg) is None and session.credentials_problem(cfg):
+        return _on(settings, cid, model)                # nobody has signed in to the default one
+    from freehand import ui
+    try:
+        own = ui.offered_models(cfg)
+    except Exception:  # noqa: BLE001  (not signed in, no network)
+        own = []
+    if not own or model in own:                         # what it offers is not known, or it has the model, too
+        return settings
+    return _on(settings, cid, model)
 
 
 def mutate(request: dict) -> dict:
@@ -241,6 +344,8 @@ def mutate(request: dict) -> dict:
         require(key is None or isinstance(key, str) and 0 < len(key.strip()) <= 20000, "Invalid API key.")
         require(not (key or request.get("remove_key")) or config["provider"] != providers.COPILOT,
                 "Use GitHub Copilot sign-in instead of saving an API key.")
+        require(not (key or request.get("remove_key")) or config["provider"] != providers.CLAUDE,
+                "Claude Code signs in by itself: run `claude` in a terminal instead of saving an API key.")
         require(not (key and request.get("remove_key")), "Choose either replacing or removing the key.")
     models = clean_models(request.get("models")) if operation == "models" else None
     if operation == "models":
@@ -258,9 +363,10 @@ def mutate(request: dict) -> dict:
             require(cid or len(profiles) < 100, "At most 100 connections may be saved.")
             cid = cid or uuid.uuid4().hex[:12]
             # Custom connections get isolated credentials unless the person explicitly shares a variable (and those
-            # signed by a sign-in, Copilot's or Google's, take none).
+            # signed by a sign-in, Copilot's, Claude Code's or Google's, take none).
             if (not config.get("api_key_env") and not config.get("gateway") and cid != "current"
-                    and config["provider"] != providers.COPILOT and config.get("auth") != "google"):
+                    and config["provider"] not in (providers.COPILOT, providers.CLAUDE)
+                    and config.get("auth") != "google"):
                 config["api_key_env"] = f"FREEHAND_CONNECTION_{cid.upper()}_API_KEY"
             previous = profiles.get(cid)
             check_required = (previous is None or identity(previous["config"]) != identity(config)
@@ -349,7 +455,7 @@ def session_route(cid: Any, model: Any, cwd: Path, effort: Any = None) -> tuple[
     names = clean_models([model])
     require(bool(names), "Choose a model (1–1000 characters).")
     # A compatible endpoint may run without a key; every other service fails its first call when not signed in.
-    require(cfg.get("provider") == providers.CHAT or credential(profile["config"])["ready"],
+    require(cfg.get("provider") == providers.CHAT or _usable(profile["config"]),
             f"Sign in to {profile['name']} in Settings before using its models.", 409)
     cfg["model"] = names[0]
     if cfg.get("gateway"):
@@ -365,34 +471,30 @@ def session_route(cid: Any, model: Any, cwd: Path, effort: Any = None) -> tuple[
     return {k: cfg[k] for k in keys if cfg.get(k) is not None}, [k for k in keys if cfg.get(k) is None]
 
 
-def move_session(agent: Any, changes: dict, removed: list[str]) -> bool:
-    """Point a running session at another saved connection, between turns. Another API format converts the
-    transcript, as a gateway's /model switch does. The same format only changes where requests go: reasoning the new
-    service rejects is removed by the runtime's own recovery. Returns whether the transcript was converted."""
-    before, provider = agent.cfg.get("connection_id"), changes["provider"]
-    converted = provider != agent.provider.name
-    if converted:
-        agent.switch_api(changes["model"], provider,
-                         **{k: v for k, v in changes.items() if k not in ("model", "provider")})
-    else:
-        if hasattr(agent.provider, "close"):
-            agent.provider.close()                       # a connection kept open belongs to the old address
-        agent.provider = providers.get(provider)
-        agent.cfg.update(changes)
-        agent.request_ends = []                          # cache points of the old service
-        agent._last_wire, agent._keepalive_off = None, False
-    for key in removed:
-        agent.cfg.pop(key, None)
-    agent.journal("connection_switch", model=changes["model"], before=before, after=changes["connection_id"])
+def prepare_move(cfg: dict, cid: Any, model: Any) -> tuple[dict, list[str]]:
+    """The session_route of an open session with config *cfg*, or a ValueError when requests would fail there."""
+    changes, removed = session_route(cid, model, Path(cfg.get("workdir") or "."), cfg.get("reasoning_effort"))
+    if changes["provider"] == providers.CLAUDE:
+        problem = providers.Claude.check_settings({**cfg, **changes})
+        require(not problem, problem)
+        if cfg.get("provider") != providers.CLAUDE:
+            try:
+                claude.describe(cfg.get("claude_api_settings") is True)     # only it knows whether it is signed in
+            except claude.ClaudeError as exc:
+                raise WorkbenchError(str(exc)) from None
+    return changes, removed
+
+
+def move(agent: Any, cid: Any, model: Any) -> bool:
+    """Between turns, continue an open session on *model* of saved connection *cid*. Another API format converts the
+    transcript, as a gateway's /model switch does. Returns whether it was converted."""
+    changes, removed = prepare_move(agent.cfg, cid, model)
+    settings = {k: v for k, v in changes.items() if k not in ("model", "provider")}
+    with agent.between_turns():
+        before, converted = agent.cfg.get("connection_id"), changes["provider"] != agent.provider.name
+        agent.switch_api(changes["model"], changes["provider"], removed=removed, **settings)
+        agent.journal("connection_switch", model=changes["model"], before=before, after=cid)
     return converted
-
-
-def write_session_route(path: Path, changes: dict, removed: list[str]) -> None:
-    cfg = json.loads(osutil.read_text(path))
-    cfg.update(changes)
-    for key in removed:
-        cfg.pop(key, None)
-    session._atomic_write_json(path, cfg)
 
 
 def models(request: dict, cwd: Path) -> dict:
@@ -411,10 +513,18 @@ def models(request: dict, cwd: Path) -> dict:
 class DiscoveryGuidance(LookupError):
     """Freehand's own model-discovery advice, rather than an untrusted service error."""
 
+    kind = "credentials"
+
+
+class ClaudeGuidance(DiscoveryGuidance):
+    """Why Claude Code cannot be used, and what to do about it (a ClaudeError, which never names the account)."""
+
+    kind = "claude"
+
 
 def discovery_error(exc: Exception) -> tuple[str, str]:
     if isinstance(exc, DiscoveryGuidance):
-        return "credentials", str(exc)
+        return exc.kind, str(exc)
     # Only known categories and numeric status codes leave the server: third-party text can contain credentials.
     status = exc.code if isinstance(exc, urllib.error.HTTPError) else getattr(exc, "status_code", None)
     if type(status) is int:

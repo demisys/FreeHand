@@ -44,7 +44,7 @@ from rich.text import Text
 
 from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
                       session, style, tui, updates, usercommands)
-from freehand.runtime import auth, osutil, providers
+from freehand.runtime import auth, compaction, osutil, providers
 from freehand.runtime.agent import PRICING, Agent, Cancelled, SessionBusy, base_model, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
 from freehand.terminal_theme import TerminalTheme
@@ -72,10 +72,10 @@ COMMAND_GROUPS = [
     ("Model", {
         "/model": "switch the model",
         "/effort": "reasoning effort, among those the model takes",
-        "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
+        "/usage": "this session's tokens and cost and your plan's usage",
     }),
     ("Setup", {
-        "/login": "sign in with ChatGPT, or save an OpenAI or Anthropic API key",
+        "/login": "sign in with ChatGPT, use a Copilot or Claude subscription, or save an API key",
         "/logout": "remove the ChatGPT sign-in or a saved API key",
         "/mcp": "your MCP servers and their tools",
         "/skills": "the skills a new session here is told about",
@@ -178,7 +178,7 @@ def edit_note(data: dict[str, Any]) -> str:
     images = int(data.get("images_after") or 0) - int(data.get("images_before") or 0)
     if images:
         note += f" · {images:+d} image{'s' if abs(images) != 1 else ''}"
-    return note
+    return note if data.get("rewound_to") is None else f"rewound, {note}"
 
 
 def viewed_note(viewed: list[dict[str, Any]]) -> str:
@@ -192,7 +192,7 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     m = agent.meta
     if not m.get("cost_known", True) or not m["input_tokens"]:
         return ""
-    if m.get("auth") == "chatgpt":
+    if m.get("auth") in session.PLAN_SIGN_INS:
         return f"≈${m['cost_usd']:.2f}" + (" at API prices" if long else "")
     return f"${m['cost_usd']:.2f}"
 
@@ -234,7 +234,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", "Claude subscription")      # paid by the month, not by the token
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -248,6 +248,8 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         own = ""
     if provider == providers.COPILOT:
         return "GitHub Copilot"
+    if provider == providers.CLAUDE:
+        return "Claude Code (your API settings)" if cfg.get("claude_api_settings") is True else "Claude subscription"
     if base and own and base != own:
         # a server of the person's own is one service whichever API it is spoken to in: a gateway that serves GPT
         # and Claude is not three
@@ -283,6 +285,8 @@ def plan_text(agent: Agent) -> str:
                 else "Anthropic API · no key: freehand login anthropic")
     if provider == providers.COPILOT:
         return "Using GitHub Copilot subscription (official SDK)"
+    if provider == providers.CLAUDE:
+        return f"Using {service_text(agent.cfg)} · runs the Claude Code installed on this computer"
     if provider == "openai-chat":
         return f"{agent.cfg.get('api_base') or 'set api_base'} · {key_text(env) or 'no API key'}"
     kind = agent.meta.get("auth") or ""
@@ -307,23 +311,45 @@ def user_item_text(item: Any) -> str:
 
 def rewind_prefix(agent: Agent, record: dict[str, Any] | None, shown: list[dict[str, Any]],
                   n: int) -> list[dict[str, Any]] | None:
-    """The context before this message. Never search a later summary for a matching snippet."""
+    """The context before this message, or None when it is gone."""
+    prefix = _recorded_prefix(agent, record, shown, n)
+    if prefix is None and Path(shown[n].get("archive") or "").name.startswith("rewind-"):
+        # The model's rewind left what came before its notes. Without the archive (cleaned up, or in the format of
+        # another API) nothing tells equal messages apart, so only one that was sent once will do; and a summary at the
+        # front can be of later work.
+        said = shown[n]["text"].strip()
+        texts = [user_item_text(item) for item in agent.items]
+        notes = next((i for i, text in enumerate(texts) if text.startswith(compaction.REWOUND)), 0)
+        kept = [export.user_text(text) for text in texts[:notes]]
+        once = sum(e["kind"] == "user" and e["text"].strip() == said for e in export.timeline(agent.h)) == 1
+        if said in kept and said and once and not kept[0].startswith(compaction.PREFIX):
+            prefix = agent.items[:kept.index(said)]
+    return prefix
+
+
+def _recorded_prefix(agent: Agent, record: dict[str, Any] | None, shown: list[dict[str, Any]],
+                     n: int) -> list[dict[str, Any]] | None:
+    """Never search a later summary for a matching snippet."""
     items, message = agent.items, shown[n]
     if "archive" in message:
         name = Path(message.get("archive") or "").name
-        if not record or not re.fullmatch(r"compaction-\d+-[0-9a-f]{8}\.json", name):
+        if not record or not re.fullmatch(r"(compaction|rewind)-\d+-[0-9a-f]{8}\.json", name):
             return None
         try:
             archived = json.loads((agent.out_dir / name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if not isinstance(archived, dict) or archived.get("provider") != agent.provider.name:
+        if (not isinstance(archived, dict)
+                or providers.transcript_format(archived.get("provider")) != agent.provider.transcript_format):
             return None
         items = archived.get("items")
         if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
             return None
+        if archived.get("provider") != agent.provider.name:
+            agent.provider.strip_reasoning(items)       # another service's: not verifiable here, nor for it to see
     snippet = message["text"].strip()[:200]
-    found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)]
+    found = [i for i, item in enumerate(items) if snippet and snippet in user_item_text(item)
+             and not user_item_text(item).startswith(compaction.REWOUND)]       # its notes can quote the message
     if record is not None:
         at = int(record.get("items") or 0) + message.get("checkpoint_shift", 0)
         if any(at <= i <= at + 2 for i in found):
@@ -1472,11 +1498,12 @@ class Renderer:
 def said_item(provider: str, text: str) -> dict[str, Any] | None:
     """What the model had written of a reply when it was stopped, as an item of its transcript in *provider*'s
     format (None for one this does not know): the model reads on from there, as the person saw it."""
-    if provider == providers.RESPONSES:
+    kind = providers.transcript_format(provider)
+    if kind == providers.RESPONSES:
         return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
-    if provider == providers.CHAT:
+    if kind == providers.CHAT:
         return {"role": "assistant", "content": text}
-    if provider == providers.ANTHROPIC:
+    if kind == providers.ANTHROPIC:
         return {"role": "assistant", "content": [{"type": "text", "text": text}]}
     return None
 
@@ -1530,7 +1557,7 @@ class Interactive:
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
         self.pastes: dict[int, str] = {}
         self.prefill = ""
-        self.model_cache: dict[tuple[Any, Any], list[str]] = {}
+        self.model_cache: dict[tuple[str, ...], list[str]] = {}
         self.resumed = False
         self.context_estimate: tuple[float, Any] | None = None
         self.hold_lock = threading.RLock()
@@ -2303,6 +2330,7 @@ class Interactive:
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+        self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         asked, checkpoint = text, session.message_checkpoint(self.agent, text)
 
         def record(commit: str | None) -> None:
@@ -2698,6 +2726,9 @@ class Interactive:
                 found.append(f"{name} in the environment{used}")
             elif name in saved:
                 found.append(f"{name} saved{used}")
+        from freehand.runtime import claude
+        if self.agent.provider.name == providers.CLAUDE and claude.find_program():     # it may not be signed in
+            found.append("Claude Code's own sign-in (in use)")
         return found
 
     def status(self) -> None:
@@ -2769,11 +2800,13 @@ class Interactive:
         elif cmd in ("/add-dir", "/remove-dir"):
             self.additional_directory(arg, remove=cmd == "/remove-dir")
         elif cmd == "/model":
+            self.agent.sync()                            # another window may have moved the session elsewhere
             if not arg:
-                models = self.models()
-                others = self.other_connection_models()
-                current = str(self.agent.cfg["model"])
-                if models or others:
+                listed, others = self.models(), self.other_connection_models()
+                current = str(self.agent.cfg.get("model") or "")
+                if listed or others:
+                    # Its own even when not listed: the row to keep it must not be another connection's.
+                    models = listed if current in ("", *listed) else [current, *listed]
                     profiles = session.load_settings().get("connections") or {}
                     own = profiles.get(self.agent.cfg.get("connection_id"), {}).get("name", "")
                     names = [*models, *(m for _, _, m in others)]
@@ -2806,23 +2839,29 @@ class Interactive:
                     elif isinstance(pick, int) and pick >= len(models):
                         pick = others[pick - len(models)]
                     if isinstance(pick, tuple):
-                        cid, name, model = pick
-                        if self.agent.items:             # a conversation moves; an unused session starts over there
-                            self.move_connection(cid, name, model)
-                        else:
-                            self.switch_connection(cid, model)
+                        self.use_connection(*pick)
                         return None
                     # a typed name was asked for as it is: not asked about again
                     arg = pick if isinstance(pick, str) else models[pick] if pick is not None else ""
-                    if isinstance(pick, str):
-                        self.model_cache.setdefault(
-                            (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base")), []).append(pick)
+                    known = self.model_cache.get(models_key(self.agent.cfg))
+                    if isinstance(pick, str) and known is not None:    # alone it would pass for the service's list
+                        known.append(pick)
                 else:
                     self.say("/model NAME switches to another model.", "dim")
             elif arg != self.agent.cfg.get("model"):
                 # a typo was taken as is, saved as the default for new sessions, and the next call failed
-                known = self.models()
-                if known and arg not in known:
+                own = self.models()
+                others = self.other_connection_models() if arg not in own else []
+                known = [*own, *(name for _, _, name in others)]
+                if arg in known and not own:            # it may have the model, too: not another service unasked
+                    where = next(name for _, name, model in others if model == arg)
+                    pick = self.select(f"Where to use {arg}?", [(where, "another saved connection"),
+                                                                ("Stay", "this one did not list its models")])
+                    if pick is None:
+                        arg = ""
+                    elif pick:
+                        others = []
+                elif own and arg not in known:
                     close = difflib.get_close_matches(arg, known, n=3, cutoff=0.4)
                     rows = [(m, "") for m in close] + [(f"Use {arg} anyway", "the service did not list it"),
                                                        ("Keep " + str(self.agent.cfg["model"]), "")]
@@ -2830,6 +2869,10 @@ class Interactive:
                                        subtitle="Did you mean one of these?" if close else "")
                     arg = (close[pick] if pick is not None and pick < len(close)
                            else arg if pick == len(close) else "")
+                elsewhere = next((other for other in others if arg not in own and other[2] == arg), None)
+                if elsewhere:
+                    self.use_connection(*elsewhere)
+                    return None
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(arg, gw) if arg and gw else None
             if route and route["provider"] != self.agent.provider.name:
@@ -2851,6 +2894,7 @@ class Interactive:
                 self.set_config("model", arg)
                 for key, value in session.model_changes(self.agent.cfg, arg).items():
                     self.set_session_config(key, value)
+                self.agent.load_prompt()                 # it can name prices of the model
                 self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
                 self.set_session_config("context_window", self.agent.cfg["context_window"])
                 offered = session.model_efforts(self.agent.cfg)
@@ -2861,6 +2905,7 @@ class Interactive:
             self.say(f"Model: {self.agent.cfg['model']}")
             self.status_cmd.trigger()
         elif cmd == "/effort":
+            self.agent.sync()
             offered = session.model_efforts(self.agent.cfg)
             model = self.agent.cfg.get("model")
             if not offered:
@@ -2986,6 +3031,9 @@ class Interactive:
                      f"out {m['output_tokens']:,}{cost}")
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
+            elif service_text(self.agent.cfg) == "Claude subscription":
+                self.say(cli.claude_usage_line() or "Your Claude plan's usage is not known yet: Claude Code reports it "
+                         "with its next reply.", "dim")
         elif cmd == "/login":
             self.login()
         elif cmd == "/logout":
@@ -3007,11 +3055,13 @@ class Interactive:
         """The ways to give Freehand something to sign its requests with, as a list to pick from. Returns whether
         this session has it afterwards."""
         missing = session.credentials_problem(self.agent.cfg) is not None
+        default = session.load_settings().get("provider")
         rows = [("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
                 ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
-                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK")]
+                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
+                ("Use your Claude subscription", "runs the Claude Code installed on this computer, with its sign-in")]
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
@@ -3029,7 +3079,7 @@ class Interactive:
                     self.login_google(other[got])
                 else:
                     self.login_key(other[got], default=True)
-                return self.adopt_credentials()
+                return self.adopt_credentials(default)
             self.say("A gateway (LiteLLM, OpenRouter) or a local server (Ollama, vLLM) is named in "
                      f"{short_path(session.settings_path())}: \"api_base\" and \"provider\", or \"gateway\" for one "
                      "that serves several model families. `freehand login --key-env NAME` saves its key.\n"
@@ -3045,14 +3095,30 @@ class Interactive:
                 cli.login_copilot(argparse.Namespace(no_browser=False, default=True, allow_plaintext=True))
             else:
                 self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
+        elif pick == 5:
+            self.login_claude()
         elif pick == 0:
             self.login_chatgpt()
         elif pick in (1, 2):
             self.login_key(("openai", "anthropic")[pick - 1])
-        ready = self.adopt_credentials() if pick is not None else not missing
+        ready = self.adopt_credentials(default) if pick is not None else not missing
         if missing and not ready:
             self.say("Nothing to sign requests with yet: /login brings the choices back.", "warn")
         return ready
+
+    def login_claude(self) -> None:
+        """Only looks whether Claude Code can be used: signing in and out is its own business."""
+        from freehand.runtime import claude
+        try:
+            done, said = self.wait("Checking Claude Code's sign-in", cli.check_claude)
+        except claude.ClaudeError as exc:
+            self.say(str(exc), "err")
+            return
+        if not done:
+            self.say("Stopped checking; nothing was changed.", "dim")
+            return
+        session.set_default_provider(providers.CLAUDE)
+        self.say(f"{said}\nNew sessions use the Claude subscription.")
 
     def login_chatgpt(self) -> None:
         store = auth.Store()
@@ -3163,10 +3229,14 @@ class Interactive:
             gone = f" (removed the previous provider's {', '.join(dropped)} from {where})" if dropped else ""
             self.say(f"New sessions use {label}{gone}.", "dim")
 
-    def adopt_credentials(self) -> bool:
+    def adopt_credentials(self, default: str | None) -> bool:
         """After a sign-in: can this session use it? One that has not said anything yet and was made for another
-        provider gives way to a session for the provider new sessions now use, in the same folder."""
-        if session.credentials_problem(self.agent.cfg) is None:
+        provider gives way to a session for the provider new sessions now use, in the same folder. *default*: the one
+        they used before the sign-in."""
+        # Whether anybody has signed in to Claude Code is not known here: having chosen another default says enough.
+        left = (self.agent.cfg.get("provider") == providers.CLAUDE and not self.agent.items and not self.busy
+                and session.load_settings().get("provider") not in (default, providers.CLAUDE))
+        if session.credentials_problem(self.agent.cfg) is None and not left:
             return True
         if self.agent.items or self.busy:
             return False
@@ -3191,8 +3261,12 @@ class Interactive:
             service = next((v[0] for v in cli.KEY_SERVICES.values() if v[2] == name), None)
             found.append((name, f"{service} API key" if service else f"API key {name}", f"saved as {name}"))
         if not found:
+            others = self.credentials()
             self.say("Nothing to remove: no ChatGPT sign-in and no saved API key."
-                     + (" A key in the environment is not Freehand's to remove." if self.credentials() else ""), "dim")
+                     + " A key in the environment is not Freehand's to remove."
+                     * any("in the environment" in name for name in others)
+                     + " Claude Code's sign-in is its own: run `claude` to change it."
+                     * any(name.startswith("Claude Code") for name in others), "dim")
             return
         chosen = found
         if len(found) > 1:
@@ -3437,7 +3511,7 @@ class Interactive:
         saved = connections.saved_models(self.agent.cfg)
         if saved is not None:
             return list(saved)
-        key = (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base"))
+        key = models_key(self.agent.cfg)
         if self.model_cache.get(key):
             return self.model_cache[key]
         if models_key(self.agent.cfg) in _models_seen:           # fetched at the start, in the background
@@ -3499,26 +3573,35 @@ class Interactive:
         done, rows = self.wait("Listing other connections' models", fetch_all)
         return rows if done else []
 
+    def use_connection(self, cid: str, name: str, model: str) -> None:
+        """A conversation moves to another saved connection; an unused session starts over there."""
+        if self.agent.items:
+            self.move_connection(cid, name, model)
+        else:
+            self.switch_connection(cid, model)
+
     def move_connection(self, cid: str, name: str, model: str) -> None:
         """Continue this conversation on a model of another saved connection; new sessions keep their default."""
         if self.busy:
             return
         had, effort = self.agent.provider.name, self.agent.cfg.get("reasoning_effort")
         try:
-            changes, removed = connections.session_route(cid, model, self.cwd, effort)
-            with self.agent.between_turns():
-                converted = connections.move_session(self.agent, changes, removed)
-                connections.write_session_route(self.dir / "config.json", changes, removed)
+            converted = connections.move(self.agent, cid, model)
         except (SessionBusy, ValueError) as exc:
             self.say(str(exc), "err")
             return
+        self.context_estimate = None
         self.model_cache.clear()
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         if converted:
-            now = changes["provider"]
+            now = self.agent.provider.name
             self.say(f"Switched from the {providers.FORMAT_NAMES.get(had, had)} to the "
                      f"{providers.FORMAT_NAMES.get(now, now)} API; the transcript was converted and earlier "
                      "reasoning left out.", "dim")
+        offered = session.model_efforts(self.agent.cfg)
+        if self.agent.cfg.get("reasoning_effort") != effort and offered:
+            now = effort_label(self.agent.cfg.get("reasoning_effort"), offered)
+            self.say(f"Reasoning effort: {effort} → {now}", "dim")
         self.say(f"Model: {model} · {name}")
         self.status_cmd.trigger()
 
@@ -3592,6 +3675,7 @@ def models_scope(cfg: dict[str, Any]) -> str:
 def list_models(cfg: dict[str, Any]) -> list[str]:
     """The models a session with this config can switch to, fetched now (and kept for models_now). Raises
     LookupError (with what to do) without a key."""
+    cfg = dict(cfg)                                  # a session can move to another service meanwhile
     got = _fetch_models(cfg)
     with _models_lock:
         _models_seen[models_key(cfg)] = (time.time(), list(got))
@@ -3698,6 +3782,12 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         result = copilot.invoke("models")
         copilot.remember(result["status"])
         return [m["slug"] for m in result["models"]]
+    if provider == providers.CLAUDE:
+        from freehand.runtime import claude
+        try:
+            return [m["slug"] for m in claude.describe(cfg.get("claude_api_settings") is True)["models"]]
+        except claude.ClaudeError as exc:
+            raise connections.ClaudeGuidance(str(exc)) from None
     gw = cfg.get("gateway")
     if gw:                                           # every model the gateway serves, whichever API it takes
         return [m["slug"] for m in auth.list_models(providers.request_key(str(gw.get("api_key_env") or "")),
@@ -3801,7 +3891,7 @@ def session_rows(found: list[dict[str, Any]], folders: bool = False) -> list[tup
         m = s.get("meta") or {}
         cost = ""
         if m.get("cost_known", True) and float(m.get("cost_usd") or 0) >= 0.01:
-            cost = f" · {'≈' if m.get('auth') == 'chatgpt' else ''}${float(m.get('cost_usd') or 0):.2f}"
+            cost = f" · {'≈' if m.get('auth') in session.PLAN_SIGN_INS else ''}${float(m.get('cost_usd') or 0):.2f}"
         calls = f"{s['turns']} call{'s' * (s['turns'] != 1)}"
         title = s["title"] or "(no title)"
         if folders:                                  # the folder first, and a title short enough to leave it room
@@ -3896,6 +3986,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         else:
             agent.start()
             session.apply_run_overrides(agent.cfg, overrides or {})
+            if overrides:
+                agent.load_prompt()                      # it can name prices of the model
             problem = session.credentials_problem(agent.cfg)
             if problem:
                 return startup_error(problem, "credentials")

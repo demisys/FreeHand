@@ -126,6 +126,7 @@
       discovery_unsupported: "未找到模型列表接口或接口不受支持，请检查地址；仍可手动填写模型 ID。",
       discovery_timeout: "连接检查超时，可稍后重试。",
       discovery_credentials: "凭据不可用，请检查密钥变量或重新登录。",
+      discovery_claude: `Claude Code 暂时无法使用：${error.message}`,
       discovery_signin: "无法刷新登录，请检查网络或重新登录。",
       discovery_network: "无法访问服务，请检查地址、网络和 TLS 证书。",
       discovery_unknown: "无法加载模型列表，服务可能不支持此功能；仍可手动填写模型 ID。",
@@ -302,18 +303,21 @@
       const span = d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
       return tr(`Resets in ${span}`, `${span} 后重置`);
     };
-    const name = (w) => w.minutes >= 10080 ? tr("Weekly limit", "每周限额")
+    const base = (w) => w.minutes >= 10080 ? tr("Weekly limit", "每周限额")
       : w.minutes >= 1440 ? tr(`${Math.round(w.minutes / 1440)}-day limit`, `${Math.round(w.minutes / 1440)} 天限额`)
         : w.minutes ? tr(`${Math.round(w.minutes / 60)}h limit`, `${Math.round(w.minutes / 60)} 小时限额`)
           : tr("Limit", "限额");
+    const name = (w) => w.part ? `${base(w)} · ${w.part}` : base(w);
     for (const item of items) {
+      const own = item.id === "claude";               // known from Claude Code's replies; nothing can be asked for it
       const group = el("div", "usage-limit-group"), head = el("div", "usage-limit-head");
       head.append(el("b", "", item.name));
       if (item.plan) head.append(el("span", "plan", item.plan));
       group.append(head);
       if (item.state === "ok") {
         for (const w of item.windows) {
-          const left = Math.round(100 - w.used_percent), row = el("div", "usage-limit"), what = el("div", "what");
+          const left = Math.max(0, Math.round(100 - w.used_percent));       // paid extra use goes past 100%
+          const row = el("div", "usage-limit"), what = el("div", "what");
           what.append(el("b", "", name(w)), el("span", "", w.resets_at ? until(w.resets_at) : ""));
           const ring = el("span", "ring" + (left <= 10 ? " low" : ""));
           ring.style.setProperty("--left", String(left));
@@ -323,7 +327,11 @@
         }
       } else {
         const missing = item.state === "missing", hint = el("div", "usage-limit-hint");
-        hint.append(text(missing ? tr(`${item.name} reports what is left of a plan only through the ${item.source}, `
+        hint.append(text(own ? missing
+          ? tr("Claude Code is not installed on this computer.", "这台电脑尚未安装 Claude Code。")
+          : tr("Not known yet: Claude Code reports your limits with its next reply.",
+            "暂时未知：Claude Code 会在下一次回复时报告额度。") : missing
+          ? tr(`${item.name} reports what is left of a plan only through the ${item.source}, `
           + "which is not installed on this computer. Install it and sign in to see your limits here.",
           `${item.name} 只通过 ${item.source} 提供订阅的剩余额度，而这台电脑尚未安装。安装并登录后即可在这里查看。`)
           : item.state === "signed_out" ? tr(`The ${item.source} is installed but not signed in.`,
@@ -359,8 +367,10 @@
         group.append(hint);
       }
       const foot = el("p", "lede fine-print", item.state === "ok"
-        ? tr(`Reported by the ${item.source} for the account it is signed in to. `,
-          `由 ${item.source} 按其登录的账号报告。`) : "");
+        ? own ? tr(`Reported by Claude Code with its last reply, ${new Date(item.checked * 1000).toLocaleString()}. `,
+          `由 Claude Code 在最近一次回复时报告（${new Date(item.checked * 1000).toLocaleString()}）。`)
+          : tr(`Reported by the ${item.source} for the account it is signed in to. `,
+            `由 ${item.source} 按其登录的账号报告。`) : "");
       if (item.manage) {
         const link = el("a", "", tr("Manage usage ↗", "管理用量 ↗"));
         link.href = item.manage; link.target = "_blank"; link.rel = "noopener noreferrer";
@@ -1359,7 +1369,15 @@
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
       const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
         || (serviceOf(p)?.id === "chatgpt");
-      const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
+      // Claude Code has a sign-in of its own, so that it works shows only once a check has started it
+      const claudeState = (p) => {
+        const check = connectionChecks.get(p.id);
+        return !p.credential?.ready ? ["warn", tr("Needs Claude Code", "需要 Claude Code")]
+          : check?.error && check.error.code !== "discovery_timeout" ? ["warn", tr("Not ready", "尚不可用")]
+            : check?.models ? ["ok", tr("Ready", "可以使用")] : ["ok", tr("Installed", "已安装")];
+      };
+      const state = (p) => p.config.provider === "claude" ? claudeState(p)
+        : p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
         : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
           : ["warn", tr("Needs an API key", "需要 API 密钥")];
       const save = async (p, change, key = null) => {
@@ -1369,7 +1387,9 @@
         data = await request("connections");
         if (active(body)) draw();
       };
+      let paintStates = [];                            // say again in place what a check has changed
       const draw = () => {
+        paintStates = [];
         const current = data.items.find((p) => p.id === data.active);
         if (modelsView.open === undefined) {
           const first = current?.credential?.ready ? null : (current || null);
@@ -1380,12 +1400,17 @@
         // what new conversations use, and whether it works yet
         const hero = el("div", "models-hero");
         if (current) {
-          const [tone, said] = state(current);
-          const words = el("div", "what");
+          const words = el("div", "what"), status = el("span");
           const id = modelOf(current), title = el("b", "raw", id ? modelLabel(id) : current.name);
           title.title = id;
-          words.append(el("span", "eyebrow", tr("New conversations use", "新会话将使用")), title,
-            el("span", `status ${tone}`, [current.name, modelSource(id), said].filter(Boolean).join(" · ")));
+          const paint = () => {
+            const [tone, said] = state(current);
+            status.className = `status ${tone}`;
+            status.textContent = [current.name, modelSource(id), said].filter(Boolean).join(" · ");
+          };
+          paint();
+          paintStates.push(paint);
+          words.append(el("span", "eyebrow", tr("New conversations use", "新会话将使用")), title, status);
           // the model's brand in the large tile: what new conversations use is a model, not a route
           const tile = brandTile([id], ((current.name || "?").trim() || "?").slice(0, 1).toUpperCase());
           tile.classList.add("large");
@@ -1411,11 +1436,18 @@
         line.tabIndex = 0;
         line.setAttribute("role", "button");
         line.setAttribute("aria-expanded", String(open));
-        const [tone, said] = state(p), what = el("div", "what"), sub = el("span", "svc-line");
+        const status = el("span"), what = el("div", "what"), sub = el("span", "svc-line");
+        const paint = () => {
+          const [tone, said] = state(p);
+          status.className = `state ${tone}`;
+          status.textContent = said;
+        };
+        paint();
+        paintStates.push(paint);
         what.append(el("b", "raw", p.name));
         const shown = el("span", "svc-detail", nameOf(modelOf(p)));
         shown.title = modelOf(p);
-        sub.append(shown, el("span", `state ${tone}`, said));
+        sub.append(shown, status);
         what.append(sub);
         line.append(mark(p), what);
         if (isDefault) {
@@ -1429,6 +1461,7 @@
             await loadOverview();
             data = await request("connections");
             if (active(body)) draw();
+            checkClaude();
             toast(tr(`New conversations will use ${p.name}`, `新会话将使用 ${p.name}`));
           });
           use.classList.add("reveal");
@@ -1451,6 +1484,25 @@
         line.classList.add("open");
         return [line, ...details(p, isDefault)];
       };
+      // asks whether it is signed in; after a failure again, because the person may have run `claude` since
+      const checkClaude = () => {
+        const inUse = data.items.find((p) => p.id === data.active);
+        for (const p of data.items) {
+          const failed = Boolean(connectionChecks.get(p.id)?.error);
+          if (p.config.provider !== "claude" || !p.credential?.ready || !(failed || p === inUse)) continue;
+          checkConnection(p.id, sid, failed)
+            .then(() => { if (active(body)) paintStates.forEach((paint) => paint()); });
+        }
+      };
+      const claudeWords = (installed) => !installed
+        ? tr("Not installed on this computer. See https://code.claude.com/docs/en/setup, then run `claude` in a "
+          + "terminal and sign in.", "这台电脑尚未安装。请参阅 https://code.claude.com/docs/en/setup 安装，然后在终端运行 `claude` 登录。")
+        : data.claude_api_settings
+          ? tr("Runs the Claude Code installed on this computer, with the API settings of your environment. Its use "
+            + "can be billed to an API account.", "运行这台电脑上安装的 Claude Code，并使用你环境中的 API 设置，用量可能计入 API 账户。")
+          : tr("Runs the Claude Code installed on this computer; requests count toward your Claude plan. To sign in or "
+            + "change the account, run `claude` in a terminal.",
+          "运行这台电脑上安装的 Claude Code，请求计入你的 Claude 订阅。要登录或更换账户，请在终端运行 `claude`。");
       const details = (p, isDefault) => {
         const rows = [];
         const sub = (title, detail, ...controls) => { const c = card(title, detail, ...controls);
@@ -1458,6 +1510,7 @@
         // the key first when it is missing: nothing else works without it
         const keyRow = () => {
           if (p.config.auth === "none") return sub(tr("Key", "密钥"), tr("Not needed for this service.", "这个服务不需要密钥。"));
+          if (p.config.provider === "claude") return sub("Claude Code", claudeWords(p.credential?.ready));
           if (p.config.provider === "copilot") {
             return sub("GitHub Copilot", p.credential?.ready
               ? tr("Signed in with your Copilot subscription.", "已用你的 Copilot 订阅登录。")
@@ -1706,6 +1759,7 @@
         modelsCard.append(modelTools, checklist);
         drawModelsList();
         const updateModels = (check) => {
+          paintStates.forEach((paint) => paint());
           listed = check?.models;
           const selected = picker.value;
           fillPicker();
@@ -1770,6 +1824,7 @@
             tile.type = "button";
             tile.dataset.service = preset.id;
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
+              : preset.id === "claude" ? tr("Your Claude plan, through Claude Code", "通过 Claude Code 使用 Claude 订阅")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
                 : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
@@ -1897,6 +1952,7 @@
           modelsView.adding = null;
           modelsView.open = result?.id || null;
           if (active(body)) draw();
+          checkClaude();
           toast(tr("Connection added", "连接已添加"));
         };
         if (preset.id === "copilot") {
@@ -1910,7 +1966,8 @@
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
             button(ready ? tr("Add", "添加") : tr("Sign in with ChatGPT", "使用 ChatGPT 登录"),
               () => ready ? create() : signIn(create), "ink")));
-        } else nodes.push(actions("", button(tr("Add connection", "添加连接"), create, "ink")));
+        } else nodes.push(actions(preset.id === "claude" ? claudeWords(preset.installed) : "",
+          button(tr("Add connection", "添加连接"), create, "ink")));
         return nodes;
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
@@ -1969,6 +2026,7 @@
         }
       };
       draw();
+      checkClaude();
     },
     // how commands and requests behave, whatever the model: folded at the foot of General
     async limits(body) {
@@ -2046,10 +2104,13 @@
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
         const source = p.credential?.source, signs = p.config.auth === "chatgpt" || p.config.provider === "copilot";
-        const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
+        const claude = p.config.provider === "claude";      // its sign-in is Claude Code's own; the check below asks it
+        const said = claude ? source && tr("Through Claude Code", "通过 Claude Code") : {
+          environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
         return [p.config.model || p.default_model || tr("Service default", "服务默认"),
-          said || (signs ? tr("Sign in below", "请在下方登录") : tr("Needs a key", "需要密钥")), !said];
+          said || (claude ? tr("Needs Claude Code", "需要 Claude Code")
+            : signs ? tr("Sign in below", "请在下方登录") : tr("Needs a key", "需要密钥")), !said];
       };
       // a connection's mark: its service's brand, or for a gateway or a custom endpoint the brand of its model
       const brands = (p) => {
@@ -2172,7 +2233,8 @@
       profileName.setAttribute("aria-label", "Connection name");
       let makeDefault = false, removeKey = false;
       const protocols = { "openai-responses": "OpenAI Responses", "openai-chat": "OpenAI Chat Completions",
-        anthropic: "Anthropic Messages", copilot: "GitHub Copilot (official SDK)" };
+        anthropic: "Anthropic Messages", copilot: "GitHub Copilot (official SDK)",
+        claude: tr("Claude subscription (Claude Code)", "Claude 订阅（Claude Code）") };
       const provider = select(data.providers.map((p) => [p, protocols[p] || p]), values.provider || "openai-responses");
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
@@ -2509,7 +2571,7 @@
         next.model_options = Object.keys(overrides).length ? overrides : null;
         const name = next.gateway?.api_key_env || next.api_key_env
           || (next.provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY");
-        if (key.value && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
+        if (key.value && !["copilot", "claude"].includes(next.provider) && !/^[A-Z_][A-Z0-9_]{0,100}$/.test(name)) {
           throw new Error(tr("Use an uppercase key variable, such as CUSTOM_API_KEY.",
             "请使用大写密钥变量名，例如 CUSTOM_API_KEY。"));
         }
@@ -2528,12 +2590,13 @@
         saving = true;
         try {
           let result;
+          const keyless = ["copilot", "claude"].includes(next.provider);        // its key card is hidden
           if (profile) {
-            result = await post("connection", { id: profile.id || null, name: profileName.value,
-              config: next, key: key.value || null, remove_key: removeKey, default: makeDefault });
+            result = await post("connection", { id: profile.id || null, name: profileName.value, config: next,
+              key: (!keyless && key.value) || null, remove_key: removeKey, default: makeDefault });
             key.value = "";
           } else await post("advanced", { values: next });
-          if (!profile && key.value) {
+          if (!profile && !keyless && key.value) {
             try { await post("endpoint-key", { name, key: key.value }); }
             catch (error) { throw new Error(tr("Defaults saved, but the key was not saved: ",
               "默认配置已保存，但密钥保存失败：") + error.message); }
@@ -2565,10 +2628,11 @@
         toggle(false, (on) => { makeDefault = on; }, tr("Use for new conversations", "用于新会话")))] : [];
       // A key means nothing to a ChatGPT sign-in or to a local server without authentication.
       const showKey = () => {
-        keyCard.hidden = provider.value === "copilot" || (Boolean(profile)
+        keyCard.hidden = ["copilot", "claude"].includes(provider.value) || (Boolean(profile)
           && ["chatgpt", "none"].includes(authentication.value));
       };
       authentication.addEventListener("change", showKey);
+      provider.addEventListener("change", showKey);
       showKey();
       if (modelOnly) {
         body.replaceChildren(...identity, ...(checkCard ? [checkCard] : []), model, ...budgets, limitNote,

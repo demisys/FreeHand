@@ -98,9 +98,9 @@ def test_fork_and_provider_switch_replay_the_same_snapshot(tmp_path):
     branch = session.fork(d)
     other = Agent(branch)
     other.start()
-    for target in (providers.RESPONSES, providers.ANTHROPIC, providers.CHAT, providers.COPILOT):
+    for target in (providers.RESPONSES, providers.ANTHROPIC, providers.CHAT, providers.COPILOT, providers.CLAUDE):
         other.switch_api("demo", target)
-        wire = imagefiles.outgoing(other, target)
+        wire = imagefiles.outgoing(other, other.provider.transcript_format)
         assert base64.b64encode(PNG).decode() in json.dumps(wire)
         assert "base64" not in (branch / "transcript.json").read_text()
         if target == providers.COPILOT:
@@ -219,7 +219,7 @@ def test_drive_paths_are_not_urls_and_file_urls_keep_the_drive(monkeypatch, tmp_
     monkeypatch.setattr(imagefiles, 'local_data', capture)
     paths = [r'C:\demo\test.png', 'D:/demo/test.png']
     items = [{'role': 'user', 'content': [picture(p) for p in paths + ['https://example.invalid/sample.png']]}]
-    agent = SimpleNamespace(items=items, h=tmp_path, cfg={}, provider=SimpleNamespace(name=providers.CHAT))
+    agent = SimpleNamespace(items=items, h=tmp_path, cfg={}, provider=providers.get(providers.CHAT))
     imagefiles.capture(agent)
     assert read == paths
     assert imagefiles._local_path('file:///D:/demo/a%20b.png') == 'D:/demo/a b.png'

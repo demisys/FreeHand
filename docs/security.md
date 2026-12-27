@@ -46,7 +46,8 @@ boundary around Freehand, and inside it every decision is the model's.
   terminal tools. Client-injected stdio MCP servers execute as you; an editor's approval UI is not a boundary around
   Freehand commands. See [acp.md](acp.md) for the supported capabilities and connection lifetime.
 - **No telemetry.** Freehand sends no analytics or usage reports. Beyond the model service you configure and the MCP
-  servers you add, the only external requests are:
+  servers you add, the only external requests are the following. With a [Claude subscription](claude.md), Claude Code
+  makes requests of its own as well; its [settings](https://code.claude.com/docs/en/data-usage) apply to them.
   - in the web and desktop interfaces, public web links in replies load site favicons from Google's favicon service
     (`https://www.google.com/s2/favicons`, sent with `no-referrer`; private/internal hosts, IP addresses and major code
     hosts are never sent, and model brand icons are bundled locally);

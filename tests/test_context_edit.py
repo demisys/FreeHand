@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -272,6 +273,33 @@ def test_multiple_saves_in_one_turn_keep_a_failed_cell_and_other_calls(tmp_path)
     assert json.dumps(sent).count("both checked") == 1
     assert [i["call_id"] for i in sent if i.get("type") == "function_call"] == ["call_python_3", "call_bash_4"]
     assert json.loads((a.h / "transcript.json").read_bytes()).keys() == {"items"}
+
+
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+@pytest.mark.parametrize("beside", [True, False])
+def test_a_trim_that_a_stop_prevents_is_reported_once(tmp_path, provider, beside):
+    lost = "[harness] Your last trim was not applied: the turn ended before that could be done."
+    trim = [("python", {"code": 'context.remove("1.1")\ncontext.save()'})]
+    srv = scripted(provider, [(None, [("bash", {"command": "echo obsolete"})]),
+                              (None, trim + [("bash", {"command": "echo beside"})] * beside),
+                              ("done", []), ("done again", [])])
+    key = "input" if provider == providers.RESPONSES else "messages"
+    a = agent(tmp_path, srv, provider, python_repl="stateless")
+    a.observer = lambda kind, data: kind == "tool_end" and a.meta["turn"] == 2 and a.cancel()
+    try:
+        with pytest.raises(sys.modules[type(a).__module__].Cancelled):
+            a.submit("trim")
+        a.observer = None
+        a.submit("go on")
+        a.submit("and on")
+    finally:
+        a.close_python()
+        srv.close()
+    for request in srv.requests[2:]:
+        sent = json.dumps(request[key])
+        # Without a second call to stop at, the trim is applied before the turn ends.
+        assert sent.count(lost) == beside and ("[tool 1.1]" in sent) == beside
+        assert "the user interrupted your previous turn" in sent and "Nothing was rewound" not in sent
 
 
 def test_reused_provider_id_and_printed_marker_do_not_target_another_pair():

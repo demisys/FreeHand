@@ -17,10 +17,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from freehand import __version__, acp_mcp, control, mcp, session, ui, usercommands
-from freehand.runtime import osutil
+from freehand import __version__, acp_mcp, connections, control, mcp, session, ui, usercommands
+from freehand.runtime import claude, osutil, providers
 from freehand.runtime.agent import image_part
 
+TURN_FAILED = "The Freehand turn failed or reached a usage limit."
 SESSION_IN_USE = 1001  # Application errors live outside the JSON-RPC and ACP reserved ranges.
 PROMPT_NOT_SENT = "Session is running in another Freehand process; the prompt was not sent."
 EFFORT_SETTING = "reasoning_effort"
@@ -104,6 +105,9 @@ def content(blocks: Any) -> tuple[list[str], list[tuple[str, bytes]], int | None
     return texts, images, first_text
 
 
+MODELS_WAIT_S = 3                       # for a connection without a saved list: opening a session waits for its service
+
+
 # Never send a provider response, an OS error or unexpected exception text as a protocol diagnostic.
 COMPACTION_DIAGNOSTICS = {ui.compaction_note({"error": reason}) for reason in (
     "no complete messages to compact", "not enough context space to generate a summary",
@@ -154,6 +158,7 @@ def edit_content(edits: list[dict]) -> list[dict]:
 class Conversation:
     def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
         self.ctl, self.broker, self.write = ctl, broker, write
+        self.sent: dict[str, tuple[str | None, str]] = {}      # model -> its other connection, the session's own then
         self.lock = threading.RLock()
         self.active = False
         self.cancelled = False
@@ -196,20 +201,74 @@ class Conversation:
         return "\n\n".join(texts)
 
     def config_options(self) -> dict:
+        models = self.models()
         with self.ctl.lock:
-            cfg = self.ctl.agent.cfg
-            current = self.ctl.pending.get(EFFORT_SETTING, cfg[EFFORT_SETTING])
+            cfg = self.ctl.next_config()
             levels = session.model_efforts(cfg)
-        if not levels:
-            return {"configOptions": []}
-        choices = [{"value": v, "name": ui.effort_label(v, levels).title()} for v in levels]
-        return {"configOptions": [{"id": "effort", "category": "thought_level", "type": "select",
-                                   "name": "Reasoning effort", "currentValue": current,
-                                   "options": choices}]}
+            effort = session.fit_effort(self.ctl.pending.get(EFFORT_SETTING, cfg[EFFORT_SETTING]), levels)
+        options = []
+        # A client accepts only a current value that is among the options.
+        if not cfg["model"]:
+            models.insert(0, ("", None, "no model chosen yet"))
+        elif cfg["model"] not in [name for name, _, _ in models]:
+            models.insert(0, (cfg["model"], None, ""))
+        if levels:
+            options.append({"id": "effort", "category": "thought_level", "type": "select",
+                            "name": "Reasoning effort", "currentValue": effort,
+                            "options": [{"value": v, "name": ui.effort_label(v, levels).title()} for v in levels]})
+        options.append({"id": "model", "category": "model", "type": "select", "name": "Model",
+                        "currentValue": cfg["model"] or "",
+                        "options": [{"value": name, "name": name or "None", **({"description": where} if where else {})}
+                                    for name, _, where in models]})
+        return {"configOptions": options}
+
+    def models(self) -> list[tuple[str, str | None, str]]:
+        """The models to choose from: the session's connection's, its current one always, then the other ones'."""
+        cfg = dict(self.ctl.agent.cfg)
+        own = connections.saved_models(cfg)
+        if own is None:
+            got: list[str] = []
+
+            def fetch() -> None:
+                with contextlib.suppress(Exception):    # not signed in, or no network: the prompt says so
+                    got.extend(ui.models_now(cfg))
+            # Not a daemon if it may renew the ChatGPT sign-in: cut off in that, it would sign the person out.
+            fetching = threading.Thread(target=fetch, name="freehand-models",
+                                        daemon=cfg.get("provider") != providers.RESPONSES)
+            fetching.start()
+            fetching.join(MODELS_WAIT_S)                # a slow one is there at the next change of an option
+            own = list(got)
+        if cfg["model"] and cfg["model"] not in own:
+            own.insert(0, cfg["model"])
+        offered = connections.offered(cfg, own)
+        here = str(cfg.get("connection_id") or "current")
+        chosen = self.ctl.pending.get("model")          # still means what it did when it was picked
+        kept = {chosen: self.sent[chosen]} if chosen in self.sent else {}
+        self.sent = {**{name: (cid, here) for name, cid, _ in offered}, **kept}
+        return offered
+
+    def model_connection(self, model: str) -> str | None:
+        """The other connection a model was offered from. Going by what was sent, a pick means what the client showed,
+        also when a move or a slow model list came in between."""
+        cid, here = self.sent.get(model, (None, ""))
+        if cid is None and here and here != (self.ctl.agent.cfg.get("connection_id") or "current"):
+            return here
+        return cid
 
     def set_config_option(self, key: str, value: str) -> dict:
         if self.ctl.locked_elsewhere():
             raise RpcError(SESSION_IN_USE, "Session is running in another Freehand process.")
+        if key == "model":
+            if value not in self.sent:
+                raise RpcError(-32602, "Unsupported model.")
+            connection = self.model_connection(value)
+            try:
+                self.ctl.configure("model", value, connection)
+            except control.ControlError as exc:         # Freehand's own words (what to sign in to, or to set)
+                raise RpcError(-32602, str(exc)) from None
+            except (OSError, ValueError):
+                raise RpcError(-32602, "The session could not be moved to this model.") from None
+            return self.config_options()
         if key != "effort":
             raise RpcError(-32602, "Unsupported session option.")
         try:
@@ -305,6 +364,8 @@ class Conversation:
                     note = event["note"]
                     self.error_message = (note if note in COMPACTION_DIAGNOSTICS else
                                           "Freehand could not compact the context.")
+            elif kind == "idle" and event.get("problem"):   # a model chosen mid-turn was refused: say what it is on
+                self.update(sessionUpdate="config_option_update", **self.config_options())
             elif kind == "invalid_prompt":
                 self.error_message = "The provider rejected the prompt (invalid_prompt). Try a different prompt."
             elif kind in ("text", "reasoning"):
@@ -342,7 +403,7 @@ class Conversation:
             self.ctl.require_credentials()
             self.thought_state = None
             self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
-            self.error_message = "The Freehand turn failed or reached a usage limit."
+            self.error_message = TURN_FAILED
         try:
             if compact:
                 self.ctl.send("\n\n".join(texts)[compact.end():], compact=True)
@@ -374,7 +435,12 @@ class Conversation:
                     elif self.status in reasons:
                         reply = {"result": {"stopReason": reasons[self.status]}}
                     else:
-                        reply = {"error": {"code": -32603, "message": self.error_message}}
+                        message = self.error_message
+                        if (message == TURN_FAILED and self.status == "error"
+                                and self.ctl.agent.provider.name == providers.CLAUDE):
+                            message += (" If Claude Code is not signed in, `freehand login claude` in a terminal "
+                                        "says so.")
+                        reply = {"error": {"code": -32603, "message": message}}
                     # Return unread messages to the client before it closes the turn or retries them.
                     self.ctl.agent.take_pending()
                     for receipt in self.steers.values():
@@ -485,8 +551,10 @@ class Server:
             reply = {"result": result}
         except RpcError as exc:
             reply = {"error": exc.error}
-        except control.AuthenticationRequired:
+        except control.AuthenticationRequired as exc:
             message = "Authentication required. Run `freehand login` in a terminal first."
+            if str(exc) == claude.INSTALL:                  # Freehand's own words
+                message = claude.INSTALL
             reply = {"error": {"code": -32000, "message": message}}
         except control.SessionInUse:
             reply = {"error": {"code": SESSION_IN_USE, "message": PROMPT_NOT_SENT}}

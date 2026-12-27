@@ -148,7 +148,7 @@ def test_a_connection_that_cannot_be_used_leaves_the_conversation_where_it_is(tm
         c.closed = True
 
 
-def test_the_same_api_format_keeps_the_transcript_as_it_is(tmp_path, services):
+def test_the_same_api_format_keeps_the_transcript_without_its_reasoning(tmp_path, services):
     source, _, _ = services
     other = FakeResponses([[say("from the other")]])
     c = None
@@ -158,7 +158,7 @@ def test_the_same_api_format_keeps_the_transcript_as_it_is(tmp_path, services):
             "api_key_env": "OTHER_KEY", "max_output_tokens": 800}})["id"]
         c = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
         run(c, "first question")
-        items = json.loads(json.dumps(c.agent.items))
+        items = [item for item in json.loads(json.dumps(c.agent.items)) if item["type"] != "reasoning"]
         c.configure("model", "other-model", cid)
         assert c.agent.items == items and c.agent.cfg["max_output_tokens"] == 800
         run(c, "second question")

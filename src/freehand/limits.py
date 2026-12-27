@@ -12,11 +12,16 @@ or a state that says why there is nothing: "missing" (the program that knows is 
 ChatGPT: the sign-in's own token cannot read the plan's limits (api.openai.com reports none, checked 2026-12-05), but
 the Codex CLI can, through its app server (`account/rateLimits/read`). So that is asked, when it is installed and
 signed in; its numbers are those of the account Codex is signed in to.
+
+Claude: Claude Code reports the plan's limits with its replies when they have changed, and the last report is kept
+(runtime/claude.py). So nothing is asked for here; "checked" is the time of that report.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -25,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import __version__
-from freehand.runtime import auth
+from freehand.runtime import auth, claude as claude_code
 
 CODEX_TIMEOUT_S = 15
 INSTALL_TIMEOUT_S = 300
@@ -165,7 +170,27 @@ def chatgpt() -> dict[str, Any]:
     return {**base, "state": "ok", "plan": str(snapshot.get("planType") or ""), "windows": windows}
 
 
-READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt}
+def claude() -> dict[str, Any]:
+    """The Claude plan's limits as Claude Code reported them last. A window that has been reset since is left out.
+    "part" is what a window is for if not for all use: a model ("Opus"), say."""
+    base = {"source": "Claude Code", "manage": "https://claude.ai/settings/usage", "service": "Claude subscription"}
+    if not claude_code.find_program():
+        return {**base, "state": "missing", "detail": claude_code.INSTALL}
+    known, windows = claude_code.known_usage(), []
+    for name, window in (known.get("windows") or {}).items():
+        resets = window.get("resets_at")
+        if resets is None or resets > time.time():
+            minutes = 300 if name.startswith("five_hour") else 7 * 24 * 60 if name.startswith("seven_day") else None
+            part = re.sub(r"^(five_hour|seven_day)_?", "", name).replace("_", " ")
+            windows.append({"id": name, "minutes": minutes, "used_percent": round(100 * window["used"], 1),
+                            "resets_at": resets, **({"part": part.capitalize()} if part else {})})
+    if not windows:
+        return {**base, "state": "unknown", "detail": "Not known yet: Claude Code reports it with the next reply."}
+    windows.sort(key=lambda w: w["minutes"] or math.inf)
+    return {**base, "state": "ok", "plan": "", "windows": windows, "checked": known["reported"]}
+
+
+READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt, "claude": claude}
 
 
 INSTALLERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": install_codex}
@@ -187,12 +212,13 @@ def read(service: str, fresh: bool = False) -> dict[str, Any] | None:
     reader = READERS.get(service)
     if reader is None:
         return None
+    fresh = fresh or service == "claude"                # only a file, which changes with every reply
     now = time.time()
     with _lock:
         hit = _cache.get(service)
         if hit and not fresh and now - hit[0] < CACHE_S:
             return hit[1]
-    value = {**reader(), "checked": now}
+    value = {"checked": now, **reader()}
     with _lock:
         _cache[service] = (now, value)
     return value

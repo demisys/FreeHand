@@ -621,12 +621,17 @@ class Hub:
         rows = [{"id": "chatgpt", "label": "ChatGPT", "present": signed_in, "source": "sign-in" if signed_in else "",
                  "detail": str(acct.get("email") or acct.get("plan") or "") if signed_in else "", "primary": True}]
         rows[0]["name"] = "ChatGPT"
-        from freehand.runtime import copilot
+        from freehand.runtime import claude, copilot
         ready = copilot.ready()
         rows.append({"id": "copilot", "name": "GitHub Copilot", "label": "GitHub Copilot",
                      "present": ready, "source": "sign-in" if ready else "",
                      "detail": copilot.cached_status().get("login", ""), "provider": providers.COPILOT,
                      "primary": True})
+        # Only whether it is installed: asking Claude Code who has signed in starts it, and takes a second.
+        installed = claude.find_program() is not None
+        rows.append({"id": "claude", "name": "Claude subscription", "label": "Claude subscription",
+                     "present": installed, "source": "sign-in" if installed else "",
+                     "detail": "Claude Code's own sign-in", "provider": providers.CLAUDE, "primary": True})
         saved = store.api_keys()
         for name, (label, prov, env) in KEYS.items():
             source = "environment" if os.environ.get(env) else "saved" if saved.get(env) else ""
@@ -654,6 +659,8 @@ class Hub:
         base = str(s.get("api_base") or own).rstrip("/")
         if name == providers.COPILOT:
             return "copilot"
+        if name == providers.CLAUDE:
+            return "claude"
         if name == providers.RESPONSES and base == own:
             return "chatgpt" if plan_signs(s) else "openai"
         return session.service_of(name, base)
@@ -686,7 +693,8 @@ class Hub:
         _, provider, env = KEYS[service]
         store = auth.Store()
         from freehand.runtime import copilot
-        others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values())
+        others = (store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values())
+                  or session.load_settings().get("provider") == providers.CLAUDE)
         preset = self.preset(service) if make_default or not others else None
         store.set_api_key(env, key.strip())
         if preset is not None:
@@ -694,8 +702,8 @@ class Hub:
 
     def use_service(self, service: str) -> None:
         """Make an already-configured built-in service (or chatgpt) the default for new sessions."""
-        if service == "copilot":
-            session.set_default_provider(providers.COPILOT)
+        if service in ("copilot", "claude"):
+            session.set_default_provider(providers.COPILOT if service == "copilot" else providers.CLAUDE)
             return
         if service == "chatgpt":
             session.set_default_provider(providers.RESPONSES, self.preset(service))

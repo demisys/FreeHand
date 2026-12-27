@@ -204,8 +204,10 @@ def turn_messages(d: Path) -> list[dict[str, Any]]:
     for event in timeline(d):
         if event["kind"] == "user" and not event.get("queued"):
             turns.append(event)
-        elif event["kind"] == "compaction" and event.get("reason") == "manual":
-            # A manual summary at the front can include turns *after* a retained message.
+        elif (event["kind"] == "compaction" and event.get("reason") == "manual"
+              or event["kind"] == "edit" and event.get("archive")):
+            # A manual summary at the front can include turns *after* a retained message, and the model's rewind has
+            # removed some of them.
             for turn in turns[archived:]:
                 turn["archive"] = event.get("archive")
             archived = len(turns)
@@ -268,7 +270,8 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             yield {"kind": "edit", "you": ev.get("when") == "between turns", "before": ev.get("items_before"),
                    "after": ev.get("items_after"), "tokens_before": ev.get("tokens_before"),
                    "tokens_after_est": ev.get("tokens_after_est"), "images_before": ev.get("images_before"),
-                   "images_after": ev.get("images_after"), "viewed": ev.get("viewed")}
+                   "images_after": ev.get("images_after"), "viewed": ev.get("viewed"),
+                   "rewound_to": ev.get("rewound_to"), "archive": ev.get("archive")}
         elif kind in ("compaction", "compaction_failed"):
             yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error",
                                                            "archive", "reason")}}
@@ -669,7 +672,7 @@ def export_html(d: Path) -> str:
 
         inp = int(meta.get("input_tokens") or 0)
         cached = f" ({100 * int(meta.get('cached_tokens') or 0) / inp:.0f}% cached)" if inp else ""
-        plan = meta.get("auth") == "chatgpt"
+        plan = meta.get("auth") in session.PLAN_SIGN_INS
         stats = [count(meta.get("model_calls"), "model call"), count(meta.get("tool_calls"), "tool call"),
                  f"{inp:,} tokens in{cached}", f"{int(meta.get('output_tokens') or 0):,} out"]
         if meta.get("cost_known", True):

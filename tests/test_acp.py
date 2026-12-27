@@ -192,7 +192,8 @@ def test_effort_applies_to_next_prompt_and_only_this_session(peers, tmp_path):
         params = {"cwd": str(tmp_path), "mcpServers": []}
         opened = peer.request("session/new", params)
         sid = opened["sessionId"]
-        option, = opened["configOptions"]
+        option, models = opened["configOptions"]
+        assert models["category"] == "model" and models["currentValue"] in [o["value"] for o in models["options"]]
         assert option["category"] == "thought_level"
         assert option["currentValue"] == "high"
         assert {item["value"] for item in option["options"]} >= {"high", "low"}

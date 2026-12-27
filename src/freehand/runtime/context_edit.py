@@ -23,6 +23,83 @@ REASONING_EDITS = (
     "work in the remaining conversation or tool summaries. Do not duplicate information that is already available.\n"
 )
 
+# With `context_rewind`, instead of what prompt.md says about editing the transcript, from the first of these lines up
+# to the second.
+REWIND_SECTION = ("Your editable context is stored in ", "After each turn the framework appends ")
+REWIND_QUESTION_TOKENS = 100_000    # the guide names this number, too
+REWIND_QUESTIONS = {
+    "after_call": "{tokens:,} tokens added over {turns} turns since the start or your last rewind. Given what is left "
+                  "to do, would keeping the history or rewinding cost less over the work ahead?",
+    "with_request": "New request. {tokens:,} tokens added over {turns} turns since the start or your last rewind. "
+                    "Given what this request needs, would keeping the history or rewinding cost less over the work "
+                    "ahead?"}
+# The guide's costs follow the model. They are no reason to retell a conversation that its provider keeps.
+REWIND_COSTS = re.compile(r"Copying a token costs \d+ reads, writing one\s\d+, and fetching it again \d+ plus")
+IN_BASH = ("```bash\npython3 \"$FREEHAND_CONTEXT\" <<'PY'", "PY\n```")
+REWIND_GUIDE = """\
+You manage your own context through Freehand, the framework that runs your tool calls. Nothing leaves the conversation
+unless you remove it, and every turn rereads all of it, mostly from a cache, however much room remains.
+
+A rewind cuts the conversation back to the end of an earlier turn and goes on from there with your notes. The time to
+weigh one is when a request arrives or, within a long task, when a part of it is settled. For every further 100,000
+tokens, Freehand asks about it in a line beginning `[harness]`, once after a call and once with a new request. Finished
+work that the rest does not build on can go. If the next step builds on the last one, or only a short answer remains,
+there is little to gain.
+
+Cutting 100,000 tokens saves two million cached reads over 20 turns. Copying a token costs {copy} reads, writing one
+{write}, and fetching it again {copy} plus a new call. In long series of independent tasks, sessions that were asked
+every 50,000 or 100,000 tokens were about 30% cheaper as a whole, although a third of what was cut was read again.
+Where each step kept building on the same few files, rewinding saved nothing.
+
+Results end with references: `[tool 35.1]` is the first call of turn 35. A turn is one reply with its calls and
+results, and turn numbers go on counting after a rewind. Name the last turn to keep, or 0 to cut after the first user
+message. The turn must have a result that is still in the conversation, so a reply without calls or an earlier rewind
+cannot be named:
+
+{rewind_start}
+context.rewind(12, "Report 3: parse_header() in parser.py now accepts empty input; test_empty_header passes. "
+               "To do: the same in parse_footer(). Map: parser.py read_block() 88-140. Copy: 18.2 is its tests.",
+               keep=[("18.2", 40, 60)])
+{rewind_end}
+
+All of turn 12 stays. After it come your notes, then copies of the results in `keep`: here lines 40 to 60 of `18.2`,
+counted from 1 in the result as shown; `"18.2"` alone copies all of it. `keep` takes only results from after the cut.
+If the current request was cut, it is repeated after them; earlier requests are not. Everything else after turn 12 is
+gone, including reasoning, images, and earlier notes and copies.
+
+Your notes are all that remains of that work, and of earlier notes that you cut. To keep earlier notes, name a turn
+with a result after them and write only what is new. For each request, record what was asked, the files and functions
+you changed, why, and how you verified it; then what is still to do. Carry over instructions from earlier requests that
+still apply, and what you have learned about the task that no file records. Add a map of the code that you may return
+to: file, function, line numbers.
+
+Make a rewind the only tool call of your reply. If the call succeeds, it is discarded with the rest of that reply. If
+it fails, nothing is rewound. Files, Python variables and background tasks are unchanged.
+
+Copies cannot be referenced, but the full output of every call stays in {outputs_path}, for example t015_c1.txt for
+`15.1`.
+
+To view images, call `context.view("before.png", "after.png")` separately from rewinding. You will see each as
+{image_part} on the next turn.
+
+"""
+
+
+def rewind_prompt(prompt: str, copy_reads: int, write_reads: int, bash: bool) -> str:
+    """prompt.md with the guide to rewinding, which says what a copied and a written token cost in cached reads, and
+    shows the call for sessions that only have *bash*. A prompt that the person has rewritten stays as it is."""
+    start, end = (prompt.find(line) for line in REWIND_SECTION)
+    if not 0 <= start < end:
+        return prompt
+    frame = IN_BASH if bash else ("```python", "```")
+    guide = (REWIND_GUIDE.replace("{copy}", str(copy_reads)).replace("{write}", str(write_reads))
+             .replace("{rewind_start}", frame[0]).replace("{rewind_end}", frame[1]))
+    return prompt[:start] + guide + prompt[end:]
+
+
+def without_costs(prompt: str) -> str:
+    return REWIND_COSTS.sub("", prompt)
+
 
 def example_frame(python_repl: str) -> tuple[str, str]:
     """Wrap the shared trim example in the syntax for the session's editing tool."""
@@ -35,7 +112,7 @@ def example_frame(python_repl: str) -> tuple[str, str]:
         return ("Use the Python tool's predefined `context` and complete the trim in one Python call.\n"
                 "`context.save()` removes the successful editing call and its output.\n\n```python", "```")
     return ("Complete the trim in one bash call. `context.save()` removes the successful editing call and its output."
-            "\n\n```bash\npython3 \"$FREEHAND_CONTEXT\" <<'PY'", "PY\n```")
+            f"\n\n{IN_BASH[0]}", IN_BASH[1])
 
 
 def valid_call_id(value: Any) -> bool:
@@ -90,8 +167,11 @@ def _pairs(items: list[Item]) -> Iterator[tuple[str, Item, Item, str]]:
                 yield match[1], call, part, match.string[:match.start()]
 
 
+SUMMARY = "[Tool summary] "
+
+
 def _summary(result: Item, text: str) -> Item:
-    text = "[Tool summary] " + text
+    text = SUMMARY + text
     if result.get("type") in RESPONSE_RESULTS:
         return {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
     if result.get("type") == "tool_result":
@@ -269,6 +349,8 @@ class Context:
         data = self._read()
         if self._recording or self._changes or self._ref in data.get("_context_editors", []):
             raise ValueError("View images in a separate call from trimming")
+        if data.get("_context_rewind", {}).get("ref") == self._ref:
+            raise ValueError("View images in a separate call from rewinding")
         # The workspace Python tool loads this script by path, with no runtime modules on sys.path.
         snapshot = runpy.run_path(str(Path(__file__).with_name("images.py")))["snapshot"]
         pending = data.setdefault("_context_views", [])
@@ -303,6 +385,8 @@ class Context:
         raise ValueError(f"Unknown or unpaired tool reference {ref}")
 
     def _stage(self, refs: list[str], summary: str | None, keep: list[str]) -> None:
+        if self._read().get("_context_rewind", {}).get("ref") == self._ref:
+            raise ValueError("Trim in a separate call from rewinding")
         if not refs or not all(isinstance(r, str) for r in refs):
             raise ValueError('Use tool references like "35.1" or image references like "35.1.2"')
         unique = set(refs + keep)
@@ -347,6 +431,62 @@ class Context:
         data["_context_editors"] = sorted(r for r in editors if r.startswith(turn + "."))
         self._write(data)
         self.cancel()
+
+    @staticmethod
+    def _call_of_turn(turn: int, shown: Iterable[str]) -> str | int:
+        """A turn is found by its results, so one without any left is not."""
+        calls = {int(ref.split(".")[0]): ref for ref in shown}
+        if turn and turn not in calls:
+            before = max((number for number in calls if number < turn), default=0)
+            raise ValueError(f"turn {turn} has no result in the conversation to cut after; the last one before it that "
+                             f"has is {before}" if before else f"no turn up to {turn} has a result in the conversation "
+                             "to cut after, only 0 goes back that far")
+        return calls[turn] if turn else 0
+
+    def rewind(self, to: str | int, notes: str, keep: str | Iterable[str | tuple[str, int, int]] = ()) -> None:
+        """Ask the agent to go on after turn *to*, a number or one of its calls (0: after the first user message), with
+        *notes* and copies of results. It does so once this call has succeeded, in sessions with `context_rewind`."""
+        data = self._read()
+        shown = {ref: text for ref, _, _, text in _pairs(data["items"])}
+        if re.fullmatch(r"\d+", str(to)):
+            to = self._call_of_turn(int(to), shown)
+        elif to not in shown:
+            raise ValueError("to must be 0, or an earlier turn or call that is still in the conversation, like 12 or "
+                             f"\"12.1\", not {to!r}")
+        if not isinstance(notes, str) or not notes.strip():
+            raise ValueError("notes must not be empty")
+        if self._changes or self._recording:
+            raise ValueError("Call context.save() or context.cancel() before rewinding")
+        if "_context_rewind" in data:
+            raise ValueError("This turn has already asked for a rewind")
+        if any(p["_context_image"]["ref"].startswith(self._ref + ".") for p in data.get("_context_views", [])):
+            raise ValueError("View images in a separate call from rewinding")
+        last_turn = int(str(to).split(".")[0])
+        copies = []
+        single = isinstance(keep, str) or (isinstance(keep, (list, tuple))
+                                           and any(isinstance(part, int) for part in keep))
+        for wanted in [keep] if single else keep or ():
+            ref, *lines = [wanted] if isinstance(wanted, (str, int)) else wanted
+            if not isinstance(ref, str) or not all(type(line) is int for line in lines):
+                raise ValueError(f'Lines in keep are ("{ref}", first, last), counted from 1')
+            if ref not in shown:
+                raise ValueError(f"There is no result {ref!r} in the conversation to keep. A copy from an earlier "
+                                 "rewind cannot be kept, but notes can include text from the call's file in "
+                                 f"{self._path.parent / 'log/outputs'}")
+            text, label = shown[ref], f"Copy of {ref}"
+            if int(ref.split(".")[0]) <= last_turn:
+                raise ValueError(f"{ref} is not after turn {last_turn}, so it stays without a copy")
+            if lines:
+                if len(lines) != 2 or not 1 <= lines[0] <= lines[1]:
+                    raise ValueError(f'Lines in keep are ("{ref}", first, last), counted from 1')
+                first, last = lines
+                text = "\n".join(text.split("\n")[first - 1:last])     # splitlines() also counts form feeds and others
+                label += f", lines {first}-{last}"
+                if not text:
+                    raise ValueError(f"{ref} has no lines {first}-{last}")
+            copies.append(f"{label}:\n{text.rstrip()}")
+        data["_context_rewind"] = {"ref": self._ref, "to": to, "notes": notes.strip(), "kept": "\n\n".join(copies)}
+        self._write(data)
 
 
 if __name__ == "__main__":

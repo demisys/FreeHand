@@ -137,7 +137,7 @@ def _url(block: dict[str, Any]) -> str | None:
     return None
 
 
-def _replace(items: list[dict[str, Any]], provider: str, convert: Callable[[str], str | None],
+def _replace(items: list[dict[str, Any]], transcript_format: str, convert: Callable[[str], str | None],
              inline: bool = False) -> list[dict[str, Any]]:
     def part(block: Any) -> Any:
         if not isinstance(block, dict):
@@ -155,7 +155,7 @@ def _replace(items: list[dict[str, Any]], provider: str, convert: Callable[[str]
         try:
             value = convert(url)
         except (OSError, ValueError, RuntimeError) as exc:
-            kind = "input_text" if provider == "openai-responses" else "text"
+            kind = "input_text" if transcript_format == "openai-responses" else "text"
             reason = (exc.strerror or "could not read image") if isinstance(exc, OSError) else str(exc)
             return {"type": kind, "text": "[harness] image not sent: " + reason, **cache}
         if value is None:
@@ -165,14 +165,14 @@ def _replace(items: list[dict[str, Any]], provider: str, convert: Callable[[str]
         if isinstance(raw, dict):
             detail = raw.get("detail", detail)
         options = {"detail": detail} if detail in ("auto", "low", "high") else {}
-        if provider == "anthropic":
+        if transcript_format == "anthropic":
             if value.startswith(PREFIX):
                 source = {"type": "url", "url": value}
             else:
                 mime, data = value[5:].split(";base64,", 1)
                 source = {"type": "base64", "media_type": mime, "data": data}
             return {"type": "image", "source": source, **cache}
-        if provider == "openai-responses":
+        if transcript_format == "openai-responses":
             return {"type": "input_image", "image_url": value, **options}
         return {"type": "image_url", "image_url": {"url": value, **options}, **cache}
 
@@ -203,11 +203,12 @@ def capture(agent: Any, pending: dict[str, Any] | None = None) -> list[dict[str,
         return _store(agent.h, local_data(url, workdir, agent.h, limit))
 
     if pending is not None:
-        return _replace([pending], agent.provider.name, freeze, inline=True)
-    return _replace(agent.items, agent.provider.name, freeze)
+        return _replace([pending], agent.provider.transcript_format, freeze, inline=True)
+    return _replace(agent.items, agent.provider.transcript_format, freeze)
 
 
-def outgoing(agent: Any, provider: str) -> list[dict[str, Any]]:
+def outgoing(agent: Any, transcript_format: str, items: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """The transcript, or *items* made from it, with the saved images as data."""
     encoded: dict[str, str] = {}
 
     def expand(url: str) -> str | None:
@@ -226,4 +227,4 @@ def outgoing(agent: Any, provider: str) -> list[dict[str, Any]]:
         encoded[url] = f"data:{image_mime(data)};base64,{base64.b64encode(data).decode('ascii')}"
         return encoded[url]
 
-    return _replace(agent.items, provider, expand)
+    return _replace(agent.items if items is None else items, transcript_format, expand)

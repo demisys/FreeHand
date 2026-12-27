@@ -96,7 +96,7 @@
     "footer_command": { "$ref": "#/properties/status_line" },
     "provider": {
       "description": "API for new sessions.",
-      "enum": ["openai-responses", "anthropic", "openai-chat", "copilot"], "default": "openai-responses"
+      "enum": ["openai-responses", "anthropic", "openai-chat", "copilot", "claude"], "default": "openai-responses"
     },
     "model": { "description": "Model ID for new sessions on the selected provider.", "type": "string" },
     "reasoning_effort": {
@@ -275,6 +275,14 @@
       "description": "Offer write_file, edit_file and apply_patch as tools (experimental).", "type": "object",
       "properties": { "enabled": { "type": "boolean", "default": false } },
       "required": ["enabled"], "additionalProperties": false
+    },
+    "claude_api_settings": {
+      "description": "Pass Anthropic API settings in the environment on to Claude Code, which bills an API account.",
+      "type": "boolean", "default": false
+    },
+    "context_rewind": {
+      "description": "With Claude Code, let the model rewind its context instead of trimming it.",
+      "type": "boolean", "default": true
     },
     "shell_environment_policy": {
       "description": "Environment passed to subprocesses.", "type": "object",

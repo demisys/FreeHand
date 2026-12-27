@@ -42,7 +42,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterator, NamedTuple
+from typing import Any, Callable, Collection, Iterable, Iterator, NamedTuple
 
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
@@ -116,17 +116,20 @@ PRICING: dict[str, dict[str, Any]] = {
     "gpt-5.6-sol": {**_per_million(4, 0.40, 5, 20), "long": _per_million(8, 0.80, 10, 30)},   # promotional price
     "gpt-5.6-terra": {**_per_million(2, 0.20, 2.50, 12), "long": _per_million(4, 0.40, 5, 18)},
     "gpt-5.6-luna": {**_per_million(0.20, 0.02, 0.25, 1.20), "long": _per_million(0.40, 0.04, 0.50, 1.80)},
-    # Anthropic list prices (read 2026-10-06): input, cache read, 5-minute cache write, output.
+    # Anthropic list prices (read 2026-10-06; 5.5 and 5.6 on 2026-12-23): input, cache read, 5-minute cache write,
+    # output. token_cost() knows the price of the one-hour cache.
     "claude-fable-5-2": _per_million(8, 0.20, 10, 40),
     "claude-fable-5-1": _per_million(10, 0.25, 12.50, 50),
     "claude-fable-5": _per_million(10, 1, 12.50, 50),
+    "claude-opus-5-6": _per_million(4, 0.20, 5, 20),
     "claude-opus-5-5": _per_million(4, 0.20, 5, 20),
     "claude-opus-5": _per_million(5, 0.50, 6.25, 25),
     "claude-opus-4-8": _per_million(5, 0.50, 6.25, 25),
     "claude-opus-4-7": _per_million(5, 0.50, 6.25, 25),
     "claude-opus-4-6": _per_million(5, 0.50, 6.25, 25),
     "claude-sonnet-4-6": _per_million(3, 0.30, 3.75, 15),
-    "claude-sonnet-5-5": _per_million(2, 0.20, 2.50, 10),
+    "claude-sonnet-5-6": _per_million(2, 0.10, 2.50, 10),
+    "claude-sonnet-5-5": _per_million(2, 0.10, 2.50, 10),
     "claude-sonnet-5": _per_million(2, 0.20, 2.50, 10),
     "claude-haiku-5-5": {**_per_million(0.10, 0.01, 0.125, 0.50), "long": _per_million(0.50, 0.05, 0.625, 2.50),
                          "long_above": 100_000},
@@ -167,6 +170,25 @@ PRICING: dict[str, dict[str, Any]] = {
 }
 
 
+def token_cost(rate: dict[str, Any], inp: int, cached: int, written: int, out: int, written_1h: int = 0) -> float:
+    """What tokens cost at *rate*. *inp* includes *cached* and *written*, and *written* includes *written_1h*: what
+    went into Anthropic's one-hour cache, which costs twice the input price."""
+    price = float(rate.get("input", 0))
+    return (max(inp - cached - written, 0) * price + cached * float(rate.get("cached_input", 0))
+            + (written - written_1h) * float(rate.get("cache_write", price)) + written_1h * 2 * price
+            + out * float(rate.get("output", 0)))
+
+
+def request_cost(pricing: dict[str, Any], usage: dict[str, Any]) -> float:
+    """What one request costs, given its normalized usage: a long one is billed at its "long" rates."""
+    details = usage.get("input_tokens_details") or {}
+    inp = int(usage.get("input_tokens") or 0)
+    long = pricing.get("long") and inp > int(pricing.get("long_above") or LONG_CONTEXT_ABOVE)
+    return token_cost(pricing["long"] if long else pricing, inp, int(details.get("cached_tokens") or 0),
+                      int(details.get("cache_write_tokens") or 0), int(usage.get("output_tokens") or 0),
+                      int(details.get("cache_write_1h_tokens") or 0))
+
+
 def cached_pricing(model: str) -> dict[str, Any] | None:
     """Per-token pricing from models.json (populated by `freehand models --sync`), when not in PRICING."""
     try:
@@ -195,7 +217,8 @@ def base_model(model: Any) -> str:
     for fam in ("claude-", "gemini-", "deepseek-", "kimi-", "qwen", "glm-", "minimax-", "grok-"):
         i = low.find(fam)
         if i >= 0:
-            return low[i:]
+            short = re.sub(r"(-20\d{6})?(\[1m\])?$", "", low[i:])       # claude-haiku-4-5-20251001
+            return short if short in PRICING else low[i:]
     return max((k for k in PRICING if low.endswith("-" + k)), key=len, default=slug)
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -233,6 +256,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "send_reasoning": "auto",
     "request_extra": None,
     "accounts": None,
+    "claude_api_settings": False,
+    "context_rewind": True,
     "retry_budget_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
@@ -241,7 +266,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "_doc": {
         "model": "logical model name sent to the API (the proxy at api_base maps it to deployments)",
         "api_base": "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses",
-        "provider": "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json",
+        "provider": "openai-responses | anthropic | openai-chat | copilot | claude: the API, and the native format of "
+                    "transcript.json",
         "api_key_env": "environment variable holding the API key; unset = no key (e.g. behind a proxy)",
         "auth": "auto | chatgpt | api_key | google | none: auto uses the ChatGPT sign-in (`freehand login`) when there "
                 "is one, otherwise the API key from api_key_env, otherwise no Authorization header; google sends an "
@@ -287,6 +313,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
         "stream_idle_timeout_ms": "milliseconds without response data before reconnecting (default 300000)",
+        "claude_api_settings": "claude: true passes ANTHROPIC_API_KEY and other API settings of the environment on to "
+                               "Claude Code, which then bills the API instead of the Claude plan",
+        "context_rewind": "claude: the model manages its context with context.rewind(), and is asked about it once for "
+                          "every further 100,000 tokens; false = with the trim functions, as with other providers",
         "accounts": "gateway prefix -> one account behind it, e.g. {\"gw-\": \"team-a\"}: gw-gpt-6-astra is "
                     "requested as gw/gpt-6-astra@team-a (LiteLLM deployment names); null = the gateway picks",
     },
@@ -519,14 +549,20 @@ def text_size(value: Any) -> tuple[int, int]:
     return len(json.dumps(strip(value), ensure_ascii=False)), images
 
 
-def estimate_tokens(t0: int, before: list[Any], after: list[Any]) -> tuple[int | None, int, int]:
+def estimate_tokens(t0: int, before: list[Any], after: list[Any], fixed: int = 0) -> tuple[int | None, int, int]:
     """The context after an edit, from the context before it (*t0* tokens): text scaled by its size, images counted.
-    Returns (estimate, images before, images after)."""
+    *fixed* tokens of it, the prompt and the tools, stay. Returns (estimate, images before, images after)."""
     (b, bi), (a, ai) = text_size(before), text_size(after)
     if not t0 or not b:
         return None, bi, ai
-    text = max(t0 - bi * IMAGE_TOKENS_EST, 0)
-    return round(text * a / b + ai * IMAGE_TOKENS_EST), bi, ai
+    fixed = min(fixed, t0)
+    text = max(t0 - fixed - bi * IMAGE_TOKENS_EST, 0)
+    return round(fixed + text * a / b + ai * IMAGE_TOKENS_EST), bi, ai
+
+
+def grown_unknown(meta: dict[str, Any]) -> dict[str, Any]:
+    """meta's "growth" after a change to the transcript: the next request says how large the context is now."""
+    return {**(meta.get("growth") or {}), "tokens": 0}
 
 
 IMAGE_TYPES = ("input_image", "image", "image_url")     # Responses, Messages, Chat Completions
@@ -866,8 +902,10 @@ class Agent:
         self._edit_tail: list[dict[str, Any]] = []  # current turn items outside the provisional edit
         self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
         self.trim_model: str | None = None  # a pending trim; a model switch makes cache usage incomparable
+        self.trim_name = "trim"             # or "rewind", in the report about it
         self.trim_report: str = ""
         self.notes: list[str] = []          # harness notes queued for the next turn
+        self.asked: list[dict[str, Any]] = []       # messages of the person that the running turn has to answer
         self.state_loaded = False           # start() has read the session's transcript and metadata
         self.meta: dict[str, Any] = {
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
@@ -876,7 +914,7 @@ class Agent:
             "last_context_tokens": 0, "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
             "tool_calls": 0, "bash_calls": 0, "patches": 0, "images": 0,
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
-            "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
+            "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True, "growth": {},
             "session_id": uuid.uuid4().hex, "auth": None,
         }
         self.stream_listener: Callable[[str, dict[str, Any]], Any] | None = None   # sees every streamed event
@@ -892,6 +930,7 @@ class Agent:
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
+        self._service: tuple[Any, ...] | None = None   # as config.json last named it, to notice another process's move
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
@@ -933,6 +972,9 @@ class Agent:
             del python["parameters"]
         if self._user_input_enabled:
             specs.append(self.user_input.spec)
+        if self.rewinds:
+            for spec in specs:              # it means the person's; context.rewind() leaves the interpreter alone
+                spec["description"] = spec["description"].replace("crash, rewind,", "crash, the user's own /rewind,")
         return specs
 
     @property
@@ -1109,6 +1151,7 @@ class Agent:
         if data.get("python_tool_format", "function") not in _python_repl.TOOL_FORMATS:
             self.log("python_tool_format must be function or custom; using function")
             del data["python_tool_format"]
+        self._service = self._service_of(data)
         cfg = dict(DEFAULT_CONFIG)
         cfg.update(data)
         # Interactive sessions predating the switch always requested descriptions. Bare runs have no session.json.
@@ -1121,7 +1164,28 @@ class Agent:
         if not data.get("api_key_env"):
             # Not DEFAULT_CONFIG's OPENAI_API_KEY for a config that names none: key_env() decides, by the address.
             cfg["api_key_env"] = None
+        if not data.get("api_base") and cfg["provider"] in (_providers.COPILOT, _providers.CLAUDE):
+            cfg["api_base"] = _providers.get(cfg["provider"]).api_base      # their only one; the default is OpenAI's
         self.cfg = cfg
+
+    @property
+    def rewinds(self) -> bool:
+        return self.provider.name == _providers.CLAUDE and self.cfg.get("context_rewind") is not False
+
+    @property
+    def pricing(self) -> dict[str, Any] | None:
+        model = str(self.cfg.get("model"))
+        return self.cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model)
+
+    def _rewind_costs(self) -> tuple[int, int]:
+        """What a copied and a written token cost, in cached reads. Claude Code uses the one-hour cache, and what the
+        model writes also has to be added to it."""
+        for rate in (self.pricing or {}, PRICING["claude-opus-5-6"]):
+            read = float(rate.get("cached_input") or 0)
+            if read and rate.get("input") and rate.get("output"):
+                break
+        copied = token_cost(rate, 1, 0, 1, 0, written_1h=1) / read
+        return round(copied), round(copied + float(rate["output"]) / read)
 
     def load_prompt(self) -> None:
         p = self.h / "prompt.md"
@@ -1131,15 +1195,21 @@ class Agent:
             raw = b"You are a coding agent.\n"
             p.write_bytes(raw)
         python_repl = self.cfg.get("python_repl", "off")
+        text = raw.decode("utf-8")
+        if self.rewinds:
+            text = _context_edit.rewind_prompt(text, *self._rewind_costs(),
+                                               bash=_python_repl.lifetime(python_repl) == "off")
+            text = text.replace("{outputs_path}", str(self.out_dir))
         trim_start, trim_end = _context_edit.example_frame(_python_repl.lifetime(python_repl))
         reasoning_edits = ""
-        if self.provider.name == _providers.RESPONSES and self.cfg.get("keep_reasoning_items", True):
+        if (self.provider.name in (_providers.RESPONSES, _providers.CLAUDE)
+                and self.cfg.get("keep_reasoning_items", True)):
             reasoning_edits = _context_edit.REASONING_EDITS
         # The transcript uses the active API's native format, which can change during a session.
         schema = self.provider.transcript_schema
         if _providers.python_tool_format(self.cfg) == "custom":
             schema = self.provider.custom_transcript_schema
-        self.prompt = (raw.decode("utf-8").replace("{transcript_schema}", schema)
+        self.prompt = (text.replace("{transcript_schema}", schema)
                        .replace("{image_part}", self.provider.image_part)
                        .replace("{trim_start}", trim_start).replace("{trim_end}", trim_end)
                        .replace("{reasoning_edits}", reasoning_edits)
@@ -1148,23 +1218,40 @@ class Agent:
         if names != ["bash"]:
             label = "Tool" if len(names) == 1 else "Tools"
             self.prompt = re.sub(r"(?m)^Tool: bash\.$", f"{label}: {', '.join(names)}.", self.prompt, count=1)
+        if hasattr(self.provider, "adapt_prompt"):
+            self.prompt = self.provider.adapt_prompt(self.prompt)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
-    def switch_api(self, model: str, provider: str, **settings: Any) -> None:
+    def switch_api(self, model: str, provider: str, *, removed: Iterable[str] = (), **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
-        reasoning is left out (it only verifies for the model that wrote it), and the model is told.
+        reasoning is left out (it only verifies for the model that wrote it), and the model is told. The new
+        service's *settings* are saved, and those it does not set are *removed*.
         Call it within between_turns(): another process may have the session open."""
         self.load_transcript_if_edited(when="between turns")
         old = self.provider.name
+        saved = read_json(self.h / "config.json", {})  # first: a damaged one must stop this early
         items = _providers.convert(_images.capture(self), old, provider)
         if items is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
+        if provider == old and any(settings[k] != self.cfg.get(k) for k in ("api_base", "api_key_env", "auth")
+                                   if k in settings):
+            # Another service or account cannot verify this one's reasoning, and it is not that service's to see.
+            items = json.loads(json.dumps(items))
+            self.provider.strip_reasoning(items)
         before, previous = len(self.items), self.cfg.get("model")
         self.items = items
         self.meta.pop("pending_status_line", None)
-        self.cfg.update(model=model, provider=provider, **settings)
+        self.meta.pop("growth", None)                  # counted by the old service
+        self.meta["auth"] = None
+        for config in (self.cfg, saved):
+            config.update(model=model, provider=provider, **settings)
+            for key in removed:
+                config.pop(key, None)
+        # Here, while the session's lock is held: another process must not find one of the two files as it was.
+        write_json(self.h / "config.json", saved)
+        self._service = self._service_of(saved)
         if hasattr(self.provider, "close"):
             self.provider.close()
         self.provider = _providers.get(provider)
@@ -1174,11 +1261,13 @@ class Agent:
         self.edited_pending = False
         self._edit_tail.clear()
         self.trim_model = None
-        if before:
+        self._ws_off = False                           # the old service's refusal, not the new one's
+        if before and provider != old:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
                               f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
                               f"not be carried over.")
+        if before:
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
             self.save_transcript()
@@ -1273,6 +1362,27 @@ class Agent:
             self.meta["pending_compaction_items"] = self.saved_len
         self.save_meta()
 
+    def _rewind(self, items: list[dict[str, Any]], tail: list[dict[str, Any]], request: dict[str, Any],
+                ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        """Carry out context.rewind(): the shorter transcript, what this turn adds to it, and facts for the journal."""
+        if not self.rewinds:
+            raise ValueError("context.rewind() is not available in this session")
+        if not any(request["ref"] in _context_edit.result_refs(item) for item in tail):
+            raise ValueError(f"there is no result of {request['ref']}")     # it ended later, in the background
+        arrived = {id(item) for item in tail}
+        asked = [message for message in self.asked if id(message) not in arrived]
+        tail = _context_edit.rewrite(tail, {}, {request["ref"]})
+        if any(request["ref"] in _context_edit.result_refs(item) for item in tail):
+            raise ValueError("the call that asked for the rewind failed")
+        if not any(_compaction.calls_and_results(item)[0] for item in tail):
+            tail = [item for item in tail if item.get("role") != "assistant"]   # what it said along with the call
+        kept, repeated = _compaction.rewind(items, request["to"], asked)
+        told = self.provider.user([{"type": "input_text",
+                                    "text": _compaction.rewound_text(request, bool(repeated))}])
+        return [*kept, told, *repeated], tail, {"rewound_to": request["to"], "notes_chars": len(request["notes"]),
+                                                "kept_chars": len(request["kept"]),
+                                                "archive": str(self._archive("rewind", self.items))}
+
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
         """Adopt an edited transcript.json and keep the current turn's unsaved output, except calls retired by
         context.save(). An append-only image edit follows that output so it preserves the conversation prefix of
@@ -1289,7 +1399,17 @@ class Agent:
             items = self._transcript_items(raw)
             views = []
             staged = json.loads(raw) if when == "mid-turn" else None
+            rewound: dict[str, Any] = {}
             if isinstance(staged, dict):
+                if staged.get("_context_rewind"):
+                    try:
+                        items, tail, rewound = self._rewind(items, tail, staged["_context_rewind"])
+                    except ValueError as exc:
+                        self.notes.append(f"[harness] Nothing was rewound: {exc}.")
+                        if (items == self.items[:self.saved_len]
+                                and not (staged.get("_context_views") or staged.get("_context_editors"))):
+                            self.transcript_sha = sha(raw)
+                            return
                 if staged.get("_context_editors"):
                     tail = _context_edit.rewrite(tail, {}, set(staged["_context_editors"]))
                 for part in staged.get("_context_views", []):
@@ -1316,7 +1436,8 @@ class Agent:
         self.trace.edit(self.meta["turn"], when, old, edited)
         if not self.edited_pending:
             self._edit_tail = tail
-        self.items = (old + tail + extra if append_view else items + tail) + views
+        before_edit, self.items = self.items, (old + tail + extra if append_view else items + tail) + views
+        self.asked = _compaction.same_messages(self.asked, before_edit, self.items)
         self.transcript_sha = sha(raw)
         if not append_view:
             # What the file now holds, so that a second edit before the next save takes only the items added after it.
@@ -1325,12 +1446,15 @@ class Agent:
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail and not append_view else ""
-        self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
+        if not rewound:                     # else the message with its notes says so
+            self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
-        t1, i0, i1 = estimate_tokens(t0, old, edited)
+        fixed = _compaction.estimate([self.prompt, self.tools]) if self.rewinds else 0
+        t1, i0, i1 = estimate_tokens(t0, old, edited, fixed)
         self.context_est = t1
+        self.meta["growth"] = {**grown_unknown(self.meta), **({"restart": True} if rewound else {})}
         # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
         if views and old == items:
             # Explicit views may repeat identical bytes or have more than VIEW_LABEL_CHARS of captions.
@@ -1341,17 +1465,19 @@ class Agent:
             # Compare with the last request, not the previous edit: a second edit can undo a trim.
             trimmed = t1 is not None and t1 < self.meta["last_context_tokens"]
             self.trim_model = self.cfg.get("model") if trimmed else None
+            self.trim_name = "rewind" if rewound else "trim"
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(edited), tail=len(tail),
                      bytes_before=bytes_before, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
-                     images_before=i0, images_after=i1, viewed=viewed)
+                     images_before=i0, images_after=i1, viewed=viewed, **rewound)
         self.observe("transcript_edit", when=when, before=before, after=len(edited), bytes_before=bytes_before,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
-                     images_after=i1, viewed=viewed)
+                     images_after=i1, viewed=viewed, rewound_to=rewound.get("rewound_to"))
 
     def sync(self) -> bool:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
         meta.json; a person's edit of transcript.json leaves meta.json as it was, and is taken up as an edit."""
+        self._follow_move()                 # whatever the transcript says: between two services of one API it can stay
         disk = self._read_meta()
         if not isinstance(disk, dict):
             return False
@@ -1379,6 +1505,29 @@ class Agent:
             return False
         self.load_state()
         return True
+
+    @staticmethod
+    def _service_of(cfg: dict[str, Any]) -> tuple[Any, ...]:
+        return tuple(cfg.get(k) for k in ("provider", "connection_id", "api_base", "api_key_env"))
+
+    def _follow_move(self) -> None:
+        """Another process may have moved the session to another service, and with it the transcript's format."""
+        try:
+            saved = read_json(self.h / "config.json", None)
+        except (OSError, ValueError):
+            return
+        if (not isinstance(saved, dict) or self._service_of(saved) == self._service
+                or saved.get("provider") not in _providers.PROVIDERS):
+            return
+        if hasattr(self.provider, "close"):
+            self.provider.close()
+        self.load_config()
+        self.provider = _providers.get(self.cfg["provider"])
+        self.load_prompt()
+        self.request_ends = []
+        self.edited_pending = False
+        self.context_est = self.trim_model = None
+        self._ws_off = False
 
     def _stage_meta(self, digest: str) -> None:
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
@@ -1463,9 +1612,12 @@ class Agent:
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
-        """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none", or that
+        another program signs it: "copilot", "claude" (with the person's plan) or "claude_api"."""
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
+        if self.provider.name == _providers.CLAUDE:
+            return None, "claude_api" if self.cfg.get("claude_api_settings") is True else "claude"
         mode = str(self.cfg.get("auth") or "auto")
         if mode == "google":
             return _auth.google_token(force_refresh), "google"
@@ -1549,7 +1701,8 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 err = ModelError(exc.status, exc.body)
                 # Some servers (Apple's `fm serve`) report an overflow as a 5xx; resending cannot make it fit.
-                if exc.status < 500 or err.code in NON_RETRYABLE_CODES or _compaction.overflow(err) or attempt == limit:
+                if (exc.final or exc.status < 500 or err.code in NON_RETRYABLE_CODES or _compaction.overflow(err)
+                        or attempt == limit):
                     raise
                 wait = exc.retry_after if exc.retry_after is not None else retry_delay(attempt)
                 if not self._backoff(wait, f"HTTP {exc.status}", attempt, exc.status, error_detail(exc.body),
@@ -1603,6 +1756,9 @@ class Agent:
         env = _providers.key_env(self.cfg, self.provider)
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
+        if self.provider.name == _providers.CLAUDE:         # Claude Code's own words, or claude.py's
+            advise = status == 401 and "`claude`" not in detail
+            return detail + (" Run `claude` in a terminal to sign in again." if advise else "")
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
         if exc.code == "invalid_prompt":
@@ -1676,7 +1832,7 @@ class Agent:
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
-                if last.code in NON_RETRYABLE_CODES:
+                if exc.final or last.code in NON_RETRYABLE_CODES:
                     raise last from None
                 # HTTP 5xx has already used its request retries. Only server advice permits another batch.
                 rate_limit = last.code in ("rate_limit_exceeded", "rate_limit_error")
@@ -1746,6 +1902,9 @@ class Agent:
 
     def observe_usage(self, usage: dict[str, Any], requested_at_ms: int | None, missing: Collection[str] = ()) -> None:
         # A summary request counts toward billing, but doesn't measure the conversation's context.
+        if usage.get("last_request"):
+            usage = usage["last_request"]
+            missing = usage.get("_unreported", ())
         if self._compacting or usage.get("input_tokens") is None or "input_tokens" in missing:
             return
         details = usage.get("input_tokens_details") or {}
@@ -1754,8 +1913,7 @@ class Agent:
                      cache_write_tokens=None if "cache_write_tokens" in missing else details.get("cache_write_tokens"))
 
     def _rates(self, inp: int) -> dict[str, Any]:
-        model = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model) or {}
+        pr = self.pricing or {}
         return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
 
     def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> None:
@@ -1766,13 +1924,11 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
-        rate = self._rates(inp)
+        pr = self.pricing
         m = self.meta
         reported_cost = u.get("cost_usd")
-        if rate:
-            plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
-            cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
-                    + written * float(rate.get("cache_write", rate.get("input", 0))) + out * float(rate.get("output", 0)))
+        if pr:
+            cost = sum(request_cost(pr, each) for each in u.get("requests") or [u])
             has_cost = True
         elif isinstance(reported_cost, (int, float)):
             cost = float(reported_cost)
@@ -1799,16 +1955,19 @@ class Agent:
             return
         m["model_calls"] += 1
         context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
-        context = context if type(context) is int and context > 0 else inp
+        if type(context) is not int or context <= 0:
+            context = int((u.get("last_request") or u).get("input_tokens") or 0)    # one call can be several requests
         if not self._compacting:
             self.trim_report = ""
             if self.trim_model == priced and inp:
                 # Both requests include more than the edited text. Report their net change, not a cost of editing.
                 delta = context - m["last_context_tokens"]
                 sign = "−" if delta < 0 else "+"
-                self.trim_report = (f" | after trim: context {sign}{abs(delta):,} net; "
+                self.trim_report = (f" | after {self.trim_name}: context {sign}{abs(delta):,} net; "
                                     f"{max(inp - cached, 0):,} uncached this call")
             self.trim_model = None
+            if context:
+                self._measure_growth(context)
         m["last_context_tokens"] = context
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
@@ -1830,6 +1989,34 @@ class Agent:
         if self.meta["cost_usd"] >= float(limit):
             return f"max_cost_usd={limit} reached"
         return None
+
+    def _measure_growth(self, context: int) -> None:
+        """How much the context has grown since the start or the model's last rewind, for the question whether to
+        rewind. A context that is smaller than it was then (the person went back, a summary) starts the count again."""
+        growth, turn = self.meta.get("growth") or {}, self.meta["turn"]
+        if "from" not in growth or growth["restart"] or context < growth["from"]:
+            growth = {"from": context, "since": turn}
+        tokens = context - growth["from"]
+        # A context that shrinks a little and grows again is not asked about again.
+        every = _context_edit.REWIND_QUESTION_TOKENS
+        asked = {kind: min(growth.get(kind, 0), (tokens + every // 2) // every)
+                 for kind in _context_edit.REWIND_QUESTIONS}
+        self.meta["growth"] = {**growth, **asked, "restart": False, "tokens": tokens, "turns": turn - growth["since"]}
+
+    def _rewind_question(self, kind: str) -> str:
+        """The question whether to rewind, once for every so many tokens and each of its two places, or ""."""
+        growth = self.meta.get("growth") or {}
+        due = growth.get("tokens", 0) // _context_edit.REWIND_QUESTION_TOKENS
+        if not self.rewinds or "context.rewind(" not in self.prompt or due <= growth.get(kind, 0):
+            return ""
+        self.meta["growth"] = {**growth, kind: due}
+        return _context_edit.REWIND_QUESTIONS[kind].format(**growth)
+
+    def _archive(self, kind: str, items: list[dict[str, Any]]) -> Path:
+        """Keep a transcript that is about to be cut, so that the person can go back to a message in it."""
+        path = self.out_dir / f"{kind}-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
+        write_json(path, {"items": items, "provider": self.provider.name})
+        return path
 
     def compaction_event(self, kind: str, **fields: Any) -> None:
         self.journal(kind, **fields)
@@ -1957,8 +2144,7 @@ class Agent:
         if self.transcript_sha != original_sha:
             self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
             return False
-        archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
-        write_json(archive, {"items": original, "provider": self.provider.name})
+        archive = self._archive("compaction", original)
         # Archiving can take time. A cancellation before the commit wins; never notify listeners under
         # the cancellation lock, as a listener can itself interrupt the agent.
         with self._cancel_lock:
@@ -1976,6 +2162,7 @@ class Agent:
             self.request_ends = []
             self.meta.pop("compaction_usage", None)
             self.context_est = _compaction.context_tokens(self)
+            self.meta["growth"] = grown_unknown(self.meta)
             self.edited_pending = True
             self.meta["pending_compaction_items"] = len(replacement)
             self.trim_model = None               # the summary replaced the edit
@@ -2332,7 +2519,10 @@ class Agent:
         used = m["last_context_tokens"]
         if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:
             used = self.context_est
-        return (f"[harness] turn {m['turn']} | context {used:,}{window} tokens | total in {m['input_tokens']:,} "
+        size = f"{used:,}"
+        if self.rewinds and self.edited_pending and self.context_est is not None:
+            size = f"about {self.context_est:,}"        # the last request was before the edit
+        return (f"[harness] turn {m['turn']} | context {size}{window} tokens | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
                 f"{(now() - m['t0']) / 60:.1f} min elapsed{self.trim_report}")
 
@@ -2386,10 +2576,15 @@ class Agent:
                          f"api={self.cfg['api_base']}")
             else:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
+            self.asked = self._open_requests()
+            self._note_asked()
             try:
                 status, summary = self.run_turn(interactive=False)
             finally:
                 self.close_python()
+                self._rest()
+            if status == "done":
+                self.meta["asked"] = []
             self.finish(status, summary)
             return 1 if status in ("error", "stopped_usage_limit") else 0
 
@@ -2422,6 +2617,15 @@ class Agent:
         # Shared shell output alone is not a turn. Older sessions only recorded the loop counter.
         return bool(self.items and self.meta.get("has_user_turn", self.meta["turn"]))
 
+    def _open_requests(self) -> list[dict[str, Any]]:
+        """What the person has said that no turn has replied to yet, for a rewind to repeat."""
+        return _compaction.unanswered(self.items, self.meta.get("asked") or []) if self.rewinds else []
+
+    def _note_asked(self) -> None:
+        """For the next turn, should this one end without a reply."""
+        if self.rewinds:
+            self.meta["asked"] = [_compaction.fingerprint(message) for message in self.asked]
+
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
         Raises SessionBusy while another Freehand process runs a turn of this session."""
@@ -2453,17 +2657,21 @@ class Agent:
                 if isinstance(text, Resume) and not self.can_resume(text.turn):
                     raise ValueError("This failed request is no longer current.")
                 self.flush_notes()
+                question = ""
+                self.asked = self._open_requests()
                 if isinstance(text, Resume):
                     self.journal("turn_resume")
                     self.observe("turn_resume")
                 else:
-                    self._append_user(text, images)
+                    self.asked.append(self._append_user(text, images))
+                    self._note_asked()
+                    question = self._rewind_question("with_request")
+                    if question:
+                        self.append_note(f"[harness] {question}")
                     self.journal("user", text=text, images=len(images or []))
                     self.meta["has_user_turn"] = True
                 self.meta["status"] = "running"
-                self.save_transcript()
-                if self.edited_pending:
-                    self.save_meta()
+                self.save_transcript(with_meta=bool(question) or self.edited_pending)
                 started = True
                 status, summary = self.run_turn(interactive=interactive)
                 if status == "done":  # A headless follow-up still replies within a resumable session.
@@ -2478,12 +2686,36 @@ class Agent:
                     raise
                 # A live error alone disappears on reload. Never persist arbitrary SDK diagnostics in history.
                 status, summary = "error", f"The turn failed unexpectedly ({type(exc).__name__})."
+            finally:
+                self._rest()
+            if status in ("replied", "done"):
+                self.meta["asked"] = []
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
                 self.journal("turn_end", status=status, summary=summary)
             self.save_meta()
             return status, summary
+
+    def _rest(self) -> None:
+        """The turn has ended: a provider that keeps a process for the conversation need not keep it for long."""
+        if hasattr(self.provider, "rest"):
+            self.provider.rest()
+
+    def _note_lost_edits(self) -> None:
+        """Tell the model of a trim or rewind waiting in transcript.json, which saving the transcript now overwrites."""
+        try:
+            raw = (self.h / "transcript.json").read_bytes()
+            data = json.loads(raw)
+        except (OSError, ValueError):
+            return
+        if sha(raw) == self.transcript_sha or not isinstance(data, dict):     # the same: carried out or refused
+            return
+        why = "the turn ended before that could be done."
+        if data.get("_context_editors"):
+            self.notes.append(f"[harness] Your last trim was not applied: {why}")
+        if data.get("_context_rewind") and self.rewinds:
+            self.notes.append(f"[harness] Nothing was rewound: {why}")
 
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
@@ -2496,6 +2728,7 @@ class Agent:
             for call_id in self.provider.open_calls(self.items):
                 self.items.append(self.provider.tool_result(call_id, text))
         self.notes.append("[harness] the user interrupted your previous turn.")
+        self._note_lost_edits()
         self.journal("interrupt")
         self.meta["status"] = "idle"
         self._cancel.clear()
@@ -2537,10 +2770,12 @@ class Agent:
             pending = self.take_pending()
             for text, images in pending:
                 message = self._append_user(text, images)
+                self.asked.append(message)
                 if rollback is not None:  # A message arrived while the forced summary was running.
                     rollback[0].append(message.copy())
             # Once a message is shown as delivered, a failed request must be resumable even after a restart.
             if pending:
+                self._note_asked()
                 self.save_transcript()
                 self.save_meta()
             for text, images in pending:
@@ -2619,6 +2854,8 @@ class Agent:
                     self.journal("transcript_revert", error=exc.body[:1500], checkpoint_shift=shift)
                     self.edited_pending = False
                     self.trim_model = None
+                    if "from" in (m.get("growth") or {}):       # a rewind that was not accepted did not happen
+                        m["growth"] = {**m["growth"], "restart": False}
                     self.save_transcript()
                     self.save_meta()
                     continue
@@ -2649,6 +2886,8 @@ class Agent:
                 if exc.code == USAGE_LIMIT_CODE:
                     return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
                                                    f"of it). Manage usage: {_auth.USAGE_URL}")
+                if exc.code == _providers.CLAUDE_LIMIT_CODE:
+                    return "stopped_usage_limit", self.failure_text(exc)
                 if exc.code == "context_length_exceeded" or re.search(
                         r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
                         r"exceeded the model's context size",
@@ -2694,7 +2933,8 @@ class Agent:
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
-                kept_new = [item for item in new_items if persistent or item.get("role") == "user"]
+                kept_new = [item for item in new_items if persistent or item.get("role") in ("user", "system")
+                            or _compaction.calls_and_results(item)[0]]      # calls that Claude Code refused
                 self.items.extend(kept_new)
                 if prune is not None:  # The retry must honor input removals, but not drop what this response added.
                     prune(self.items, transformations, {
@@ -2786,6 +3026,11 @@ class Agent:
                 prune(self.items, transformations, new_ids)
             self.flush_notes()
             status = self.status_line()
+            question = "" if finished else self._rewind_question("after_call")
+            if question and not self.cfg.get("status_line", True):
+                self.append_note(f"[harness] {question}")
+            elif question:
+                status += f" | {question}"
             if not finished and self.cfg.get("status_line", True):
                 if self.provider.name == _providers.RESPONSES:
                     # Keep the next request's reading across restarts without growing the editable history.
