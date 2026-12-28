@@ -9,7 +9,6 @@ import json
 import linecache
 import os
 import runpy
-import shutil
 import signal
 import socket
 import struct
@@ -23,7 +22,7 @@ import types
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, TextIO
+from typing import Any, BinaryIO, Iterator, TextIO
 
 
 MODES = ("off", "stateful", "stateless", "stateful-only", "stateless-only")
@@ -46,6 +45,8 @@ class BashResult:
     _start: int
     _middle: int
     _end: int
+    timed_out: bool = False
+    status_confirmed: bool = True
 
     @property
     def stdout(self) -> str:
@@ -72,15 +73,30 @@ class BashResult:
 
     def __repr__(self) -> str:
         parts = [s.rstrip("\n") for s in (self.stdout, self.stderr) if s]
-        if self.returncode or not parts:
+        if self.timed_out:
+            status = f"exit {self.returncode}" if self.status_confirmed else "cleanup not confirmed"
+            parts.append(f"[bash timed out, {status}]")
+        elif self.returncode or not parts:
             parts.append(f"[bash exit {self.returncode}]")
         return "\n".join(parts)
 
 
-class Bash:
-    """Run bash(command, cwd=None, check=False) in the current interpreter's environment and process group."""
+class BashTimeoutExpired(subprocess.TimeoutExpired):
+    def __init__(self, result: BashResult, timeout: float) -> None:
+        super().__init__(result.command, timeout)
+        self.result = result
 
-    def __init__(self) -> None:
+    def __str__(self) -> str:
+        cleanup = ("process group killed" if self.result.status_confirmed
+                   else "cleanup not confirmed; command may still be running")
+        return f"bash timed out after {self.timeout:.3g}s; {cleanup}, partial output in bash.last"
+
+
+class Bash:
+    """Run a login shell in the current interpreter's environment."""
+
+    def __init__(self, jobs: Any) -> None:
+        self._jobs = jobs
         self.last: BashResult | None = None
         self._ref = ""
         self._history: dict[str, list[BashResult]] = {}
@@ -92,25 +108,39 @@ class Bash:
         """Get a previous result by tool reference, e.g. bash.get('35.1', 0). Defaults to that cell's last."""
         return self._history[ref][index]
 
-    def __call__(self, command: str, *, cwd: str | Path | None = None, check: bool = False) -> BashResult:
-        """Return stdout, stderr and returncode. With check=True, raise CalledProcessError on failure."""
+    def _save_output(self, source: BinaryIO) -> int:
+        # A leftover or unconfirmed command may still be writing. Snapshot only the current
+        # length, without moving the writer's shared file offset or chasing a growing file.
+        fd = source.fileno()
+        size = os.fstat(fd).st_size
+        offset = 0
+        while offset < size:
+            chunk = os.pread(fd, min(size - offset, 65536), offset)
+            if not chunk:
+                break
+            self._store.write(chunk)
+            offset += len(chunk)
+        return self._store.tell()
+
+    def __call__(self, command: str, *, cwd: str | Path | None = None, check: bool = False,
+                 timeout: float | None = None) -> BashResult:
+        """Raise TimeoutExpired at the command or cell limit; check=True also raises on nonzero exit."""
         ref = self._ref
-        shell = shutil.which("bash") or shutil.which("sh") or "bash"
-        # Files avoid waiting for a background child to close a pipe. Stay in the worker group for cancellation.
+        # Files avoid waiting for a background child to close a pipe.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            proc = subprocess.run([shell, "-lc", command], cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+            status, expired, confirmed = self._jobs._foreground(command, cwd, timeout, out, err)
             # Concurrent commands can run in parallel; only appending their byte ranges must be serialized.
             with self._lock:
                 start = self._store.tell()
-                out.seek(0)
-                shutil.copyfileobj(out, self._store)
-                middle = self._store.tell()
-                err.seek(0)
-                shutil.copyfileobj(err, self._store)
+                middle = self._save_output(out)
+                end = self._save_output(err)
                 self._store.flush()
-                result = BashResult(command, proc.returncode, self._store, start, middle, self._store.tell())
+                result = BashResult(command, status, self._store, start, middle, end,
+                                    timed_out=expired is not None, status_confirmed=confirmed)
                 self.last = result
                 self._history.setdefault(ref, []).append(result)
+        if expired is not None:
+            raise BashTimeoutExpired(result, expired)
         if check:
             result.check_returncode()
         return result
@@ -226,31 +256,34 @@ def _serve(channel: socket.socket, helpers: bool, events_fd: int, reports: bool)
     sys.argv = [""]
     main = types.ModuleType("__main__")
     sys.modules["__main__"] = main
-    bash = background = None
+    bash = jobs = None
     if helpers:
         # Prefer stdlib dependencies (not e.g. the project's difflib.py), even with the cwd on PYTHONPATH.
         paths = sys.path
         try:
             sys.path = [os.path.dirname(os.__file__), *paths]
             files = runpy.run_path(str(Path(__file__).with_name("filetools.py")))
+            offset = 0
+
+            def notify(number: int, status: int, elapsed: float) -> None:
+                nonlocal offset
+                if events_fd >= 0 and os.getpid() == owner:  # A fork's registry doesn't belong to the live session.
+                    # Overwrite a short write on the next attempt; the reader ignores incomplete records.
+                    record = _COMPLETION.pack(number, status, elapsed)
+                    if os.pwrite(events_fd, record, offset) == len(record):
+                        offset += len(record)
+
+            jobs = runpy.run_path(str(Path(__file__).with_name("background.py")))["Background"](notify)
             if events_fd >= 0:
                 os.set_inheritable(events_fd, False)
-                offset = 0
-
-                def notify(number: int, status: int, elapsed: float) -> None:
-                    nonlocal offset
-                    if os.getpid() == owner:  # A fork's private registry doesn't belong to the live session.
-                        # Overwrite a short write on the next attempt; the reader ignores incomplete records.
-                        record = _COMPLETION.pack(number, status, elapsed)
-                        if os.pwrite(events_fd, record, offset) == len(record):
-                            offset += len(record)
-
-                jobs = runpy.run_path(str(Path(__file__).with_name("background.py")))
-                background = main.background = jobs["Background"](notify)
+                main.background = jobs
+            else:
+                # Stateless user threads and exit handlers may still call bash() after the body.
+                atexit.register(jobs._close)
         finally:
             sys.path = paths
         main.__dict__.update({name: files[name] for name in files["PYTHON_HELPERS"]})
-        bash = main.bash = Bash()
+        bash = main.bash = Bash(jobs)
     owner = os.getpid()
     context = None
     aliases = weakref.WeakKeyDictionary()
@@ -283,9 +316,8 @@ def _serve(channel: socket.socket, helpers: bool, events_fd: int, reports: bool)
     with channel.makefile("rb") as requests, open(os.devnull, "wb") as idle:
         for number, request in enumerate(requests, 1):
             code, output, final, ref, deadline = json.loads(request)
-            if background is not None:
-                background._start_cell(deadline - _cell_clock())
             if bash is not None:
+                jobs._start_cell(deadline - _cell_clock())
                 bash._ref = ref
             if ref:
                 if context is None:
@@ -324,8 +356,10 @@ def _serve(channel: socket.socket, helpers: bool, events_fd: int, reports: bool)
                 channel.sendall(f"{rc} {_peak_bytes()}\n".encode())
             if final:
                 return
-    if background is not None:
-        background._close()
+            if jobs is not None:
+                jobs._end_cell()
+    if jobs is not None:
+        jobs._close()
 
 
 class InterruptHold:

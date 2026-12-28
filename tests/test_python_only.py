@@ -1,5 +1,6 @@
 """Python as the only tool: real worker and shell, offline model APIs."""
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -227,8 +228,143 @@ def test_failure_and_check_preserve_shell_result(live):
     assert (Path(live.cfg["workdir"]) / "new").read_text() == "text"
 
 
-def test_timeout_discards_worker_and_helpers_are_recreated(live):
-    out = live.tool_python({"code": "bash('sleep 20')", "timeout_s": 1}, 1)
+@pytest.mark.parametrize("limit", ["", ", timeout=60"])
+def test_bash_deadline_preserves_worker_and_partial_result(live, limit):
+    code = '''import os
+os.mkdir("work")
+os.chdir("work")
+A = "agent.py"
+task = background("while [ ! -f go ]; do sleep .02; done; exit 7")'''
+    assert live.tool_python({"code": code}, 1).startswith("[exit 0")
+    worker = live._python
+    code = f"r = bash('printf progress; printf warning >&2; sleep 20'{limit})\nprint('continued')"
+    out = live.tool_python({"code": code, "timeout_s": 1}, 2)
+    assert live._python is worker and "state discarded" not in out, out
+    assert "timed out" in out and "bash.last" in out and "[exit 1," in out and "continued" not in out, out
+    code = '''assert A == "agent.py" and "r" not in globals() and os.path.basename(os.getcwd()) == "work"
+r = bash.get('35.2')
+assert r is bash.last and r.timed_out and r.returncode == -9 and "timed out" in repr(r)
+assert r.stdout == 'progress' and r.stderr == 'warning'
+assert background.list() == [task] and task.returncode is None
+write_file("go", "")
+assert task.wait(5) == 7
+bash('echo recovered', check=True)'''
+    assert live.tool_python({"code": code}, 3).startswith("recovered\n[exit 0")
+
+
+@pytest.mark.parametrize("mode", ["stateful-only", "stateless-only"])
+def test_bash_timeout_can_be_caught_and_does_not_consume_the_cell(live, mode):
+    live.cfg.update(python_repl=mode)
+    code = '''import subprocess
+try:
+    bash('printf started; sleep 20', check=True, timeout=.5)
+except subprocess.TimeoutExpired as err:
+    assert err.timeout == .5 and err.result is bash.last
+    assert err.result.stdout == 'started' and err.result.timed_out
+else:
+    raise AssertionError("missing timeout")
+done = bash("exit 124", timeout=2)
+assert done.returncode == 124 and not done.timed_out'''
+    out = live.tool_python({"code": code, "timeout_s": 4}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_bash_deadline_is_enforced_while_the_worker_handles_a_signal(live, late):
+    # The worker doesn't read the status until after the limit, regardless of when the shell finished.
+    tail = "sleep .8; touch late" if late else "exit 7"
+    code = f"""import os, signal, subprocess, time
+def busy(*args):
+    time.sleep(1.1)
+signal.signal(signal.SIGUSR1, busy)
+try:
+    result = bash(f'kill -USR1 {{os.getpid()}}; {tail}', timeout=.6)
+except subprocess.TimeoutExpired as exc:
+    assert {late} and exc.timeout == .6 and exc.result.timed_out
+    assert 'result' not in globals()
+else:
+    assert not {late} and result.returncode == 7 and not result.timed_out
+assert not os.path.exists("late")"""
+    out = live.tool_python({"code": code, "timeout_s": 4}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+@pytest.mark.parametrize("error", ["TimeoutError", "InterruptedError", "ConnectionResetError"])
+def test_bash_does_not_swallow_a_user_signal_exception(live, error):
+    code = f"""import os, signal, time
+def alarm(*args):
+    raise {error}("my alarm")
+signal.signal(signal.SIGALRM, alarm)
+try:
+    bash(f"sleep .1; kill -ALRM {{os.getpid()}}; sleep .3; touch late")
+except {error} as exc:
+    assert str(exc) == "my alarm" and bash.last is None
+else:
+    raise AssertionError("lost alarm")
+time.sleep(.6)
+assert not os.path.exists("late")"""
+    out = live.tool_python({"code": code, "timeout_s": 4}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+def test_bash_launch_error_does_not_create_a_result(live):
+    code = r"""import os
+old = bash("exit 3")
+write_file('bash', '#!/no/such/interpreter\n')
+os.chmod('bash', 0o755)
+os.environ["PATH"] = "."
+try:
+    result = bash("true")
+except FileNotFoundError as exc:
+    assert exc.filename == "./bash" and bash.last is old
+else:
+    raise AssertionError(result)"""
+    out = live.tool_python({"code": code}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+@pytest.mark.skipif(not shutil.which("pgrep"), reason="requires pgrep")
+def test_bash_supervisors_do_not_match_searches_for_the_command(live):
+    code = """import uuid
+result = bash('exec pgrep -f ' + uuid.uuid4().hex)
+assert result.returncode == 1 and not result.stdout, result"""
+    out = live.tool_python({"code": code}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+def test_bash_rejects_invalid_timeouts_before_launch(live):
+    code = '''import os
+for limit in (0, -1, float("inf"), float("nan")):
+    try:
+        bash("touch started", timeout=limit)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(limit)
+assert not os.path.exists("started") and bash.last is None'''
+    assert live.tool_python({"code": code}, 1).startswith("[exit 0")
+
+
+def test_bash_does_not_launch_after_using_up_the_cell_budget(live):
+    code = '''import os, subprocess
+try:
+    bash("sleep 20")
+except subprocess.TimeoutExpired as first:
+    try:
+        bash("touch started")
+    except subprocess.TimeoutExpired as second:
+        assert second.timeout == 0 and bash.last is first.result
+    else:
+        raise AssertionError("command ran after the deadline")
+else:
+    raise AssertionError("missing timeout")
+assert not os.path.exists("started")'''
+    out = live.tool_python({"code": code, "timeout_s": 1}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+def test_python_timeout_discards_worker_and_helpers_are_recreated(live):
+    out = live.tool_python({"code": "import time; time.sleep(20)", "timeout_s": 1}, 1)
     assert "1s timeout" in out and "state discarded" in out and live._python is None
     assert live.tool_python({"code": "bash.last is None"}, 2).startswith("True\n")
 

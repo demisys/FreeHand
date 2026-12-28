@@ -1,6 +1,9 @@
 """Background jobs through the real stateful Python worker."""
 import fcntl
+import os
 import shlex
+import signal
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -417,13 +420,17 @@ assert t.tail() == '0' * 16382"""
     assert live.tool_python({"code": code}, 1).startswith("[exit 0")
 
 
-def _locked_task(live, shell='wait'):
+def _locking_command(shell):
     child = """import fcntl, time
 with open('lock', 'w') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     open('holding', 'w').close()
     time.sleep(30)"""
-    cmd = 'trap "" TERM; python3 -c ' + shlex.quote(child) + ' & ' + shell
+    return 'trap "" TERM; python3 -c ' + shlex.quote(child) + ' & ' + shell
+
+
+def _locked_task(live, shell='wait'):
+    cmd = _locking_command(shell)
     code = f"""import os, time
 job = background({cmd!r})
 end = time.monotonic() + 5
@@ -448,6 +455,303 @@ def _assert_released(path):
             except BlockingIOError:
                 assert time.monotonic() < end, "descendant still holds the lock"
                 time.sleep(.01)
+
+
+def test_bash_timeout_stops_only_its_group(live):
+    cmd = _locking_command("wait")
+    code = f"""import subprocess
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor() as pool:
+    other = pool.submit(bash, "while [ ! -f go ]; do sleep .02; done; echo done")
+    try:
+        bash({cmd!r}, timeout=1)
+    except subprocess.TimeoutExpired as err:
+        assert err.result.timed_out
+    finally:
+        write_file("go", "")
+assert other.result().stdout == "done\\n"
+assert not background.list()"""
+    out = live.tool_python({"code": code, "timeout_s": 5}, 1)
+    assert out.startswith("[exit 0"), out
+    path = Path(live.cfg["workdir"])
+    assert (path / "holding").exists()
+    _assert_released(path / "lock")
+
+
+def _delay_supervisor(live, prelude):
+    code = f"""source = background._launch.__globals__
+original = source["__file__"]
+run = "import runpy; runpy.run_path(%r, run_name='__main__')" % original
+write_file("slow_spawn.py", {prelude!r} + "\\n" + run)
+source["__file__"] = 'slow_spawn.py'"""
+    assert live.tool_python({"code": code}, 1).startswith("[exit 0")
+
+
+@pytest.mark.parametrize("during_launch", [False, True])
+def test_bash_timeout_can_kill_a_stopped_group(live, during_launch):
+    path = Path(live.cfg["workdir"])
+    cmd = _locking_command("while [ ! -f holding ]; do sleep .02; done; "
+                           "python3 -c 'import os; print(os.getpgrp())' > group; kill -STOP 0; wait")
+    if during_launch:
+        # Keep the shell parent inside Popen until after the shell has stopped its entire group.
+        _delay_supervisor(live, """import subprocess
+spawn = subprocess.Popen
+def paused(*args, **kwargs):
+    child = spawn(*args, **kwargs)
+    child.wait()
+    return child
+subprocess.Popen = paused""")
+    out = live.tool_python({"code": f"bash({cmd!r}, timeout=1)", "timeout_s": 5}, 2)
+    group = int((path / "group").read_text())
+    try:
+        assert "timed out" in out, out
+        _assert_released(path / "lock")
+    except AssertionError:
+        # Resume the supervisor on regression so it can still clean up after this test.
+        try:
+            os.killpg(group, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+        raise
+
+
+def test_bash_monitors_deadlines_across_cells_in_a_user_thread(live):
+    code = """from concurrent.futures import ThreadPoolExecutor
+import os, time, subprocess
+pool = ThreadPoolExecutor()
+ongoing = pool.submit(bash, 'touch started; sleep 10')
+limited = pool.submit(bash, 'sleep 10', timeout=.8)
+end = time.monotonic() + 1
+while not os.path.exists('started'):
+    assert time.monotonic() < end
+    time.sleep(.01)"""
+    out = live.tool_python({"code": code, "timeout_s": 2}, 1)
+    assert out.startswith("[exit 0"), out
+    time.sleep(1.7)  # Past both the explicit limit and the launch cell's (now inactive) deadline.
+    code = """assert not ongoing.done()
+assert limited.done() and isinstance(limited.exception(), subprocess.TimeoutExpired)
+assert limited.exception().timeout == .8
+assert isinstance(ongoing.exception(), subprocess.TimeoutExpired)
+pool.shutdown()"""
+    out = live.tool_python({"code": code, "timeout_s": 1}, 2)
+    assert out.startswith("[exit 0"), out
+
+
+def _stall_supervisor_until_released(live):
+    _delay_supervisor(live, """import os, time
+end = time.monotonic() + 5
+while not os.path.exists("go") and time.monotonic() < end:
+    time.sleep(.01)""")
+
+
+@pytest.mark.parametrize("padding", [0, 1024 * 1024], ids=["short", "oversized"])
+def test_bash_stalled_supervisor_startup_does_not_discard_worker(live, padding):
+    # The supervisor won't even read the command before the hard cell deadline. Exercise
+    # both waiting for a reply and a command too large to fit in a socket buffer.
+    _stall_supervisor_until_released(live)
+    code = f"""import os, subprocess, time
+saved = 42
+try:
+    bash("touch late #" + "x" * {padding}, timeout=.15)
+except subprocess.TimeoutExpired as exc:
+    assert exc.timeout == .15 and exc.result is bash.last and exc.result.timed_out
+    assert "cleanup not confirmed" in str(exc) and "group killed" not in str(exc)
+else:
+    raise AssertionError("missing timeout")"""
+    out = live.tool_python({"code": code, "timeout_s": 1}, 2)
+    assert out.startswith("[exit 0"), out
+    code = """source["__file__"] = original
+write_file("go", "")
+assert "cleanup not confirmed" in repr(bash.last) and not bash.last.status_confirmed
+end = time.monotonic() + 3
+while background._controls:
+    assert time.monotonic() < end
+    time.sleep(.02)
+assert not os.path.exists("late")
+assert saved == 42 and bash("echo ok #" + "x" * 110000).lines() == ['ok']"""
+    out = live.tool_python({"code": code, "timeout_s": 5}, 3)
+    assert out.startswith("[exit 0"), out
+
+
+def test_bash_supervisor_dies_before_reading_command(live):
+    _delay_supervisor(live, "import os; os._exit(2)")
+    code = """try:
+    bash("true")
+except RuntimeError as exc:
+    assert "supervisor" in str(exc) and bash.last is None
+else:
+    raise AssertionError("missing error")"""
+    out = live.tool_python({"code": code, "timeout_s": 3}, 2)
+    assert out.startswith("[exit 0"), out
+
+
+@pytest.mark.parametrize("timely", [False, True])
+def test_bash_resumes_a_stopped_supervisor_at_the_deadline(live, timely):
+    # If the shell exits early, leave a child to resume the leader on regression.
+    child = f"""import os, signal, time
+leader = os.getsid(0)
+os.kill(leader, signal.SIGSTOP)
+print("stopped", flush=True)
+if {timely} and os.fork():
+    os._exit(7)
+time.sleep(1.5)
+open("late", "w").close()
+os.kill(leader, signal.SIGCONT)"""
+    cmd = "exec python3 -c " + shlex.quote(child)
+    code = f"""import subprocess
+try:
+    result = bash({cmd!r}, timeout=.7)
+except subprocess.TimeoutExpired as exc:
+    assert not {timely} and exc.result.lines() == ["stopped"] and "process group killed" in str(exc)
+else:
+    assert {timely} and result.lines() == ["stopped"] and result.returncode == 7
+assert bash.last.status_confirmed"""
+    out = live.tool_python({"code": code, "timeout_s": 4}, 1)
+    assert out.startswith("[exit 0"), out
+    assert not (Path(live.cfg["workdir"]) / "late").exists()
+
+
+def test_bash_queued_exit_uses_the_monitors_timestamp(live):
+    # The supervisor wakes past the deadline with a complete record already in the pipe.
+    # Deadline updates on fd 0 must take precedence over the queued exit.
+    code = """import os, socket
+supervisor = background._launch.__globals__
+local, peer = socket.socketpair()
+os.dup2(local.fileno(), 0)
+reader, writer = os.pipe()
+deadline = supervisor["_clock"]() - 10
+ok, late = (supervisor["_EXITED"], 7), (supervisor["_TIMED_OUT"], -9)
+for offset, update, expected in [(-1, None, ok), (0, None, ok), (1, None, late), (1, 2, ok), (1, .5, late)]:
+    os.write(writer, supervisor["_STATUS"].pack(*ok, deadline + offset))
+    if update is not None:
+        peer.sendall(supervisor["_DEADLINE"].pack(deadline + update))
+    result = supervisor["_wait_shell"](reader, deadline)
+    assert result[:2] == expected, (offset, update, result)"""
+    out = live.tool_python({"code": code, "timeout_s": 3}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+def test_bash_uses_latest_cell_deadline_when_supervisor_startup_is_delayed(live):
+    _stall_supervisor_until_released(live)
+    code = """import time
+from concurrent.futures import ThreadPoolExecutor
+pool = ThreadPoolExecutor()
+pending = pool.submit(bash, "echo started")
+while not background._limits:
+    time.sleep(.01)"""
+    assert live.tool_python({"code": code, "timeout_s": 1}, 2).startswith("[exit 0")
+    time.sleep(.6)  # The first deadline is stale by the time the supervisor reads it.
+    code = """write_file('go', '')
+pool.shutdown()
+assert pending.result().lines() == ['started']"""
+    out = live.tool_python({"code": code, "timeout_s": 3}, 3)
+    assert out.startswith("[exit 0"), out
+
+
+def test_bash_lost_shell_parent_does_not_report_an_exit_or_leave_the_command_running(live):
+    code = """import time
+try:
+    result = bash('kill -KILL "$PPID"; sleep .3; touch late')
+except RuntimeError as exc:
+    assert "supervisor" in str(exc) and bash.last is None
+else:
+    raise AssertionError(result)
+time.sleep(.6)
+assert bash("echo recovered").returncode == 0"""
+    out = live.tool_python({"code": code, "timeout_s": 4}, 1)
+    assert out.startswith("[exit 0"), out
+    assert not (Path(live.cfg["workdir"]) / "late").exists()
+
+
+def test_bash_killed_shell_still_reports_its_signal(live):
+    code = """result = bash("sleep .1; kill -KILL 0")
+assert result.returncode == -9 and not result.timed_out"""
+    out = live.tool_python({"code": code}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper")
+def test_bash_reaps_orphans_while_the_shell_is_still_running(live):
+    # The shell has no way to waitpid its grandchild. A zombie would keep kill -0 succeeding forever.
+    cmd = """sh -c 'sleep .15 & echo $! > pid'
+pid=$(cat pid)
+while kill -0 "$pid" 2>/dev/null; do sleep .02; done
+echo finished
+exit 7"""
+    code = f"""result = bash({cmd!r}, timeout=2)
+assert result.returncode == 7 and result.lines() == ["finished"]"""
+    out = live.tool_python({"code": code, "timeout_s": 5}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper")
+def test_bash_reaps_detached_orphans_beside_a_normal_leftover(live):
+    # Keep the supervisor alive with a normal leftover, even after another child changes groups.
+    child = """import os, time
+os.setsid()
+with open("pid", "w") as f:
+    print(os.getpid(), file=f)
+time.sleep(.5)"""
+    cmd = f"python3 -c {shlex.quote(child)} & sleep 10 & while [ ! -s pid ]; do sleep .02; done"
+    code = f"""assert bash({cmd!r}).returncode == 0
+assert bash('pid=$(cat pid); while kill -0 "$pid" 2>/dev/null; do sleep .02; done', timeout=2).returncode == 0"""
+    out = live.tool_python({"code": code, "timeout_s": 5}, 1)
+    assert out.startswith("[exit 0"), out
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux subreaper")
+def test_bash_finished_leftovers_release_supervisors_even_without_a_reaping_init(live):
+    # Simulate a container whose PID 1 never waits for orphaned grandchildren.
+    code = """import ctypes, time
+if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    print("prctl unavailable")
+else:
+    bash("sleep .2 &")
+    end = time.monotonic() + 3
+    while background._controls and time.monotonic() < end:
+        time.sleep(.02)
+    assert not background._controls"""
+    out = live.tool_python({"code": code, "timeout_s": 6}, 1)
+    if out.startswith("prctl unavailable"):
+        pytest.skip("prctl unavailable")
+    assert out.startswith("[exit 0"), out
+
+
+@pytest.mark.parametrize("end", ["reset", "crash", "stateless", "hard_timeout"])
+def test_bash_leftovers_live_until_worker_exit(live, end):
+    if end == "stateless":
+        live.cfg["python_repl"] = "stateless-only"
+    cmd = _locking_command("while [ ! -f holding ]; do sleep .02; done; exit 6")
+    out = live.tool_python({"code": f"bash({cmd!r})", "timeout_s": 5}, 1)
+    assert "[exit 6," in out, out
+    path = Path(live.cfg["workdir"]) / "lock"
+    if end != "stateless":
+        assert live.tool_python({"code": "bash('echo next')"}, 2).startswith("next\n")
+        with path.open() as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if end == "reset":
+            live.close_python()
+        elif end == "crash":
+            assert "crashed" in live.tool_python({"code": "import os; os._exit(1)"}, 3)
+        else:
+            code = "import time; time.sleep(10)"
+            assert "state discarded" in live.tool_python({"code": code, "timeout_s": 1}, 3)
+    _assert_released(path)
+
+
+def test_cancel_during_bash_stops_the_command_group(live):
+    path = Path(live.cfg["workdir"])
+    with ThreadPoolExecutor() as pool:
+        code = f"bash({_locking_command('wait')!r})"
+        cell = pool.submit(live.tool_python, {"code": code, "timeout_s": 10}, 1)
+        end = time.monotonic() + 5
+        while not (path / "holding").exists():
+            assert time.monotonic() < end
+            time.sleep(.01)
+        live.cancel()
+        with pytest.raises(Cancelled):
+            cell.result(timeout=3)
+    _assert_released(path / "lock")
 
 
 def test_fork_during_launch_does_not_delay_stop(live):

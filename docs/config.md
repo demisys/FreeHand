@@ -523,11 +523,47 @@ changes = bash("git status --porcelain", check=True)
 changes.lines()[:10]
 ```
 
-`bash(command, cwd=None, check=False)` runs a new login shell in the interpreter's current directory unless
+`bash(command, *, cwd=None, check=False, timeout=None)` runs a new login shell in the current directory unless
 `cwd` overrides it. It returns `.stdout` and `.stderr` as separate strings and `.returncode` as an integer.
 `.lines()` and `.json()` split or parse stdout. As a cell's final expression, the result displays stdout then
 stderr and sets the cell's exit code. Assign it to work on the full result without printing it. Use `check=True`
-to raise on failure even in the middle of a cell. The cell's timeout covers all commands in it.
+to raise on a nonzero exit even in the middle of a cell.
+
+All commands share the cell's time budget. By default, `bash()` stops about 0.5–2 seconds before the cell
+deadline to leave time for cleanup and a reply. Set `timeout=` to a positive number of seconds for a shorter
+limit. A longer value cannot extend the cell. To let a test suite keep running across cells, use
+[`background()`](#background-tasks) instead.
+
+A separate supervisor enforces the limit even if Python is busy, for example in a signal handler.
+It kills the command's process group on timeout. A command that finished on time keeps its exit code
+even if Python receives the result late.
+
+On timeout, `bash()` raises `subprocess.TimeoutExpired` even with `check=False`. The assignment in
+`r = bash(...)` doesn't happen. In stateful mode you can inspect `bash.last` in the next cell without
+losing your variables or other jobs. The partial result has `.timed_out == True`, `.returncode == -9`
+and any stdout and stderr captured so far. You can also catch the exception:
+
+```python
+import subprocess
+try:
+    result = bash("make test", timeout=60)
+except subprocess.TimeoutExpired as exc:
+    if exc.timeout == 0:
+        raise  # No command was started.
+    print(exc.result.stderr[-2000:])
+```
+
+If there is no time left to start a command, `bash()` raises `subprocess.TimeoutExpired` with `timeout == 0`
+without launching it, creating a result or changing `bash.last`.
+
+If the supervisor stalls, `bash()` waits up to 0.2 seconds for a final reply after noticing the timeout.
+Without a reply it still raises `subprocess.TimeoutExpired`, but warns that cleanup is unconfirmed.
+In that case `bash.last.status_confirmed` is `False` and `-9` marks a timeout, not proof that the command
+stopped. Check for running processes and changes to files before retrying.
+
+If the shell can't start, `bash()` raises the launch error. If the supervisor disappears without reporting
+a status, `bash()` raises `RuntimeError` and the command may still be running. Neither error replaces
+`bash.last`.
 
 `bash.last` holds the last result even if it wasn't assigned. In stateful mode, `bash.get("35.1")` retrieves the
 last shell result from Python call `[tool 35.1]`, or `bash.get("35.1", 0)` the first. Outputs are kept in a private
@@ -636,8 +672,10 @@ working directory and its environment. Editing a module, including through the G
 If a directory was removed and recreated or imports are stale, `reset: true` starts clean **before** executing the
 cell. Use an empty `code` string to just reset. Resetting does not undo file changes.
 
-- A timeout, interrupt during a cell, or crash discards the worker. A restart, rewind, Undo, Revert or Put back
-  also starts the next cell fresh. Python objects are never serialized. If tracked files change while Python
+- A **cell** timeout, interrupt during a cell, or crash discards the worker. A `bash()` timeout alone does not.
+  The hard cell deadline still applies to Python code, including `subprocess.run()`, processing large outputs
+  and cleanup. A restart, rewind, Undo, Revert or Put back also starts the next cell fresh.
+  Python objects are never serialized. If tracked files change while Python
   closes during Undo or a file rewind, Freehand stops before restoring anything. Review those changes and retry.
   Files written after the turn are not automatically treated as part of that turn's edits.
 - A browser branch gets a new interpreter; the original live conversation keeps its own. Switching terminal
@@ -646,8 +684,10 @@ cell. Use an empty `code` string to just reset. Resetting does not undo file cha
 - Stateless cells use the remaining call timeout to flush writes and run exit handlers. Their output includes
   exit handler output, and you can still interrupt the call during shutdown. A stateful interpreter gets one
   second to close; a failed shutdown is recorded in `log/harness.log`. A timeout or cancellation can prevent
-  cleanup. Close files explicitly before reading them elsewhere. Processes still in the worker's process group
-  are killed on closure, including ones started by earlier cells.
+  cleanup. Close files explicitly before reading them elsewhere. Processes left behind by a normally exiting
+  `bash()` shell can outlive the cell. Closing the worker kills its process group and the groups of its
+  `bash()` commands, including those from earlier cells. Processes that change groups can escape cleanup,
+  as can commands whose supervisor was stopped or killed.
 - Outside `background()`, finish work within the cell: thread output can appear during a later call. A child
   can append to the raw log after completion, but replay stops at the recorded byte count. With `spawn` or
   `forkserver`, use functions from importable modules, not ones defined inside a cell. An `os.fork()` child reaching
