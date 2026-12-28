@@ -7,8 +7,10 @@ over MCP is the only tool in every mode. In "rewind", Claude is told to manage i
 its models, sees its size after every call, and can replace everything after a cell with notes and copied results. In
 "freehand", Freehand's own loop, prompt, Python tool and trimming are used, with Claude Code answering the model calls.
 "freehand-rewind" is the same with Freehand's own context.rewind() instead of the trim functions, as in normal sessions
-of this provider. The other options are for other forms of the task: more reports, requests that build on the last one,
-or one long request for all reports.
+of this provider. Use --variant to compare guides or disable both kinds of management in the benchmark only. Use
+--queue for all the reports in a single request, or --language to build an interpreter over 46 dependent requests.
+Live trials run generated code with your permissions. On Linux, run one at a time; each Python worker or grader
+gets at most 1 GiB of address space. This is not a sandbox or an aggregate memory limit.
 """
 from __future__ import annotations
 
@@ -33,13 +35,15 @@ import threading
 import time
 import zlib
 
-from freehand.runtime import claude, providers
+from freehand.runtime import claude, compaction, context_edit, providers
 from freehand.runtime.agent import PRICING, Agent, Cancelled, base_model
 from freehand.session import PROMPT, context_window
 
 CLAUDE = runpy.run_path(str(Path(__file__).with_name("benchmark-claude.py")))
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = Path(__file__).resolve().with_name("python-mcp.py")
+LIMITER = Path(__file__).resolve().with_name("rewind_limits.py")
+LIMITED = [sys.executable, "-I", str(LIMITER)] if sys.platform == "linux" else []
 MODES = ("none", "compact", "rewind", "freehand", "freehand-rewind")
 BASE = "ed03269"  # the version of Freehand to plant the bugs in
 COMPACT_WINDOW = 200_000  # of Claude's 1,000,000; Claude Code compacts about 33,000 tokens earlier
@@ -411,9 +415,10 @@ class Task:
         env = dict(CLAUDE["environment"](), **no_sign_ins(self.private),
                    PYTHONPATH=str(self.private / "src"), PYTHONDONTWRITEBYTECODE="1")
         try:
-            result = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                                     *(f"tests/{test}" for test in tests)], cwd=self.private, env=env,
-                                    capture_output=True, encoding="utf-8", timeout=900)
+            command = [*LIMITED, sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                       *(f"tests/{test}" for test in tests)]
+            result = subprocess.run(command, cwd=self.private, env=env, capture_output=True, encoding="utf-8",
+                                    timeout=900)
         except subprocess.TimeoutExpired:
             self.failed = ["timeout"]
             return False
@@ -707,12 +712,83 @@ class RecordedClaudeCode(claude.ClaudeCode):
         super().start(check)
 
 
+VARIANTS = ("current", "off", "short", "incremental")
+INTRO = """Every call rereads the conversation. When a part is finished and the next work does not need its details,
+replace it with notes, as the only call in a reply:
+"""
+SHORT = """context.rewind(12, "parse_header() fixed, tests pass. Next: parse_footer(), parser.py:88.")
+
+Keep through turn 12, then add your notes. Name a turn with a retained tool result (not a previous rewind),
+or 0 for the first user message. Everything later goes, including earlier notes; the current request stays.
+"""
+INCREMENTAL = """context.rewind("parse_header() fixed, tests pass. Next: parse_footer(), parser.py:88.")
+
+This removes everything since your previous notes, or since the first user message. Earlier notes and the current
+request stay. Optional `to=12` instead keeps through turn 12 (must have a retained tool result).
+"""
+END = """Write only what would be lost: instructions, decisions, open questions, remaining work. Files and Python
+variables are unchanged. Optional `keep=[("18.2", 40, 60)]` copies result lines from after the cut.
+Over 20 calls, removing 100,000 tokens saves what fetching 50,000 costs.
+
+"""
+TOOLS = """Full tool output stays in {outputs_path}, e.g. t015_c1.txt for `15.1`.
+Call `context.view("before.png", "after.png")` separately to see each as {image_part} next turn.
+
+"""
+
+
+def trial_prompt(variant):
+    text = PROMPT.read_text(encoding="utf-8")
+    if variant == "current":
+        return text
+    # context_rewind=False alone would teach trimming instead.
+    start, end = (text.index(line) for line in context_edit.REWIND_SECTION)
+    guide = "" if variant == "off" else INTRO + {"short": SHORT, "incremental": INCREMENTAL}[variant] + END
+    return text[:start] + guide + TOOLS + text[end:]
+
+
 class MeasuredAgent(Agent):
     max_context = 0
+    worker_context = None
+
+    def _run_python(self, args, outfile, cwd, env, timeout, report):
+        if self.worker_context:
+            env["FREEHAND_CONTEXT"] = str(self.worker_context)
+        if sys.platform == "linux":
+            env["BENCHMARK_CONTEXT"] = env["FREEHAND_CONTEXT"]
+            env["FREEHAND_CONTEXT"] = str(LIMITER)
+        return super()._run_python(args, outfile, cwd, env, timeout, report)
 
     def account(self, resp):
         super().account(resp)
         self.max_context = max(self.max_context, self.meta["last_context_tokens"])
+
+
+class IncrementalAgent(MeasuredAgent):
+    """Remember the actual prefix in this trial, not arbitrary text that looks like rewind notes."""
+    worker_context = Path(__file__).resolve().with_name("rewind_incremental.py")
+    previous = None
+
+    def _rewind(self, items, tail, request):
+        # Reuse the actual edit, keep validation, request repetition and archive. On a default cut the
+        # uncut prefix ends at the previous notes; the regular to=0 rule applies to the suffix.
+        prefix, turn = [], 0
+        if self.previous and request.get("after_notes"):
+            prefix, turn = self.previous
+            if items[:len(prefix)] != prefix:
+                raise ValueError("the previous notes are no longer present")
+        # A request between the previous notes and the first reply also belongs to the suffix.
+        # Stop the normal "keep the first user" scan there, even if there is no assistant yet.
+        suffix = [{"role": "assistant"}, *items[len(prefix):]] if prefix else items
+        edited, tail, facts = super()._rewind(suffix, tail, request)
+        index = max(i for i, item in enumerate(edited)
+                    if compaction.text(item.get("content")).startswith(compaction.REWOUND))
+        if prefix:
+            facts["rewound_to"] = str(turn)
+            text = compaction.rewound_text(dict(request, to=str(turn)), index + 1 < len(edited))
+            edited[index] = self.provider.user([{"type": "input_text", "text": text}])
+        self.previous = prefix + edited[:index + 1], self.meta["turn"]
+        return prefix + edited, tail, facts
 
 
 class FreehandConversation(Conversation):
@@ -720,10 +796,13 @@ class FreehandConversation(Conversation):
     session files, to find requests that Freehand does not know of."""
     compactions = 0
 
-    def __init__(self, model, effort, work, out, harness, max_cost, **config):
+    def __init__(self, model, effort, work, out, harness, max_cost, variant="current", **config):
         self.work, self.out, self._usage, self._env = work, out, {}, None
         harness.mkdir()
-        (harness / "prompt.md").write_text(PROMPT.read_text(encoding="utf-8"), encoding="utf-8")
+        prompt = trial_prompt(variant).replace("{outputs_path}", str(harness / "log/outputs"))
+        (harness / "prompt.md").write_text(prompt, encoding="utf-8")
+        if variant == "off":
+            config["context_rewind"] = False
         (harness / "config.json").write_text(json.dumps(dict(dict(
             provider=providers.CLAUDE, api_base=providers.Claude.api_base, api_key_env=None, model=model,
             reasoning_effort=effort, python_repl="stateful-only", workdir=str(work), max_turns=None,
@@ -734,7 +813,7 @@ class FreehandConversation(Conversation):
             **config)), encoding="utf-8")
         RecordedClaudeCode.log = out / "events.jsonl"
         claude.ClaudeCode = RecordedClaudeCode
-        self._agent = MeasuredAgent(harness)
+        self._agent = (IncrementalAgent if variant == "incremental" else MeasuredAgent)(harness)
         self._agent.log_to_stderr = False
         self._agent.start()
 
@@ -888,7 +967,9 @@ def cells_environment(beside):
 
 @contextmanager
 def interpreter(work, socket_path, cells=None):
-    command = [sys.executable, str(SERVER), "--listen", str(socket_path), *(["--rewind", str(cells)] if cells else [])]
+    command = [*LIMITED, sys.executable, str(SERVER), "--listen", str(socket_path)]
+    if cells:
+        command.extend(["--rewind", str(cells)])
     env = dict(CLAUDE["environment"](), **cells_environment(socket_path))
     with subprocess.Popen(command, cwd=work, env=env) as proc:
         try:
@@ -921,26 +1002,30 @@ def cost(totals):
 
 
 def run(mode, out, model, effort, max_cost, window=COMPACT_WINDOW, bugs=BUGS, announce=False, follow_ups=False,
-        queue=False):
+        queue=False, variant="current", language=None):
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     stages, previous, result = [], {}, {}
     with tempfile.TemporaryDirectory(prefix="bugs-") as directory, tempfile.TemporaryDirectory() as private, \
             tempfile.TemporaryDirectory(prefix="cells-") as cells:
         work, cells = Path(directory), Path(cells)
-        task = Task(work, Path(private), bugs)
+        if language:
+            env = dict(CLAUDE["environment"](), **cells_environment(Path(private) / "grader"))
+            task = language["Language"](work, Path(private), env)
+        else:
+            task = Task(work, Path(private), bugs)
         socket_path = cells / "python.sock"     # not in the private folder: the cells are told where this is
         own_python = mode.startswith("freehand")
         with nullcontext() if own_python else interpreter(work, socket_path, cells if mode == "rewind" else None):
             if own_python:
                 conversation = FreehandConversation(model, effort, work, out, cells / "harness", max_cost,
-                                                    context_rewind=mode == "freehand-rewind")
+                                                    variant=variant, context_rewind=mode == "freehand-rewind")
                 (out / "prompt.txt").write_text(conversation.prompt, encoding="utf-8")
             else:
                 conversation = Conversation(mode, model, effort, work, out, socket_path, cells, window)
             if queue:
                 conversation.timeout_s = QUEUE_TIMEOUT_S
             try:
-                questions = list(task.questions(announce, follow_ups, queue))
+                questions = list(task.questions() if language else task.questions(announce, follow_ups, queue))
                 for name, question, check in questions:
                     start = time.monotonic()
                     status, reply = conversation.submit(question)
@@ -953,7 +1038,9 @@ def run(mode, out, model, effort, max_cost, window=COMPACT_WINDOW, bugs=BUGS, an
                     stages.append(dict(stage=name, status=status, passed=passed, checks=checks, elapsed_s=elapsed,
                                        reply=reply[:8000], context=totals["context"], usd=cost(spent), **spent))
                     result = dict(mode=mode, window=window if mode == "compact" else None, model=model, effort=effort,
-                                  reports=len(bugs), follow_ups=follow_ups, queue=queue, announced=announce,
+                                  reports=0 if language else len(bugs), follow_ups=follow_ups,
+                                  queue=queue, announced=announce,
+                                  variant=variant, language=bool(language),
                                   passed=sum(s["passed"] for s in stages), of=len(questions),
                                   elapsed_s=round(sum(s["elapsed_s"] for s in stages), 1), **totals,
                                   usd=cost(totals), shown_usd=conversation.shown_cost, rewinds=conversation.rewinds,
@@ -966,15 +1053,20 @@ def run(mode, out, model, effort, max_cost, window=COMPACT_WINDOW, bugs=BUGS, an
                     # Only Claude Code's own figure has the requests of its automatic compaction.
                     if status != "replied" or max(result["usd"], conversation.shown_cost) >= max_cost:
                         break
-                if own_python and stages[-1]["status"] == "replied" and result["usd"] < max_cost:
+                if not language and own_python and stages[-1]["status"] == "replied" and result["usd"] < max_cost:
                     status, reply = conversation.submit(DEBRIEF)
                     result["debrief"] = reply if status == "replied" else None
                     result["debrief_usd"] = round(cost(conversation.totals()) - result["usd"], 6)
                 # Fixes must not break each other or anything else these modules are tested for.
-                files = sorted({test.split("::")[0] for bug in bugs for test in bug[3].split()})
-                # Some of them depend on timing, so a failure must repeat.
-                result["all_tests"] = task.passes(files) or task.passes(files)
-                result["failed_tests"] = task.failed
+                if language:
+                    checks = stages[-1]["checks"]
+                    result["all_tests"] = len(checks) == len(questions) and all(checks.values())
+                    result["failed_tests"] = [k for k, passed in checks.items() if not passed]
+                else:
+                    files = sorted({test.split("::")[0] for bug in bugs for test in bug[3].split()})
+                    # Some of them depend on timing, so a failure must repeat.
+                    result["all_tests"] = task.passes(files) or task.passes(files)
+                    result["failed_tests"] = task.failed
                 (out / "metrics.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
                 print(f"{mode}: all tests of the changed modules pass={result['all_tests']}", flush=True)
             finally:
@@ -986,6 +1078,23 @@ def run(mode, out, model, effort, max_cost, window=COMPACT_WINDOW, bugs=BUGS, an
                 finally:
                     conversation.purge()
     return result
+
+
+@contextmanager
+def trial_slot(parser):
+    # Private /tmp directories don't isolate memory. Per-process limits add up across simultaneous trials.
+    if sys.platform != "linux":
+        yield
+        return
+
+    import fcntl
+
+    with Path(__file__).open("rb") as script:
+        try:
+            fcntl.flock(script, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("a rewind benchmark is already running from this checkout")
+        yield
 
 
 def main():
@@ -1004,8 +1113,21 @@ def main():
     parser.add_argument("--first", type=int, metavar="N", help="only the first N reports")
     parser.add_argument("--queue", action="store_true",
                         help="one request to fix all reports, which a script gives out one at a time")
+    parser.add_argument("--variant", choices=VARIANTS, default="current",
+                        help="freehand-rewind only: prompt and API to compare, or off for no management")
+    parser.add_argument("--language", action="store_true",
+                        help="instead of reports, build an interpreter over a series of dependent requests")
     parser.add_argument("--announce", action="store_true", help="say at the start how many reports there will be")
     args = parser.parse_args()
+    if args.variant != "current" and args.run not in (None, "freehand-rewind"):
+        parser.error("--variant needs freehand-rewind")
+    language = None
+    if args.language:
+        if args.queue or args.follow_ups or args.announce or args.bugs or args.first is not None:
+            parser.error("--language replaces the bug reports")
+        if args.run not in (None, "freehand-rewind"):
+            parser.error("--language needs freehand-rewind")
+        language = runpy.run_path(str(Path(__file__).with_name("rewind_language.py")))
     bugs = [*BUGS, *(bug for path in args.bugs for bug in more_bugs(path))][:args.first]
     if args.queue and args.run not in (None, "freehand", "freehand-rewind"):
         parser.error("--queue is for the Freehand modes: only they check --max-cost within a request")
@@ -1014,6 +1136,11 @@ def main():
     if not bugs or args.first is not None and args.first < 1:
         parser.error("--first must be at least 1")
     if not args.run:
+        if language:
+            print("Preview only.", language["OPENING"])
+            for step, *_ in language["STEPS"]:
+                print(step)
+            return 0
         print(f"Preview only. {args.model} at {args.effort} effort in {', '.join(MODES)}.\n\n"
               f"{QUEUE.format(count=len(bugs)) if args.queue else OPENING}")
         for number, bug in enumerate(bugs, 1):
@@ -1029,17 +1156,18 @@ def main():
         use_prices(args.model)
     except ValueError as exc:
         parser.error(str(exc))
-    target = args.out.resolve() / args.run
-    if target.exists():
-        parser.error(f"trial already exists: {target}")
-    for ending in (signal.SIGTERM, signal.SIGHUP):          # so that Claude Code is stopped, too
-        signal.signal(ending, lambda number, _: sys.exit(128 + number))
-    try:
-        result = run(args.run, target, args.model, args.effort, args.max_cost, args.window, bugs, args.announce,
-                     args.follow_ups, args.queue)
-    finally:
-        with suppress(OSError):
-            target.rmdir()      # nothing was recorded: the next try can use the name
+    with trial_slot(parser):
+        target = args.out.resolve() / args.run
+        if target.exists():
+            parser.error(f"trial already exists: {target}")
+        for ending in (signal.SIGTERM, signal.SIGHUP):          # so that Claude Code is stopped, too
+            signal.signal(ending, lambda number, _: sys.exit(128 + number))
+        try:
+            result = run(args.run, target, args.model, args.effort, args.max_cost, args.window, bugs, args.announce,
+                         args.follow_ups, args.queue, args.variant, language)
+        finally:
+            with suppress(OSError):
+                target.rmdir()      # nothing was recorded: the next try can use the name
     return 0 if result["passed"] == result["of"] and result["all_tests"] else 1
 
 

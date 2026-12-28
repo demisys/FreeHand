@@ -1,4 +1,5 @@
 """Offline checks for the rewind benchmark: planted bugs, cut points and an interpreter that outlives its clients."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -234,6 +235,98 @@ def test_freehand_records_its_rewinds(tmp_path, monkeypatch):
     assert (rewind["turn"], rewind["to"], rewind["notes_chars"], rewind["kept_chars"]) == (2, 0, 5, 0)
 
 
+@contextmanager
+def trial(tmp_path, monkeypatch, variant):
+    service = installed(StandIn, tmp_path, monkeypatch)
+    monkeypatch.setattr(claude, "ClaudeCode", claude.ClaudeCode)
+    (tmp_path / "out").mkdir()
+    talk = bench.FreehandConversation("claude-opus-5-6", "medium", tmp_path / "work", tmp_path / "out",
+                                      tmp_path / "harness", 5, variant=variant, context_rewind=True)
+    try:
+        yield talk, service
+    finally:
+        talk.close()
+
+
+def cell(n, code, **kwargs):
+    return {"content": [tool_use("mcp__freehand__python", n, code=code, **kwargs)]}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux RLIMIT_AS")
+@pytest.mark.parametrize("variant", ["off", "incremental"])
+def test_benchmark_caps_the_python_worker_and_its_checks_not_the_runner(tmp_path, monkeypatch, variant):
+    import resource
+
+    parent = resource.getrlimit(resource.RLIMIT_AS)
+    probe = "import resource; print(resource.getrlimit(resource.RLIMIT_AS))"
+    code = f"{probe}\nimport subprocess\nsubprocess.run(['python3', '-c', {probe!r}], check=True)"
+    with trial(tmp_path, monkeypatch, variant) as (talk, service):
+        service.script(cell(1, code), cell(2, code, reset=True), {"content": [said("OK")]})
+        assert talk.submit("Test") == ("replied", "OK")
+    assert resource.getrlimit(resource.RLIMIT_AS) == parent
+    limited = tuple(v if 0 <= v < 2**30 else 2**30 for v in parent)
+    assert len(service.requests) == 3
+    for reply in service.requests[1:]:
+        output = reply["messages"][-1]["content"][0]["content"][0]["text"]
+        assert output.count(str(limited)) == 2, output
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux RLIMIT_AS")
+def test_interpreter_grading_also_limits_the_program_under_test(tmp_path):
+    language = SimpleNamespace(**runpy.run_path(str(SCRIPT.with_name("rewind_language.py"))))
+    private = tmp_path / "private"
+    private.mkdir()
+    task = language.Language(tmp_path, private, {}, [("one", ("check", True))])
+    (task.src / "twig.py").write_text(
+        "import resource\ndef run(s): return 0 < resource.getrlimit(resource.RLIMIT_AS)[1] <= 2**30\n",
+        encoding="utf-8")
+    assert task.grade(1) == {"1": True}
+
+
+@pytest.mark.parametrize("variant", ["short", "off", "incremental"])
+def test_trial_prompts_do_not_accidentally_enable_trimming(tmp_path, monkeypatch, variant):
+    with trial(tmp_path, monkeypatch, variant) as (talk, _):
+        talk._agent.meta["growth"] = {"tokens": 100000, "turns": 23}
+        assert bool(talk._agent._rewind_question("after_call")) == (variant != "off")
+        assert ("context.rewind(" in talk.prompt) == (variant != "off")
+        assert ("context.rewind(12," in talk.prompt) == (variant == "short")
+        assert "context.save(" not in talk.prompt
+        assert "context.view(" in talk.prompt and "{image_part}" not in talk.prompt
+        assert str(tmp_path / "harness/log/outputs") in talk.prompt
+
+
+def test_incremental_trial_keeps_previous_notes_but_not_a_past_request(tmp_path, monkeypatch):
+    with trial(tmp_path, monkeypatch, "incremental") as (talk, service):
+        service.script(cell(1, "print(11)"), cell(2, 'context.rewind("first notes", keep=["1.1"])'),
+                       {"content": [said("first done")]}, cell(3, "print(22)"),
+                       cell(4, 'context.rewind("second notes")'), {"content": [said("second done")]},
+                       cell(5, "print(33)"),
+                       cell(6, 'context.rewind("third notes", to=7)'), {"content": [said("third done")]})
+        for name in ("first", "second", "third"):
+            assert talk.submit(name + " request") == ("replied", name + " done")
+        assert [(e["turn"], e["to"]) for e in talk.rewinds] == [(2, 0), (5, "2"), (8, "7.1")]
+        text = json.dumps(talk._agent.items)
+        for name in ("first", "second", "third"):
+            assert text.count(name + " notes") == 1 and text.count(name + " request") == 1
+        assert "Copy of 1.1" in text and "first done" not in text and "print(22)" not in text
+        assert "print(33)" in text
+
+
+def test_interpreter_questions_grade_all_previous_stages_in_private(tmp_path):
+    language = SimpleNamespace(**runpy.run_path(str(SCRIPT.with_name("rewind_language.py"))))
+    private = tmp_path / "private"
+    private.mkdir()
+    task = language.Language(tmp_path, private, {}, [("one", ("4", 4), ("bad", None)), ("two", ("3", 1))])
+    path = tmp_path / "src/twig.py"
+    path.write_text("def run(s): return int(s)", encoding="utf-8")
+    (_, q1, check1), (_, q2, check2) = task.questions()
+    assert q1.endswith("one") and q2 == "two" and "bad" not in q1
+    assert check1("") == {"1": True} and check2("") == {"1": True, "2": False}
+    path.write_text("def run(s): return 1", encoding="utf-8")
+    assert check2("") == {"1": False, "2": True}
+    assert all(cases for _, *cases in language.STEPS)
+
+
 def test_more_reports_follow_the_first_ones(tmp_path):
     entries = [{"name": str(number), "module": "a.py", "change": ["a", "b"], "tests": "t.py::t", "report": "Broken"}
                for number in range(1, 31)]
@@ -310,9 +403,73 @@ def test_one_request_can_be_to_fix_all_reports(tmp_path, monkeypatch):
 @pytest.mark.parametrize("arguments, message", [
     (["--first", "0"], "at least 1"), (["--first", "-3"], "at least 1"),
     (["--queue", "--follow-ups"], "more than one request"), (["--queue", "--run", "none"], "Freehand modes"),
+    (["--language", "--queue"], "replaces"), (["--variant", "incremental", "--run", "freehand"], "freehand-rewind"),
 ])
 def test_wrong_options_are_refused_before_anything_is_spent(monkeypatch, capsys, arguments, message):
     monkeypatch.setattr(sys, "argv", ["benchmark-rewind.py", *arguments])
     with pytest.raises(SystemExit):
         bench.main()
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux benchmark lock")
+def test_live_trials_in_the_same_checkout_cannot_overlap(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    monkeypatch.setattr(bench.signal, "signal", lambda *args: None)
+    monkeypatch.setitem(bench.main.__globals__, "use_prices", lambda model: None)
+    monkeypatch.setattr(sys, "argv", ["benchmark-rewind.py", "--run", "freehand-rewind", "--out", str(tmp_path)])
+    entered = []
+
+    def fake_run(*args):
+        assert not entered, "a second trial started"
+        entered.append(True)
+        try:
+            with pytest.raises(SystemExit):
+                bench.main()
+            assert "already running" in capsys.readouterr().err
+        finally:
+            entered.pop()
+        return {"passed": 1, "of": 1, "all_tests": True}
+
+    monkeypatch.setitem(bench.main.__globals__, "run", fake_run)
+    assert bench.main() == 0
+    assert bench.main() == 0  # released for the next trial
+
+
+replay = SimpleNamespace(**runpy.run_path(str(SCRIPT.with_name("replay-rewind.py"))))
+
+
+def test_replays_stop_before_the_reply_and_deduplicate_retained_questions(tmp_path):
+    outputs = tmp_path / "log/outputs"
+    outputs.mkdir(parents=True)
+    first = {"role": "system", "content": "[harness] turn 8 | Would keeping the history or rewinding cost less "
+                                         "over the work ahead?"}
+    reply = {"role": "assistant", "content": "a reply"}
+    second = {"role": "user", "content": [{"type": "text", "text": "[harness] New request. Would keeping the "
+                                           "history or rewinding cost less over the work ahead?"}]}
+    (outputs / "rewind-0009-a.json").write_text(json.dumps({"items": [first, reply]}), encoding="utf-8")
+    (tmp_path / "transcript.json").write_text(json.dumps([first, reply, second, reply]), encoding="utf-8")
+    assert list(replay.decisions(tmp_path)) == [[first], [first, reply, second]]
+
+
+def test_replay_samples_one_response_without_executing_the_cell(tmp_path, monkeypatch):
+    marker = tmp_path / "marker"
+    with trial(tmp_path, monkeypatch, "short") as (talk, service):
+        service.script(cell(1, f'open({str(marker)!r}, "w")'))
+        result = replay.sample(talk, [{"role": "user", "content": "What next?"}], "short")
+        assert len(service.requests) == 1 and not marker.exists()
+        assert result["choice"] == "continue" and result["output_tokens"] > 0
+
+
+def test_replay_scores_the_default_cut_separately_from_explicit_zero(tmp_path):
+    def score(code, variant="incremental"):
+        return replay.score([{"arguments": json.dumps({"code": code})}], [], variant)
+
+    assert score('context.rewind("new")') == dict(choice="rewind", target="previous", notes_chars=3, kept_chars=0)
+    assert score('context.rewind("new", to=0)')["target"] == 0
+    assert score('context.rewind(0, "old")', "short")["target"] == 0
+    assert score('context.rewind(99, "absent")')["choice"] == "invalid"
+    assert score('context.rewind("new")', "short")["choice"] == "invalid"
+    marker = tmp_path / "marker"
+    assert score(f'context.rewind(open({str(marker)!r}, "w"))')["choice"] == "computed"
+    assert not marker.exists()

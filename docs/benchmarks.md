@@ -328,6 +328,56 @@ original write in both scenarios. `refetch` prices that same premium plus subseq
 `net = reads_saved - overhead - refetch`; positive means the rewind saved money under these assumptions.
 Other edits such as compaction or undo make the net estimate unavailable. The comparison ignores context
 limits, cache expiry and changes in what the model might actually do.
+Calls spent rediscovering lost context still contribute to `later`, even if they would not have
+happened without a cut. Compare actual costs across trials before inferring that a change saves money.
+
+### Rewind experiments with the Claude provider
+
+`benchmark-rewind.py` changes the prompt and Python interface **only in its temporary benchmark session**.
+These previews are offline:
+
+```bash
+uv run python scripts/benchmark-rewind.py --queue
+uv run python scripts/benchmark-rewind.py --language
+```
+
+`--queue` presents 28 planted bugs in one request, one report at a time. It needs the git history including
+`ed03269`. `--language` instead builds an interpreter over 46 requests, checking all earlier features after
+each extension. The hidden checks run in a separate directory and do not feed answers to the model.
+
+**A live trial spends Claude plan quota and executes generated code with your permissions.** Use an isolated
+environment with a memory limit for the whole process tree. Run one trial at a time. On Linux, live runs and
+replays from the same checkout take an exclusive lock. Benchmark Python workers, their children and hidden
+graders get at most 1 GiB of virtual address space **per process**. This does not limit total memory, the
+controller or Claude Code. The lock and address-space limits are Linux-only. Neither is a sandbox.
+
+```bash
+# One live trial. Use a new results directory for each run.
+uv run python scripts/benchmark-rewind.py --run freehand-rewind --variant current --queue \
+  --model claude-opus-5-6 --effort medium --max-cost 9 --out "$out"
+```
+
+The `freehand-rewind` variants are `current`, `off` (neither trimming nor rewind guidance or reminders),
+`short` (short guide, existing API) and `incremental` (short guide with optional rewind target). In the last
+variant `context.rewind("notes")` keeps the previous rewind's notes and copies, or the first request if there
+are none. An explicit `to=` still names an ordinary cut. `--run freehand` is a different control: it teaches
+trimming. Check `metrics.json` for completion, grades, tool calls and usage. `--max-cost` checks estimated
+API prices between calls, not subscription charges. A queue trial's debrief is separate from the task cost.
+
+```bash
+trial="$out/freehand-rewind"
+uv run python scripts/analyze-sessions.py --rewinds "$trial/session"  # includes the debrief
+uv run python scripts/replay-rewind.py "$trial"                      # list reminder numbers offline
+```
+
+For a trusted `current` trial only, add `--point 1 --run incremental --out "$sample"` to the replay command
+to spend quota on **one response** at that reminder, without executing its tool calls. Use a new sample
+directory and select `current`, `short` or `incremental`. This sends the recorded history as labelled text
+to a fresh Claude session, not a native continuation. A long prefix may be billed as a new cache write.
+`sample.json` classifies direct literal rewinds; computed arguments need manual inspection. This tests
+the immediate decision, not later refetches or task quality. Do not replay private sessions.
+
+See the [December screening results](plans/claude-provider.md#shorter-rewind-guides-2026-12-28).
 
 ### Compare recorded sessions offline
 

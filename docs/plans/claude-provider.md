@@ -419,6 +419,53 @@ transcript, so the person can go back to every message.
 
 Review: `deep-review` if it is kept. **Needs the user:** the exact prompt text before the runs, and the decision after.
 
+#### Shorter rewind guides (2026-12-28)
+
+Exploratory, not a change to the default. The previous study's sessions and extra tasks were no longer
+available. We used [new trials](../benchmarks.md#rewind-experiments-with-the-claude-provider) with Opus 5.6
+at medium effort, the original 28-report queue and a new 46-step interpreter. Prices are USD at one-hour
+cache rates. The current and shorter guides used the same 100k reminder. The off control had neither
+rewind nor trim guidance. None of the completed controls trimmed or rewound.
+
+**Decision replay.** At four queue reminders and one interpreter reminder, sample one fresh response per
+guide, without executing tool calls. All three guides rewound on the four queue examples and continued
+on the interpreter example. The four queue replies totalled 5,685 output tokens with the current guide,
+4,675 with the short guide and 4,076 with the optional-target guide. The last used the shortcut all four
+times, so we chose it for full trials. The expanded benchmark prompt went from 693 to 265 words.
+Replaying the histories as text was not free: the 15 samples cost about $12.93 at API rates.
+
+**Incomplete comparison.** A generated queue check exhausted host memory during parallel trials.
+We stopped all remaining trials, including the affected one. Of 30 planned, 14 finished, 15 were
+interrupted and one never started. Only completed trials are shown. The harness now limits worker and
+grader address space and prevents simultaneous runs from the same checkout on Linux. Neither timing
+under parallel load nor this small, non-random subset should be used to choose a new default.
+
+| Workload and guide | Runs | Mean USD | Calls | Written tokens | Rewind output | Rewind seconds | Model seconds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Queue, off | 2 | 4.173 | 62 | 237,855 | 0 | 0 | 274 |
+| Queue, current | 2 | 3.805 | 78.5 | 294,366 | 2,109 | 18.4 | 305 |
+| Queue, incremental | 2 | 4.142 | 85.5 | 322,851 | 1,527 | 16.1 | 353 |
+| Interpreter, off | 4 | 5.044 | 99.25 | 151,244 | 0 | 0 | 954 |
+| Interpreter, current | 4 | 4.569 | 103.25 | 151,155 | 1,328 | 11.2 | 859 |
+
+Means exclude the queue debrief. Model time sums journal request latencies; rewind time and output
+include failed attempts and are part of task totals. The queue responses finished before the incident.
+All six solutions passed the 28 checks and the module tests. One current run's answer-path warning
+came from a traceback in the context helper. Incremental cut rewind output by 28% versus current but
+did not reduce total output (31,383 vs 31,044 tokens) or writes. Its two runs cost $3.69 and $4.59.
+Only one had more than one cut, so the previous-notes shortcut itself was barely exercised.
+
+Some interpreter trials overlapped the incident. No incremental interpreter finished. All eight completed
+final implementations passed all 46 groups on regrading. Use the final regrade, not early per-step scores:
+the grader now uses the cells' Python, tests invalid arity with `(-)` rather than the later-valid `(+ 1)`,
+and no longer assumes `len` is first-class when testing `sort-by`. No feedback was given during the trials.
+
+**Estimator check.** Excluding the debrief, `--rewinds` estimated average savings of $1.10 (current)
+and $1.98 (incremental) on the queue. The observed differences from off were $0.37 and $0.03. On the
+interpreter the current guide's estimate was $0.43 vs a $0.48 difference. This is not enough to calibrate
+a correction. In particular, calls caused by a cut still count as opportunities to save reads. Use the
+report to locate costs, not to predict the effect of disabling rewind.
+
 ### 7. Documentation and final review
 
 - `docs/claude.md`: setup, what runs where, usage, limits, how to run the contract test.
