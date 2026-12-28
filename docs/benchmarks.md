@@ -285,6 +285,50 @@ matches identical `read_file` path and range expressions, not resolved paths. `n
 count `numbered=True`, direct arguments to `print` and final expressions, respectively. `guards` counts checks
 for `'context' in globals()` or its negation. `git_status` matches text in Bash calls and literal `bash()` commands.
 
+#### What did rewinding cost?
+
+```bash
+uv run python scripts/analyze-sessions.py --rewinds jobs/pilot-a jobs/pilot-b
+uv run python scripts/analyze-sessions.py --rewinds --claude-project ~/.claude/projects/PROJECT \
+  ~/.freehand/sessions/SESSION_ID
+```
+
+`--rewinds` adds a row per `context.rewind()` attempt and a summary per session and across sessions.
+It distinguishes successful cuts from failed cells containing a direct, top-level rewind call. The latter
+is a source-code heuristic: the cell may have failed before reaching the call. `retry` means the next model
+call also attempted a rewind. A user's undo is not a model rewind.
+
+- `drop` is the change in input tokens from this call to the next, **after** adding notes and kept results.
+  A failed attempt can grow the context (negative drop). `next_write` is the cache write on that next call.
+  `later` counts subsequent model calls excluding all rewind attempts.
+- `output`, `thinking`, `model_s` and `tool_s` cover the entire attempt, including any other work in the same
+  call. Thinking is part of output. The Claude provider records a placeholder zero for reasoning. Optionally
+  pass the local Claude Code project directory to look up thinking tokens for the sessions named in
+  `.state/claude-sessions.txt`. Matches must agree on input, cache reads, writes, output and thinking.
+  This does not change the ordinary journal counters. `?` means unknown, including in totals.
+- `cache_writes` groups written tokens by how many consecutive later model calls read them from cache.
+  Each call's cached prefix can retain part of an earlier write. A cache miss ends its lifetime even if
+  the text is unchanged. The last write goes in bucket `0`.
+- `refetch_chars` counts text from discarded tool results that reappears in later tool results, regardless of
+  command or helper. It compares the pre-cut snapshots in `log/outputs/rewind-*.json` and the final transcript,
+  not the untruncated files on disk. It matches runs of whole lines spanning at least 200 characters, counts
+  overlapping matches once and excludes passages still present in retained results or rewind notes (including
+  `keep`). Each match is charged to the most recent cut that removed it. Images, short excerpts and changed
+  lines can be missed; boilerplate can match by coincidence. Missing snapshots make refetches unknown.
+  `refetch_tokens` apportions the next write by visible result characters, bounded by input growth, less
+  the model's output, with a cap of half a token per character. `T8:150` means an estimated 150 tokens
+  resurfaced in results produced on turn 8.
+
+**Estimated savings, not a bill.** The USD comparison assumes the same sequence of work without rewind
+attempts or the refetches attributed to them. It uses a single Claude model's flat prices from the session's
+`pricing_per_token` or Freehand's built-in table, with one-hour writes at twice the input price.
+`reads_saved` prices `drop` over `later` calls. `overhead` prices the attempt's input as cached reads, its
+output, and the premium for writing rather than reading `next_write`. This leaves the preceding work's
+original write in both scenarios. `refetch` prices that same premium plus subsequent reads for repeated text.
+`net = reads_saved - overhead - refetch`; positive means the rewind saved money under these assumptions.
+Other edits such as compaction or undo make the net estimate unavailable. The comparison ignores context
+limits, cache expiry and changes in what the model might actually do.
+
 ### Compare recorded sessions offline
 
 From this checkout, pass individual Freehand session directories or directories containing Harbor jobs:

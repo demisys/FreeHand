@@ -13,6 +13,8 @@ from pathlib import Path
 from freehand import export, session
 from freehand.runtime import compaction, context_edit
 
+import rewind_report
+
 
 GIT_STATUS = re.compile(r"\bgit\s+status\b")
 
@@ -137,7 +139,7 @@ def prefix_mismatches(entries) -> set[str]:
             and entry.get("reason") == "prefix_mismatch" and isinstance(entry.get("id"), str)}
 
 
-def steps(directory: Path):
+def steps(directory: Path, trace: rewind_report.Trace | None = None):
     """Group by journal turn, not by tool call. Compaction can add requests to the same turn."""
     activity = Activity()
     rows = []
@@ -153,6 +155,8 @@ def steps(directory: Path):
             kind = event.get("kind")
             if not isinstance(kind, str):
                 continue
+            if trace is not None:
+                trace.record(turn, event, pending)
             if kind in EVENTS:
                 counts[EVENTS[kind]] += 1
             if kind == "model_call":
@@ -262,7 +266,13 @@ def main() -> None:
     parser.add_argument("--schedule", action="store_true",
                         help="retained transcript: R reasoning, R!5 first mismatch on turn 5, t tool result, A reply")
     parser.add_argument("--names", action="store_true", help="include import and helper identifiers across sessions")
+    parser.add_argument("--rewinds", action="store_true",
+                        help="context.rewind attempts, cache write lifetimes, refetches and estimated 1h savings")
+    parser.add_argument("--claude-project", type=Path, metavar="DIR",
+                        help="with --rewinds, match thinking tokens in this local Claude Code project directory")
     args = parser.parse_args()
+    if args.claude_project and (not args.rewinds or not args.claude_project.is_dir()):
+        parser.error("--claude-project requires --rewinds and a local project directory")
     sessions = set()
     for root in args.roots:
         found = {p.resolve().parent.parent for p in root.rglob("log/journal.jsonl") if p.is_file()}
@@ -271,10 +281,12 @@ def main() -> None:
         sessions.update(found)
 
     totals = Counter()
+    rewind_totals = Counter()
     names = defaultdict(Counter)
     for directory in sorted(sessions):
+        trace = rewind_report.Trace() if args.rewinds else None
         try:
-            rows, first_mismatch, identifiers = steps(directory)
+            rows, first_mismatch, identifiers = steps(directory, trace)
         except (OSError, ValueError, RecursionError):
             print(f"Skipping unreadable session: {directory}", file=sys.stderr)
             continue
@@ -287,6 +299,8 @@ def main() -> None:
             print_steps(rows)
         if args.schedule:
             print("schedule:", schedule(directory, first_mismatch))
+        if trace is not None:
+            rewind_totals.update(rewind_report.report(directory, trace, args.claude_project))
         if args.names:
             for key, values in identifiers.items():
                 names[key].update(values)
@@ -295,6 +309,8 @@ def main() -> None:
         parser.error("no readable Freehand sessions")
     if totals["sessions"] > 1:
         print_summary(f"Total ({totals['sessions']} sessions)", totals)
+        if args.rewinds:
+            rewind_report.summary(rewind_totals)
     for (kind, name), counts in sorted(names.items()):
         keys = ("imports", "reimports") if kind == "import" else ("defs", "redefs", "calls", "later")
         print(kind, name, " ".join(f"{k}={counts[k]}" for k in ("sessions", *keys)))

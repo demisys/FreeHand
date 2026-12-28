@@ -156,3 +156,150 @@ read_file('private', start=1, end=3)
 def test_no_journal(tmp_path):
     report = analyze(tmp_path)
     assert report.returncode != 0 and "no Freehand sessions found" in report.stderr
+
+
+def model_call(turn, cached, written, **extra):
+    return {"turn": turn, "kind": "model_call", "model": "claude-test", "input_tokens": cached + written,
+            "cached_tokens": cached, "cache_write_tokens": written, "output_tokens": 100, "latency_s": 2.5, **extra}
+
+
+def result(ref, text):
+    return {"role": "user", "content": [{"type": "tool_result", "content": f"{text}\n[tool {ref}]"}]}
+
+
+def cut(turn, to):
+    return {"turn": turn, "kind": "transcript_edit", "rewound_to": to,
+            "archive": f"/other/machine/rewind-{turn:04d}-deadbeef.json"}
+
+
+def archive(session, turn, items):
+    path = session / "log/outputs" / Path(cut(turn, 0)["archive"]).name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"items": items}), encoding="utf-8")
+
+
+def set_prices(session):
+    prices = {"input": 1e-5, "cached_input": 1e-6, "output": 3e-5}
+    (session / "config.json").write_text(json.dumps({"pricing_per_token": prices}), encoding="utf-8")
+
+
+def test_rewind_prices_only_refetched_passages_not_retained_results_or_kept_copies(tmp_path):
+    retained = "a" * 200
+    kept = "b" * 200
+    # Three identical overlapping matches of two lines each cover 400 characters, not 200 or 600.
+    passage = ("x" * 99 + "\n") * 4
+    first = result("1.1", retained)
+    record(tmp_path, [
+        model_call(1, 0, 1000), model_call(2, 1000, 600), *cell(2, 'bash("cat private")'),
+        model_call(3, 1600, 10000, reasoning_tokens=0),
+        *cell(3, "context.rewind(1, 'private', keep='2.2')", duration_s=0.2), cut(3, "1.1"),
+        model_call(4, 1600, 100), *cell(4, 'read_file("private")'),
+        {"turn": 4, "kind": "transcript_edit", "viewed": [123]},
+        model_call(5, 1700, 400),
+    ], {"items": [first, {"role": "user", "content": "[harness] You rewound the conversation.\nCopy of 2.2:\n" + kept},
+                  result("4.1", passage), result("4.2", retained), result("4.3", kept + "\n")]})
+    archive(tmp_path, 3, [first, result("2.1", "private\n" + passage), result("2.2", kept + "\n"),
+                          result("2.3", retained)])
+    set_prices(tmp_path)
+
+    report = analyze("--rewinds", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert ("T3 cut -> 1.1  drop=9900 later=2 next_write=100  output=100 thinking=? model_s=2.5 tool_s=0.2"
+            in report.stdout)
+    # The passage gets about half the 300 tokens left after the previous output.
+    assert "refetch_chars=400 refetch_tokens~150" in report.stdout
+    assert "refetch by result turn (est. tokens): T4:150" in report.stdout
+    assert "reads_saved=0.0198 overhead=0.0165 refetch=0.0030 net=+0.0003" in report.stdout
+    assert "cache_writes=12100 by subsequent cached calls: 0=10400 1-3=700 4-9=1000 10-39=0 40+=0" in report.stdout
+    for text in ("private", kept, retained, passage):
+        assert text not in report.stdout + report.stderr
+    assert "cache_writes=" not in analyze(tmp_path).stdout
+
+
+def test_failed_rewinds_and_retry_account_for_call_time_and_match_local_thinking(tmp_path):
+    marker = tmp_path / "should-not-exist"
+    code = f"open({str(marker)!r}, 'w')\ncontext.rewind(to=2, notes='private')"
+    record(tmp_path, [
+        model_call(1, 0, 100), *cell(1, "print('context.rewind(0, notes)')", exit_code=1),
+        model_call(2, 100, 50), *cell(2, "def example(): context.rewind(0, 'private')", exit_code=1),
+        model_call(3, 150, 60), *cell(3, code, exit_code=1, duration_s=0.3),
+        model_call(4, 210, 150), *cell(4, "context.rewind(0, 'private')", duration_s=0.1), cut(4, 0),
+        model_call(5, 80, 20),
+    ], [result("5.1", "private")])
+    archive(tmp_path, 4, [result("1.1", "private")])
+    set_prices(tmp_path)
+    project = tmp_path / "claude"
+    project.mkdir()
+    sid = "11111111-1111-1111-1111-111111111111"
+    (tmp_path / ".state").mkdir()
+    (tmp_path / ".state/claude-sessions.txt").write_text(sid + "\n", encoding="utf-8")
+
+    def message(cached, written, thinking):
+        usage = {"input_tokens": 0, "cache_read_input_tokens": cached, "cache_creation_input_tokens": written,
+                 "output_tokens": 100, "output_tokens_details": {"thinking_tokens": thinking}}
+        return json.dumps({"type": "assistant", "message": {"usage": usage, "content": "private"}}) + "\n"
+
+    log = project / (sid + ".jsonl")
+    log.write_text(message(210, 150, 9) + 2 * message(150, 60, 20), encoding="utf-8")
+    report = analyze("--rewinds", "--claude-project", project, tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert not marker.exists()
+    assert "T3 failed -> 2  drop=-150 later=1 next_write=150  output=100 thinking=20" in report.stdout
+    assert "T4 retry cut -> 0  drop=260 later=1 next_write=20  output=100 thinking=9" in report.stdout
+    assert "cuts=1 failed=1 retries=1  output=200 thinking=29 model_s=5.0 tool_s=0.4" in report.stdout
+    # Neither attempt is in the replay. The failed call and the retry each cost one read,
+    # one output and the premium on the following write, even though their drops partly cancel.
+    assert "reads_saved=-0.0001 overhead=0.0061 refetch=0.0000 net=-0.0062" in report.stdout
+    assert "reads_saved=0.0001 overhead=0.0098 refetch=0.0000 net=-0.0097" in report.stdout
+    assert "private" not in report.stdout + report.stderr and sid not in report.stdout
+    with log.open("a", encoding="utf-8") as f:
+        f.write(message(150, 60, 17))
+    ambiguous = analyze("--rewinds", "--claude-project", project, tmp_path)
+    assert "output=200 thinking=?" in ambiguous.stdout
+
+
+def test_each_reappearance_counts_once_until_the_next_cut(tmp_path):
+    passage = "private" * 32
+    record(tmp_path, [
+        model_call(1, 0, 100), model_call(2, 100, 500), cut(2, 0),
+        model_call(3, 25, 50), model_call(4, 75, 500), model_call(5, 575, 500), cut(5, 0),
+        model_call(6, 25, 50), model_call(7, 75, 500),
+    ], [result("6.1", passage)])
+    archive(tmp_path, 2, [result("1.1", passage)])
+    archive(tmp_path, 5, [result("3.1", passage), result("4.1", passage)])
+    report = analyze("--rewinds", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert "tokens): T3:112" in report.stdout and "tokens): T6:112" in report.stdout
+    assert "T4:" not in report.stdout
+    assert "refetch_chars=448 refetch_tokens~224" in report.stdout
+    assert "reads_saved=? overhead=? refetch=? net=?" in report.stdout  # no rate for this model
+    assert "private" not in report.stdout
+
+
+def test_failed_bash_rewind_without_a_following_call_has_no_price_or_target_text(tmp_path):
+    command = 'python3 "$FREEHAND_CONTEXT" <<\'PY\'\ncontext.rewind("private", "notes")\nPY'
+    record(tmp_path, [
+        model_call(1, 0, 100),
+        {"turn": 1, "kind": "tool_call", "tool": "bash", "args": json.dumps({"command": command})},
+        {"turn": 1, "kind": "tool_result", "tool": "bash", "exit_code": 1, "duration_s": 0.1},
+    ])
+    set_prices(tmp_path)
+    report = analyze("--rewinds", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert "T1 failed -> ?  drop=? later=0 next_write=?" in report.stdout
+    assert "reads_saved=? overhead=? refetch=0.0000 net=?" in report.stdout
+    assert "private" not in report.stdout + report.stderr
+
+
+def test_rewind_summary_handles_partial_cache_hits_missing_archives_and_user_undo(tmp_path):
+    record(tmp_path / "first", [
+        model_call(1, 0, 100), model_call(2, 60, 10, reasoning_tokens=12), cut(2, 0), model_call(3, 10, 20),
+    ], [result("1.1", "private")])
+    record(tmp_path / "second", [model_call(1, 0, 100), {"turn": 1, "kind": "rewind"}])
+    report = analyze("--rewinds", tmp_path, tmp_path / "first")
+    assert report.returncode == 0, report.stderr
+    total = report.stdout.split("Total (2 sessions)")[1]
+    assert "cache_writes=230 by subsequent cached calls: 0=170 1-3=60" in total
+    assert "cuts=1 failed=0 retries=0  output=100 thinking=12" in total
+    assert "refetch_chars=? refetch_tokens~?" in total and "net=?" in total
+    assert "private" not in report.stdout + report.stderr
