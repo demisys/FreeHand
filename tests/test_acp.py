@@ -940,6 +940,123 @@ def test_invalid_prompt_reports_a_safe_error_without_websocket_fallback(peers, t
         srv.close()
 
 
+RETRY_NOTICE = "\n\n[Retrying the model request; partial output may repeat.]\n\n"
+
+
+def cut_streams(monkeypatch, *attempts):
+    """Drop the connection after each of *attempts*, the events its response still sends (None: a whole response)."""
+    import fakes
+    original, attempts = fakes.stream_events, iter(attempts)
+    monkeypatch.setattr(fakes, "stream_events", lambda resp: next(attempts, None) or original(resp))
+
+
+def delta(text, kind="output_text"):
+    return {"type": f"response.{kind}.delta", "output_index": 0, "delta": text}
+
+
+CREATED = {"type": "response.created", "response": {"id": "cut", "status": "in_progress", "output": []}}
+
+
+@pytest.mark.parametrize("attempts,shown", [
+    ([[CREATED]] * 3, "complete"),
+    ([[CREATED, delta(" \n")]], " \ncomplete"),
+    ([[CREATED, delta("partial")]] + [[CREATED]] * 2, f"partial{RETRY_NOTICE}complete"),
+    ([[CREATED, delta("one")], [CREATED, delta("two")]], f"one{RETRY_NOTICE}two{RETRY_NOTICE}complete"),
+], ids=["nothing shown", "only whitespace", "partial once", "partial twice"])
+def test_retries_only_warn_after_visible_partial_text(peers, tmp_path, monkeypatch, attempts, shown):
+    cut_streams(monkeypatch, *attempts)
+    srv = FakeResponses([[say("complete")]] * (len(attempts) + 1))
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "hello"))["result"]["stopReason"] == "end_turn"
+        assert len(srv.requests) == len(attempts) + 1
+        assert "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk")) == shown
+        log = (session.sessions_dir() / sid / "log" / "harness.log").read_text()
+        assert log.count("model call failed") == len(attempts)
+    finally:
+        srv.close()
+
+
+def test_a_retry_after_a_tool_does_not_warn_about_the_previous_answer(peers, tmp_path, monkeypatch):
+    cut_streams(monkeypatch, None, [CREATED])
+    srv = FakeResponses([[say("Checking"), call("bash", 1, command="true")], [say("lost")], [say("done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "hello"))["result"]["stopReason"] == "end_turn"
+        assert len(srv.requests) == 3
+        assert [u["content"]["text"] for u in updates(peer, "agent_message_chunk")] == ["Checking", "done"]
+    finally:
+        srv.close()
+
+
+def test_a_retry_while_compacting_does_not_warn_about_the_previous_answer(tmp_path):
+    from types import SimpleNamespace
+    from freehand.acp import Conversation
+    messages = []
+    conv = Conversation(SimpleNamespace(dir=tmp_path, listeners=[]), None, messages.append)
+    conv.active = True
+    for event in ({"type": "model_call"}, {"type": "text", "delta": "answer"}, {"type": "compaction_start"},
+                  {"type": "retry"}):
+        conv.event(event)
+    assert [m["params"]["update"]["content"]["text"] for m in messages] == ["answer"]
+
+
+def test_a_silent_retry_keeps_restarted_reasoning_apart(peers, tmp_path, monkeypatch):
+    cut_streams(monkeypatch, [CREATED, delta("First try", "reasoning_summary_text")],
+                [CREATED, delta("Second try", "reasoning_summary_text")])
+    srv = FakeResponses([[say("done")]] * 3)
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "hello"))["result"]["stopReason"] == "end_turn"
+        assert "".join(u["content"]["text"] for u in updates(peer, "agent_thought_chunk")) == "First try\n\nSecond try"
+        assert [u["content"]["text"] for u in updates(peer, "agent_message_chunk")] == ["done"]
+    finally:
+        srv.close()
+
+
+def test_exhausted_retries_still_fail_the_prompt(peers, tmp_path, monkeypatch):
+    cut_streams(monkeypatch, *[[CREATED]] * 3)
+    srv = FakeResponses([[say("lost")]] * 3)
+    configure(srv, stream_max_retries=2)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        error = peer.response(peer.prompt(sid, "hello"))["error"]
+        assert error["code"] == -32603 and "failed" in error["message"]
+        assert len(srv.requests) == 3 and not updates(peer, "agent_message_chunk")
+        end = [e for e in export.journal(session.sessions_dir() / sid) if e["kind"] == "turn_end"]
+        assert end[-1]["status"] == "error" and end[-1]["summary"]
+    finally:
+        srv.close()
+
+
+def test_transport_fallback_before_any_answer_is_silent(peers, tmp_path):
+    import fake_ws
+    srv = fake_ws.FakeResponsesWS([[say("over HTTP")]], refuse=426)
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = session.create(tmp_path, interactive=True, overrides={"mid_turn_steering": True}).name
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert peer.response(peer.prompt(sid, "hello"))["result"]["stopReason"] == "end_turn"
+        assert len(srv.http) == 1
+        assert "Falling back" in (session.sessions_dir() / sid / "log" / "harness.log").read_text()
+        assert [u["content"]["text"] for u in updates(peer, "agent_message_chunk")] == ["over HTTP"]
+    finally:
+        srv.close()
+
+
 @pytest.mark.parametrize("event", ["retry", "transport_fallback"])
 def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp_path, event):
     from types import SimpleNamespace

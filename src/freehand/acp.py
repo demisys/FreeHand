@@ -189,6 +189,7 @@ class Conversation:
         self.error_message = ""
         self.not_sent = False               # the turn ended before the prompt was recorded
         self.thought_state: Literal["streaming", "ended"] | None = None
+        self.partial_answer = False         # the current model call has shown text that a retry may repeat
         self.tool: str | None = None
         self.output = ""
         self.steers: dict[str, Callable[[str], None]] = {}
@@ -392,13 +393,23 @@ class Conversation:
                 self.update(sessionUpdate="config_option_update", **self.config_options())
             elif kind == "invalid_prompt":
                 self.error_message = "The provider rejected the prompt (invalid_prompt). Try a different prompt."
+            elif kind in ("model_call", "compaction_start"):
+                self.partial_answer = False
             elif kind in ("text", "reasoning"):
+                if kind == "text" and event.get("delta", "").strip():
+                    self.partial_answer = True
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind == "block_end" and self.thought_state == "streaming":
                 self.thought_state = "ended"
             elif kind in ("retry", "transport_fallback"):
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
-                self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
+                # ACP has no transient status for the other retries, and a message for each would stay in the chat.
+                if self.partial_answer:
+                    self.partial_answer = False
+                    self.text("agent_message_chunk",
+                              "\n\n[Retrying the model request; partial output may repeat.]\n\n")
+                elif self.thought_state == "streaming":
+                    self.thought_state = "ended"
             elif kind == "tool_start":
                 self.start_tool(event)
             elif kind == "tool_output" and self.tool:

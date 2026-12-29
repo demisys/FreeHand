@@ -92,7 +92,9 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   it, a `config_option_update` gives the model the session is still on.
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
-  A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
+  Already-streamed partial text cannot be retracted over ACP, so a notice separates it from the answer of a retry.
+  Other retries are silent, because ACP has no transient status for them; a request that finally fails ends the prompt
+  with an error.
   The final update of a command that called `context.view()` contains the snapshots as image content, up to 16 MiB per
   message. They are not repeated by `session/load`.
 - `available_commands_update`: on `session/new` and `session/load`, Freehand lists `/compact`,
