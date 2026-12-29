@@ -1329,6 +1329,30 @@ def test_other_interfaces_do_not_receive_viewed_image_data(tmp_path):
         srv.close()
 
 
+def test_replay_buffer_keeps_tool_results_without_their_viewed_images_and_edits(tmp_path):
+    from freehand.control import Controller
+    (tmp_path / "a.png").write_bytes(PNG_HEADER)
+    srv = FakeResponses([[call("python", 1, code="context.view('a.png')")],
+                         [call("python", 2, code="context.view('a.png')\n_ = write_file('b.txt', 'new')")],
+                         [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    ctl = Controller(session.create(tmp_path, interactive=True), tmp_path, include_edits=True,
+                     include_viewed_images=True)
+    live = []
+    ctl.listeners.append(live.append)
+    try:
+        ctl.send("view, then view and edit")
+        ctl.worker.join(20)
+        view, view_and_edit = [e for e in live if e["type"] == "tool_end"]
+        assert "edits" not in view and view_and_edit["edits"]
+        assert all(len(e["viewed_images"]) == 1 for e in (view, view_and_edit))
+        replayed = ctl.replay_after(live[0]["seq"] - 1)
+        assert replayed == [{k: v for k, v in e.items() if k not in ("edits", "viewed_images")} for e in live]
+    finally:
+        ctl.close()
+        srv.close()
+
+
 def test_path_overflow_is_distinct_from_a_truncated_patch_live_and_on_load(peers, tmp_path):
     code = """_ = write_file('large', 'x' * 100000)
 for i in range(130):

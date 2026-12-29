@@ -32,6 +32,7 @@ OUTPUT_MAX = 20000            # characters of a command's output sent to an inte
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
 IMAGES_MAX = attachments.IMAGES_MAX
+LIVE_ONLY_FIELDS = ("edits", "viewed_images")  # can be megabytes per event: too large to hold in the replay buffer
 COMMUNICATION_SETTINGS = ("progress_updates", "tool_descriptions", "next_question")
 
 
@@ -463,7 +464,7 @@ class Controller:
             if kind == "returned":
                 event["return_id"] = uuid.uuid4().hex
                 self.pending_returns[event["return_id"]] = event
-            self.buffer.append({k: v for k, v in event.items() if k != "edits"} if "edits" in event else event)
+            self.buffer.append({k: v for k, v in event.items() if k not in LIVE_ONLY_FIELDS})
             listeners = list(self.listeners)
         for listener in listeners:
             try:
