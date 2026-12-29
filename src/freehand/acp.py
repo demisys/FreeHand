@@ -26,6 +26,7 @@ SESSION_IN_USE = 1001  # Application errors live outside the JSON-RPC and ACP re
 PROMPT_NOT_SENT = "Session is running in another Freehand process; the prompt was not sent."
 EFFORT_SETTING = "reasoning_effort"
 MAX_BYTES = 16 * 1024 * 1024
+ENVELOPE_BYTES = 1024                   # room in a message of MAX_BYTES for all but the content of a tool update
 ACP_COMMANDS = {
     "compact": {"description": "Ask the model to trim its context for the next turn",
                 "input": {"hint": "Optional instructions about what to keep"},
@@ -152,6 +153,26 @@ def edit_content(edits: list[dict]) -> list[dict]:
                     side.append(line[1:] + "\n")
         blocks.append({"type": "diff", "path": path, "oldText": None if patch.startswith("--- /dev/null\n")
                        else "".join(old), "newText": "".join(new), "_meta": {"freehand/patch": edit}})
+    return blocks
+
+
+def image_content(data_urls: list[str], max_bytes: int) -> list[dict]:
+    """Images that fit in *max_bytes* of JSON, and a count of the others. A client can drop an oversized message whole,
+    and with it the tool's final status."""
+    blocks = []
+    omitted = 0
+    for url in data_urls:
+        mime, _, data = url.removeprefix("data:").partition(";base64,")
+        block = {"type": "content", "content": {"type": "image", "mimeType": mime, "data": data}}
+        size = len(json.dumps(block))
+        if size > max_bytes:
+            omitted += 1
+            continue
+        max_bytes -= size
+        blocks.append(block)
+    if omitted:
+        text = f"[{omitted} viewed image{'s' * (omitted != 1)} not shown: the message would be too large]"
+        blocks.append({"type": "content", "content": {"type": "text", "text": text}})
     return blocks
 
 
@@ -321,6 +342,9 @@ class Conversation:
             if event:
                 if isinstance(event.get("edits"), list):
                     blocks.extend(edit_content(event["edits"]))
+                if event.get("viewed_images"):
+                    room = MAX_BYTES - ENVELOPE_BYTES - len(json.dumps(blocks))
+                    blocks.extend(image_content(event["viewed_images"], room))
                 if event.get("interrupted"):
                     meta["freehand/interrupted"] = True
                 if event.get("edits_truncated"):
@@ -634,7 +658,8 @@ class Server:
             directory = session.create(cwd, interactive=True, overrides=self.overrides, orca=self.is_orca)
         broker = acp_mcp.Broker(directory, specs)
         try:
-            ctl = control.Controller(directory, cwd, persist_user_defaults=False, include_edits=True)
+            ctl = control.Controller(directory, cwd, persist_user_defaults=False, include_edits=True,
+                                     include_viewed_images=True)
             if ctl.locked_elsewhere():
                 ctl.closed = True
                 raise RpcError(SESSION_IN_USE, "Session is running in another Freehand process.")

@@ -1083,6 +1083,135 @@ def test_cancel_python_reports_only_landed_edits_live_and_on_load(peers, tmp_pat
         srv.close()
 
 
+PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (120).to_bytes(4, "big") + (80).to_bytes(4, "big")
+
+
+def shown_images(update):
+    return [(c["content"]["mimeType"], base64.b64decode(c["content"]["data"])) for c in update["content"]
+            if c["type"] == "content" and c["content"]["type"] == "image"]
+
+
+def sent_images(request):
+    """The images in a model request, as shown_images() gives those of a tool result."""
+    urls = [p["image_url"] for i in request["input"] if isinstance(i.get("content"), list)
+            for p in i["content"] if p["type"] == "input_image"]
+    return [(url[5:].split(";")[0], base64.b64decode(url.split(",", 1)[1])) for url in urls]
+
+
+def test_viewed_images_join_the_result_of_their_tool(peers, tmp_path):
+    before, after = PNG_HEADER + b"before", b"\xff\xd8\xff" + b"after"
+    (tmp_path / "before.png").write_bytes(before)
+    (tmp_path / "after.jpg").write_bytes(after)
+    helper = """def show(*names):
+    context.view(*names)
+show('before.png', 'after.jpg')
+context.view('before.png')
+print('compared')
+_ = write_file('note', 'text')
+import os
+os.remove('before.png')"""
+    srv = FakeResponses([
+        [call("python", 1, code=helper), call("python", 2, code="show('after.jpg')"),
+         call("python", 3, code="print('no image')")],
+        [call("python", 4, code="show('after.jpg'); 1 / 0")],
+        [call("python", 5, code="print('nothing new')")], [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "compare"))["result"]["stopReason"] == "end_turn"
+        final = [u for u in updates(peer, "tool_call_update") if u["status"] != "in_progress"]
+        assert [u["toolCallId"] for u in final] == [c["toolCallId"] for c in updates(peer, "tool_call")]
+        png, jpeg = ("image/png", before), ("image/jpeg", after)
+        assert [shown_images(u) for u in final] == [[png, jpeg, png], [jpeg], [], [jpeg], []]
+        assert [u["status"] for u in final] == ["completed"] * 3 + ["failed", "completed"]
+        # Exactly what the model saw, each image once.
+        assert [sent_images(r) for r in srv.requests] == [
+            [], [png, jpeg, png, jpeg], [png, jpeg, png, jpeg, jpeg], [png, jpeg, png, jpeg, jpeg]]
+        kinds = [c["content"]["type"] if c["type"] == "content" else c["type"] for c in final[0]["content"]]
+        assert kinds == ["text", "diff", "image", "image", "image"]
+        assert final[0]["content"][0]["content"]["text"] == "compared"
+        assert "base64" not in (session.sessions_dir() / sid / "log" / "journal.jsonl").read_text()
+    finally:
+        srv.close()
+
+
+def test_images_viewed_through_bash_join_its_result(peers, tmp_path):
+    (tmp_path / "a.png").write_bytes(PNG_HEADER)
+    view = """python3 "$FREEHAND_CONTEXT" <<< "context.view('a.png')\""""
+    srv = FakeResponses([[call("bash", 1, command=view)], [say("done")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "look"))["result"]["stopReason"] == "end_turn"
+        final = updates(peer, "tool_call_update")[-1]
+        assert final["status"] == "completed" and shown_images(final) == sent_images(srv.requests[-1])
+        assert shown_images(final) == [("image/png", PNG_HEADER)]
+    finally:
+        srv.close()
+
+
+def test_images_of_an_interrupted_view_are_not_shown_as_viewed(peers, tmp_path):
+    (tmp_path / "a.png").write_bytes(PNG_HEADER)
+    code = "context.view('a.png')\nimport time\nprint('ready', flush=True)\ntime.sleep(30)"
+    srv = FakeResponses([[call("python", 1, code=code)], [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "view then wait")
+        peer.until(lambda m: "ready" in json.dumps(m.get("params", {}).get("update", {}).get("content", "")))
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+        final = updates(peer, "tool_call_update")[-1]
+        assert final["status"] == "failed" and final["_meta"]["freehand/interrupted"] and not shown_images(final)
+        assert peer.response(peer.prompt(sid, "again"))["result"]["stopReason"] == "end_turn"
+        assert not sent_images(srv.requests[-1])
+    finally:
+        srv.close()
+
+
+def test_images_that_would_overflow_the_message_are_counted_instead(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from freehand import acp
+    limit = 4000
+    monkeypatch.setattr(acp, "MAX_BYTES", limit)
+    messages = []
+    conv = acp.Conversation(SimpleNamespace(dir=tmp_path, listeners=[]), None, messages.append)
+    conv.active = True
+    small, large = ("data:image/png;base64," + "A" * n for n in (1000, 3500))
+    conv.event({"type": "tool_start", "name": "python", "args": {"code": "view"}})
+    conv.event({"type": "tool_end", "name": "python", "output": "ok", "ok": True,
+                "viewed_images": [small, large, small]})
+    update = messages[-1]["params"]["update"]
+    assert update["status"] == "completed" and len(shown_images(update)) == 2
+    assert [c["content"]["text"] for c in update["content"] if c["content"]["type"] == "text"] == [
+        "ok", "[1 viewed image not shown: the message would be too large]"]
+    assert len(json.dumps(messages[-1])) <= limit
+
+
+def test_other_interfaces_do_not_receive_viewed_image_data(tmp_path):
+    from freehand.control import Controller
+    (tmp_path / "a.png").write_bytes(PNG_HEADER)
+    srv = FakeResponses([[call("python", 1, code="context.view('a.png')")], [say("done")]])
+    configure(srv, python_repl="stateful-only")
+    ctl = Controller(session.create(tmp_path, interactive=True), tmp_path)
+    events = []
+    ctl.listeners.append(events.append)
+    try:
+        ctl.send("view")
+        ctl.worker.join(20)
+        end, = [e for e in events if e["type"] == "tool_end"]
+        assert end["ok"] and sent_images(srv.requests[-1]) and "base64" not in json.dumps(events, default=str)
+    finally:
+        ctl.close()
+        srv.close()
+
+
 def test_path_overflow_is_distinct_from_a_truncated_patch_live_and_on_load(peers, tmp_path):
     code = """_ = write_file('large', 'x' * 100000)
 for i in range(130):

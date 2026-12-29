@@ -93,6 +93,8 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
+  The final update of a command that called `context.view()` contains the snapshots as image content, up to 16 MiB per
+  message. They are not repeated by `session/load`.
 - `available_commands_update`: on `session/new` and `session/load`, Freehand lists `/compact`,
   [skills and Markdown commands](usage.md#skills), `/init` and `/review`. In `session/prompt` or
   `_session/steering`, start the first text block with `/name` and optional arguments, e.g. `/release check tags`.

@@ -368,9 +368,11 @@ def _restore_when_idle(method: Callable) -> Callable:
 
 class Controller:
     def __init__(self, session_dir: Path, cwd: Path, *, user_input: bool = False,
-                 persist_user_defaults: bool = True, include_edits: bool = False) -> None:
+                 persist_user_defaults: bool = True, include_edits: bool = False,
+                 include_viewed_images: bool = False) -> None:
         self.dir, self.cwd = session_dir, cwd
         self.include_edits = include_edits
+        self.include_viewed_images = include_viewed_images
         self.persist_user_defaults = persist_user_defaults
         self.history_index = HistoryIndex()
         self.lock = threading.RLock()
@@ -699,6 +701,9 @@ class Controller:
                 event["interrupted"] = True
             if self.include_edits:
                 event.update({key: data[key] for key in ("edits", "edits_truncated") if data.get(key)})
+            # Stopping a call also discards the views it staged, so the model never sees them.
+            if self.include_viewed_images and data["name"] in ("bash", "python") and not data.get("interrupted"):
+                event["viewed_images"] = self.agent.staged_views(data["ref"])
             self.emit({**event, "output": clip(output), "ok": ok, "status": status})
         elif kind in ("compaction_start", "invalid_prompt", "turn_resume"):
             self.emit({"type": kind})

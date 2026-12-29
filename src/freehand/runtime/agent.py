@@ -1473,6 +1473,17 @@ class Agent:
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed, rewound_to=rewound.get("rewound_to"))
 
+    def staged_views(self, ref: str) -> list[str]:
+        """The data: URLs of the snapshots that context.view() in call *ref* put in line for the next request."""
+        try:
+            raw = (self.h / "transcript.json").read_bytes()
+            if b'"_context_views"' not in raw:      # don't parse a long transcript after every call
+                return []
+            return [part["image_url"] for part in json.loads(raw)["_context_views"]
+                    if part["_context_image"]["ref"].startswith(ref + ".")]
+        except (OSError, ValueError, KeyError, TypeError):
+            return []       # load_transcript_if_edited() reports an unusable file
+
     def sync(self) -> bool:
         """Between turns: take up what another Freehand process did with this session since this one last saved it
         (the terminal and the browser both open on it). That process saved its transcript and, with it, its hash in
@@ -3011,7 +3022,8 @@ class Agent:
                     if name in enabled:
                         tagged += f"\n[tool {self.tool_ref(k)}]"
                     self.items.append(self.provider.tool_result(call.get("call_id"), tagged, custom=custom))
-                    self.observe("tool_end", name=label, args=shown_args, result=result, **report)
+                    self.observe("tool_end", name=label, args=shown_args, result=result, ref=self.tool_ref(k),
+                                 **report)
                 finally:
                     self._interrupts.release()
             # The next disposable session imports the new tool output too. Keep this estimate out of billing.
