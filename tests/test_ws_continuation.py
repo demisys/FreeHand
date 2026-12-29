@@ -5,6 +5,7 @@ import base64
 import json
 import threading
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
@@ -77,6 +78,17 @@ def test_continuation_is_opt_in(tmp_path):
     assert not session.new_config(tmp_path, interactive=True).get("websocket_continuation")
     settings = {"websocket_continuation": True}
     assert session.new_config(tmp_path, interactive=True, settings=settings)["websocket_continuation"] is True
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_new_session_honors_the_steering_setting_that_gates_continuation(tmp_path, enabled):
+    settings = {"model": "gpt-6.3-astra", "mid_turn_steering": enabled, "websocket_continuation": True,
+                "api_base": "http://localhost:4000/v1" if enabled else providers.Responses.api_base}
+    config = session.new_config(tmp_path, interactive=True, settings=settings)
+    agent = SimpleNamespace(cfg=config, steerable=True)
+    assert providers.Responses().steerable(agent) is enabled
+    agent.steerable = False
+    assert not providers.Responses().steerable(agent)
 
 
 @pytest.mark.parametrize("settings", [{"websocket_continuation": False}, {"status_line": True}])
@@ -600,6 +612,12 @@ def test_gateway_parent_rejection_rebuilds_once(tmp_path, srv, gateway_error, er
     ({"code": "invalid_api_key", "error": "not authorized"}, "invalid_api_key"),
     ({"code": "invalid_api_key", "error": {"code": 401}}, "invalid_api_key"),
     ({"code": "invalid_api_key", "error": {"code": "401"}}, "invalid_api_key"),
+    ({"error": {"code": 401, "type": "authentication_error"}}, "authentication_error"),
+    ({"error": {"code": "401", "type": "authentication_error"}}, "authentication_error"),
+    ({"error": {"code": 401.0, "type": "authentication_error"}}, "authentication_error"),
+    ({"code": "previous_response_not_found", "error": {"type": "authentication_error"}}, "authentication_error"),
+    ({"code": "previous_response_not_found", "error": {"code": 401, "type": "authentication_error"}},
+     "authentication_error"),
     ({"code": "invalid_api_key", "error": {}}, "invalid_api_key"),
     ({"code": 429, "error": {"code": "insufficient_quota"}}, "insufficient_quota"),
     ({"code": 429, "error": {"type": "insufficient_quota"}}, "insufficient_quota"),

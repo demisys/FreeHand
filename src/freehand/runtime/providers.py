@@ -527,6 +527,8 @@ def _ws_error(event: dict[str, Any], incremental: bool) -> tuple[dict[str, Any],
         or kind in NON_RETRYABLE_CODES and kind not in ("invalid_request_error", "authentication_error"))
     if not code and not specific_type and re.fullmatch(r"429|5\d\d", _ws_status(event.get("code")) or ""):
         code = event["code"]
+    if kind == "authentication_error" and (not code or _ws_status(code) == "401"):
+        code = "authentication_error"
     for value in (code, event.get("code")):
         if isinstance(value, str) and value.strip() and _ws_status(value) is None:
             code = value.strip()

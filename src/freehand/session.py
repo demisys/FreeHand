@@ -72,7 +72,7 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "tool_descriptions", "request_user_input", "next_question", "send_reasoning", "python_repl",
                  "python_tool_format", "file_tools", "claude_api_settings", "context_rewind", "image_max_bytes",
                  "context_window", "max_output_tokens", "model_options", "service_tier", "cache_instructions",
-                 "cache_keepalive_s", "cache_keepalive_max", "websocket_continuation")
+                 "cache_keepalive_s", "cache_keepalive_max", "mid_turn_steering", "websocket_continuation")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
