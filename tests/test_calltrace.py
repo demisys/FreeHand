@@ -245,6 +245,23 @@ def test_trace_shows_websocket_fallback_even_if_the_http_attempt_succeeds(tmp_pa
     assert "ConnectionResetError" in out and "fixture-private" not in out
 
 
+def test_trace_distinguishes_full_input_from_websocket_payloads(tmp_path, capsys):
+    from freehand import cli, session
+    d = session.create(tmp_path, interactive=True)
+    trace = calltrace.Trace(calltrace.trace_dir(d))
+    body = {"input": ["x" * 16384, "result"]}
+    n = trace.request(body, "input", 2)
+    trace.note(n, "websocket_send", incremental=True, reason="extension", items=1, bytes=1024)
+    trace.note(n, "websocket_send", incremental=False, reason="rejected", items=2, bytes=16424)
+    trace.response(n, True)
+    assert cli.main(["trace", d.name]) == 0
+    line, = (line for line in capsys.readouterr().out.splitlines() if "ok ·" in line)
+    assert "WS delta 1,024 B" in line and "WS full 16,424 B (rejected)" in line
+    assert f"logical {len(json.dumps(body).encode()):,} B" in line
+    assert cli.main(["trace", d.name, "--request", "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == body
+
+
 def test_removing_a_session_removes_its_trace(tmp_path):
     from freehand import cli, session
     d = session.create(tmp_path, interactive=True)

@@ -82,16 +82,7 @@ RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
 CONNECTION_RETRY_DELAY_S = 5.0
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
-# Error codes retrying cannot fix (Sign in with ChatGPT, API quota/auth, and rejected requests).
-NON_RETRYABLE_CODES = {
-    "subscription_sharing_usage_limit_exceeded", "subscription_sharing_user_not_eligible",
-    "subscription_sharing_unsupported_capability", "subscription_sharing_route_not_supported",
-    "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized",
-    "chatpass_v2_invalid_authorization_context", "insufficient_quota",
-    "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
-    "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation", "invalid_prompt", "reasoning_deadline_exceeded",
-}
+NON_RETRYABLE_CODES = _providers.NON_RETRYABLE_CODES
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 
 def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
@@ -228,6 +219,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "api_key_env": "OPENAI_API_KEY",
     "auth": "auto",
     "stream": True,
+    "websocket_continuation": False,
     "prompt_cache_key": True,
     "reasoning_effort": "high",
     "reasoning_summary": None,
@@ -296,6 +288,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
+        "websocket_continuation": "reuse the latest WebSocket response within a turn when history only grew",
         "status_line": "send a one-line status (turn, context size, tokens, cost, elapsed) between model calls",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
@@ -685,12 +678,22 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, *, incremental: bool = False):
         super().__init__(f"HTTP {status}: {body[:2000]}" if status else body[:2000])
         self.status = status
         self.body = body
         self.code = _auth.error_code(body)
+        self.incremental = incremental
         self.retried_s = 0.0
+
+    def rejects_image(self) -> bool:
+        # A delta can fail because the server lost its copy. Only a full request can
+        # establish that we need to remove an attachment from the saved conversation.
+        if self.incremental:
+            return False
+        if self.status in (400, 422) and re.search(r"\b(?:image|vision|multimodal)\b", self.body, re.I):
+            return True
+        return self.status in (200, 400, 422) and image_input_error(self.body)
 
     def rejects_transcript_edit(self) -> bool:
         if self.status == 400:
@@ -715,8 +718,7 @@ def image_input_error(body: str) -> bool:
     if _auth.error_code(body) == "invalid_request_error" and re.fullmatch(
             r"could not process (?:the )?image[.!]?", error_detail(body), re.I):
         return True
-    return bool(re.search(r"input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|"
-                          r"\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b", body, re.I))
+    return _providers.INVALID_IMAGE.search(body) is not None
 
 
 def _network_details(exc: BaseException, progress: dict[str, Any]) -> dict[str, Any]:
@@ -826,11 +828,6 @@ def connection_failure(exc: BaseException) -> bool:
     cause = getattr(exc, "reason", exc)
     return isinstance(cause, (ConnectionError, socket.gaierror)) or getattr(cause, "errno", None) in (
         errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH)
-
-
-def network_error(exc: BaseException) -> bool:
-    return connection_failure(exc) or isinstance(exc, (
-        urllib.error.URLError, TimeoutError, http.client.HTTPException, ssl.SSLError))
 
 
 class Cancelled(Exception):
@@ -1673,6 +1670,14 @@ class Agent:
         self.observe("transport_fallback", message=message, detail=detail[:2000])
         self._requested_at_ms = int(now() * 1000)  # The HTTP retry can reuse the WebSocket trace without sending().
 
+    def _network_error(self, exc: BaseException) -> bool:
+        # After a successful WebSocket send, recv failures already arrive as StreamInterrupted.
+        # A timeout in local I/O (e.g. writing the trace) must not start another generation.
+        if self._last_transport == "websocket" and self._response_started:
+            return False
+        return connection_failure(exc) or isinstance(exc, (
+            urllib.error.URLError, TimeoutError, http.client.HTTPException, ssl.SSLError))
+
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
         self._req, self._summary = None, ""
@@ -1684,7 +1689,8 @@ class Agent:
         try:
             out = self.provider.send(self._summary_request or self, token, kind)
         except BaseException as exc:
-            network = isinstance(exc, StreamInterrupted) or (isinstance(exc, NETWORK_ERRORS) and network_error(exc))
+            network = (isinstance(exc, StreamInterrupted)
+                       or isinstance(exc, NETWORK_ERRORS) and self._network_error(exc))
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
                           error=str(getattr(exc, "body", None) or exc),
@@ -1721,7 +1727,7 @@ class Agent:
                     raise self._gave_up(err) from None
             except NETWORK_ERRORS as exc:
                 self._check_cancel()
-                if not network_error(exc):
+                if not self._network_error(exc):
                     raise
                 cause = getattr(exc, "reason", exc)
                 if isinstance(cause, ssl.SSLCertVerificationError):
@@ -1741,7 +1747,7 @@ class Agent:
     def _gave_up(self, last: Exception | None, local: bool = False) -> ModelError:
         waited = f"after retrying for {self._retry_waited:.0f}s"
         if isinstance(last, ModelError):
-            err = ModelError(last.status, last.body)
+            err = ModelError(last.status, last.body, incremental=last.incremental)
         elif local:
             from urllib.parse import urlparse
             where = urlparse(str(self.cfg.get("api_base") or ""))
@@ -1854,8 +1860,8 @@ class Agent:
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
             except StreamFailure as exc:
                 self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
+                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, incremental=exc.incremental)
+                if (exc.code in NON_RETRYABLE_CODES or last.rejects_image() or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
@@ -1873,7 +1879,7 @@ class Agent:
                 last, reason = exc, _connection_problem(exc)
                 if refused_here(exc, self.cfg.get("api_base")):
                     raise self._gave_up(exc, local=True) from None
-                if not network_error(exc):
+                if not self._network_error(exc):
                     raise
                 # Timeouts have a bounded stream budget; a lost network can recover without a new user turn.
                 if connection_failure(exc) and self.cfg.get("unbounded_connection_retries", True):
@@ -1902,7 +1908,7 @@ class Agent:
         raise self._gave_up(last)
 
     def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
-        """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
+        """Record the full request before any WebSocket continuation; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
         self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
         self._requested_at_ms = int(now() * 1000)
@@ -2834,13 +2840,9 @@ class Agent:
                 # What this run compacted itself is settled last, once the usual repairs have failed.
                 revert = (rollback is None and self.edited_pending and exc.rejects_transcript_edit()
                           and last_good.is_file())
-                image_rejected = ((exc.status in (400, 422)
-                                   and (re.search(r"\b(?:image|vision|multimodal)\b", exc.body, re.I)
-                                        or image_input_error(exc.body)))
-                                  or (exc.status == 200 and image_input_error(exc.body)))
                 # A user attachment can fail independently of /compact. For arbitrary transcript edits,
                 # keep reverting first: the edit itself might have injected the invalid image.
-                if (image_rejected and (not revert or "pending_compaction_items" in m)
+                if (exc.rejects_image() and (not revert or "pending_compaction_items" in m)
                         and self.provider.strip_images(self.items)):
                     # A rejected image part poisons every later request, including crash resumes: drop the attachments
                     # and keep going rather than losing the run.

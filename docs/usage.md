@@ -484,6 +484,23 @@ first finishing what it was doing. A response that ends in a command is not cont
 then goes with the command's output, as before. `"mid_turn_steering": false` in `config.json` turns this off,
 `true` turns it on for a gateway that supports it; headless runs never use it.
 
+### WebSocket continuation
+
+To try it in new sessions, set `"websocket_continuation": true` in `~/.freehand/config.json`. This only applies
+where [mid-turn steering](#steering-a-running-response) already uses WebSockets, not in Persistent mode. It does
+not switch HTTP requests to WebSockets. The connection closes when Freehand hands control back to you.
+
+After a tool runs, Freehand checks the connection and compares the new request with the last request and reply.
+If only new items were added, it sends those items and the previous response ID, not the entire history of
+messages, images and tool results. This saves upload bandwidth, **not context space or billed input tokens**.
+A changed prefix (including an expired status message), different settings, a steer or a stale connection
+requires a fresh full request. If the service explicitly rejects a continuation before generation, Freehand
+can send the full request once. An interrupted stream still uses the usual retry limits.
+
+`freehand trace <id>` shows the logical request size and the JSON bytes written for each `WS full` or `WS delta`
+request, excluding framing and connection overhead. A rejected delta and its full retry share a row. `--request N`
+and `--verify` always use the full logical request, not the smaller WebSocket message.
+
 ### Questions from the model
 
 In the terminal, browser and desktop app the model can call `request_user_input` with up to three questions.

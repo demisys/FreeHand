@@ -11,6 +11,7 @@ import socket
 import ssl
 import struct
 import threading
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Callable
@@ -141,8 +142,10 @@ class WebSocket:
             self.close()
             raise
 
-    def send_json(self, obj: Any) -> None:
-        self._send(0x1, json.dumps(obj).encode("utf-8"))
+    def send_json(self, obj: Any) -> int:
+        payload = json.dumps(obj).encode("utf-8")
+        self._send(0x1, payload)
+        return len(payload)
 
     def _send(self, opcode: int, data: bytes) -> None:
         n, mask = len(data), os.urandom(4)
@@ -158,14 +161,38 @@ class WebSocket:
                 raise Closed("the connection is closed")
             self.sock.sendall(head + mask + masked)
 
-    def _read(self, n: int) -> bytes:
+    def _read(self, n: int, deadline: float | None = None) -> bytes:
         while len(self._buf) < n:
+            if deadline is not None:
+                self.sock.settimeout(max(0.001, deadline - time.monotonic()))
             chunk = self.sock.recv(65536)
             if not chunk:
                 raise Closed("the connection closed")
             self._buf += chunk
         out, self._buf = self._buf[:n], self._buf[n:]
         return out
+
+    def ready(self) -> bool:
+        """Before reuse, rule out a half-open connection and stray events from the last request.
+        A failed probe (including a partial frame) means discard, never resume reading this stream."""
+        timeout = self.sock.gettimeout()
+        limit = min(timeout, 3.0) if timeout is not None else 3.0
+        deadline = time.monotonic() + limit
+        nonce = os.urandom(8)
+        try:
+            self.sock.settimeout(limit)
+            self._send(0x9, nonce)
+            while time.monotonic() < deadline:
+                frame, size = self._read(2, deadline)
+                if frame not in (0x89, 0x8A) or size > 125:   # only unmasked, complete ping/pong frames
+                    return False
+                data = self._read(size, deadline)
+                if frame == 0x8A:
+                    return data == nonce and not self._buf
+                self._send(0xA, data)
+            return False
+        finally:
+            self.sock.settimeout(timeout)
 
     def recv_json(self) -> Any:
         message, opcode = b"", 0

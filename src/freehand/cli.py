@@ -969,7 +969,7 @@ def _trace_failure(request: dict, outcome: dict) -> str:
     if detail:
         parts.append(detail)
     if "bytes" in request:
-        parts.append(f"{request['bytes'] / 1024:,.0f} KiB")
+        parts.append(f"logical {request['bytes'] / 1024:,.0f} KiB")
     if "latency_s" in outcome:
         parts.append(f"{outcome['latency_s']:.3f}s")
     if "ts" in outcome:
@@ -1009,10 +1009,14 @@ def cmd_trace(args: argparse.Namespace) -> int:
         return 0
     if args.verify:
         bad = [n for n in r.requests if not r.check(n)]
-        print(f"{len(r.requests) - len(bad)} of {len(r.requests)} requests rebuild exactly as sent"
+        print(f"{len(r.requests) - len(bad)} of {len(r.requests)} requests rebuild exactly from the trace"
               + (f"; these do not: {', '.join(map(str, bad))}" if bad else ""))
         return 1 if bad else 0
     fallbacks = {note["n"]: note for note in r.notes if note.get("kind") == "transport_fallback"}
+    sends: dict[int, list[dict]] = {}
+    for note in r.notes:
+        if note.get("kind") == "websocket_send":
+            sends.setdefault(note["n"], []).append(note)
     edits: dict[int, list[dict]] = {}
     for ev in r.edits:
         edits.setdefault(ev["turn"], []).append(ev)
@@ -1031,12 +1035,17 @@ def cmd_trace(args: argparse.Namespace) -> int:
         # Earlier traces can contain null or numeric strings instead of integer counts.
         what = (f"ok · {int(u.get('input_tokens') or 0):,} in, {int(u.get('output_tokens') or 0):,} out" if o.get("ok")
                 else _trace_failure(rec, o) if o else "no outcome (cut short)")
+        if n in sends and o.get("ok"):
+            what += f" · logical {rec['bytes']:,} B"
+        for send in sends.get(n, []):
+            mode = "delta" if send["incremental"] else "full"
+            what += f" · WS {mode} {send['bytes']:,} B ({send['reason']})"
         if n in fallbacks:
             what += " · WebSocket fallback"
             if detail := _trace_network(fallbacks[n]):
                 what += f" ({detail})"
         print(f"{n:>4}  {rec['turn']:>4}  {rec['items']:>5}  {len(rec['add']):>4}  {what}")
-    print("freehand trace ID --request N prints a request exactly as sent; --verify checks them all.")
+    print("freehand trace ID --request N prints the full logical request; --verify checks them all.")
     return 0
 
 
@@ -1588,7 +1597,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_sessions)
     p = sub.add_parser("trace", help="what each model call of a session was sent and got back")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix; default: the latest session here)")
-    p.add_argument("--request", type=int, help="print request N exactly as it was sent (JSON)")
+    p.add_argument("--request", type=int, help="print the full logical request N (JSON), not a WebSocket delta")
     p.add_argument("--verify", action="store_true", help="rebuild every request and check it against its hash")
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)

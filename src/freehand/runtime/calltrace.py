@@ -14,6 +14,9 @@ removed, so the model must not be able to look it up there. Two files:
          "network": {"transport": "https", "phase": "send", "cause": "ConnectionResetError", "errno": 104}}
                      a WebSocket fallback can precede a successful HTTP response for the same request:
         {"n": 10, "kind": "transport_fallback", "ts": ..., "network": {"transport": "websocket", ...}}
+                     with continuation, record each response.create payload separately from the full logical request:
+        {"n": 11, "kind": "websocket_send", "ts": ..., "incremental": true, "reason": "extension",
+         "items": 1, "bytes": 1573}
                      per context edit, the hashes it removed, added (what the model wrote) and the list after it:
         {"kind": "edit", "ts": ..., "turn": 9, "when": "mid-turn", "removed": [h, ...], "added": [h, ...], "after": [...]}
                      and notes about a request, such as a streamed reasoning summary:
