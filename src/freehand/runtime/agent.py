@@ -239,7 +239,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "file_tools": {"enabled": False},
     "tool_output_max_chars": 40000,
     "image_max_bytes": 4000000,
-    "status_line": True,
+    "status_line": None,
     "max_turns": 1000,
     "max_cost_usd": None,
     "pricing_per_token": None,
@@ -289,7 +289,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
         "websocket_continuation": "reuse the latest WebSocket response within a turn when history only grew",
-        "status_line": "send a one-line status (turn, context size, tokens, cost, elapsed) between model calls",
+        "status_line": "send turn, context size, tokens, cost and elapsed time between calls; null = model default",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
         "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally "
@@ -1197,6 +1197,10 @@ class Agent:
             text = _context_edit.rewind_prompt(text, *self._rewind_costs(),
                                                bash=_python_repl.lifetime(python_repl) == "off")
             text = text.replace("{outputs_path}", str(self.out_dir))
+        if _providers.is_astra_63(self.cfg) and not _providers.model_status_enabled(self.cfg):
+            # Match the stock sentence in session copies too, without changing a rewritten instruction.
+            text = text.replace("After each turn the framework appends one line with the turn number, the current "
+                                "context size, tokens and cost so far, and elapsed time. ", "", 1)
         trim_start, trim_end = _context_edit.example_frame(_python_repl.lifetime(python_repl))
         reasoning_edits = ""
         if (self.provider.name in (_providers.RESPONSES, _providers.CLAUDE)
@@ -3041,11 +3045,12 @@ class Agent:
             self.flush_notes()
             status = self.status_line()
             question = "" if finished else self._rewind_question("after_call")
-            if question and not self.cfg.get("status_line", True):
+            show_status = _providers.model_status_enabled(self.cfg)
+            if question and not show_status:
                 self.append_note(f"[harness] {question}")
             elif question:
                 status += f" | {question}"
-            if not finished and self.cfg.get("status_line", True):
+            if not finished and show_status:
                 if self.provider.name == _providers.RESPONSES:
                     # Keep the next request's reading across restarts without growing the editable history.
                     m["pending_status_line"] = status

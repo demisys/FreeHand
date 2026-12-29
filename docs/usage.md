@@ -490,6 +490,10 @@ To try it in new sessions, set `"websocket_continuation": true` in `~/.freehand/
 where [mid-turn steering](#steering-a-running-response) already uses WebSockets, not in Persistent mode. It does
 not switch HTTP requests to WebSockets. The connection closes when Freehand hands control back to you.
 
+This works best with `gpt-6.3-astra`, which omits the temporary status note by default outside Persistent
+mode. For other Responses models, set `"status_line": false` in the **session's** `config.json` to let
+successive calls extend each other. This is separate from the terminal footer command in your user settings.
+
 After a tool runs, Freehand checks the connection and compares the new request with the last request and reply.
 If only new items were added, it sends those items and the previous response ID, not the entire history of
 messages, images and tool results. This saves upload bandwidth, **not context space or billed input tokens**.

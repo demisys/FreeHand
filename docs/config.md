@@ -811,8 +811,13 @@ The command receives a JSON object on stdin: `session`, `cwd`, `model`, `provide
 `status` (the session's turn status). It is close to the status-line input of Claude Code and Copilot CLI,
 so their status-line commands work with a small adapter. A non-zero exit, a timeout or empty output shows
 nothing and never fails a turn. Like `hooks`, it is read from your own `config.json` only, never from a
-repository, and the model never sees its output. The boolean `status_line` of a session's own `config.json`
-(the note the model sees after every turn) is a different setting and is left unchanged.
+repository, and the model never sees its output.
+
+The `status_line` in a **session's** `config.json` is a different setting. It controls a note to the model
+between calls with the turn number, context size, token counts, cost, elapsed time and feedback after a trim.
+With `null` or no setting, the note is off for `gpt-6.3-astra` on the Responses API outside Persistent mode
+and on otherwise. Set it to `true` or `false` in that session to override the default. This does not affect
+your display, usage accounting, logs or Claude's rewind reminders.
 
 ### Sidebar lists
 

@@ -2419,7 +2419,7 @@ class Interactive:
         window = self.agent.cfg.get("context_window")
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
             self.renderer.notice(f"The context is {100 * self.agent.meta['last_context_tokens'] / window:.0f}% full. "
-                                 "The model sees this too and can trim its transcript; /context lets you do it.", "warn")
+                                 "The model can trim its transcript; /context lets you do it.", "warn")
         return status in ("replied", "done")
 
     # ---- commands --------------------------------------------------------------------------------------------------- #
@@ -2920,7 +2920,10 @@ class Interactive:
                                    initial=offered.index(current) if current in offered else 0, filterable=False)
                 arg = offered[pick] if pick is not None else ""
             if arg in offered:
+                had_status = providers.model_status_enabled(self.agent.cfg)
                 self.set_config("reasoning_effort", arg)
+                if providers.model_status_enabled(self.agent.cfg) != had_status:
+                    self.agent.load_prompt()
             elif arg:
                 self.say(f"{model} takes the effort {efforts_text(offered)}", "err")
             self.say(f"Reasoning effort: {effort_label(self.agent.cfg.get('reasoning_effort'), offered)}")

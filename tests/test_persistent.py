@@ -155,12 +155,34 @@ def test_terminal_effort_selection(tmp_path, monkeypatch):
     h = session.create(tmp_path, interactive=True, overrides={"model": MODEL, "auth": "api_key"})
     terminal = Driver(h, tmp_path)
     try:
+        assert "After each turn the framework appends" not in terminal.app.agent.prompt
         terminal.send("/effort persistent\r")
         wait_until(lambda: "Reasoning effort: persistent" in terminal.out)
         assert terminal.app.agent.cfg["reasoning_effort"] == "persistent"
+        assert "After each turn the framework appends" in terminal.app.agent.prompt
         assert terminal.app.agent.meta["model_calls"] == 0
     finally:
         terminal.quit()
+
+
+def test_status_instructions_follow_effort_and_model_in_controller(tmp_path):
+    from freehand.control import Controller
+
+    h = session.create(tmp_path, interactive=True, overrides={"model": MODEL, "auth": "api_key"})
+    controller = Controller(h, tmp_path, persist_user_defaults=False)
+    try:
+        promise = "After each turn the framework appends"
+        assert promise not in controller.agent.prompt
+        controller.configure("reasoning_effort", "persistent")
+        assert promise in controller.agent.prompt
+        controller.configure("reasoning_effort", "medium")
+        assert promise not in controller.agent.prompt
+        controller.configure("model", "gpt-6.2-astra")
+        assert promise in controller.agent.prompt
+        controller.configure("model", MODEL)
+        assert promise not in controller.agent.prompt
+    finally:
+        controller.close()
 
 
 def test_explicit_persistent_is_not_downgraded_when_auth_changes(tmp_path, monkeypatch):

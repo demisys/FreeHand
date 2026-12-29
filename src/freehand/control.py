@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from freehand import attachments, connections, export, hooks, inputs, questions, session, ui, workbench_state
-from freehand.runtime import imagefiles, osutil
+from freehand.runtime import imagefiles, osutil, providers
 from freehand.runtime.agent import Agent, Cancelled, Resume, SessionBusy, image_part
 from freehand.runtime.context_edit import RESPONSE_CALLS, RESPONSE_RESULTS
 from freehand.snapshots import SnapshotError, Snapshots
@@ -1586,8 +1586,9 @@ class Controller:
         cfg = json.loads(osutil.read_text((self.dir / "config.json")))
         cfg.update(changes)
         session._atomic_write_json(self.dir / "config.json", cfg)
+        had_status = providers.model_status_enabled(self.agent.cfg)
         self.agent.cfg.update(changes)
-        if key in ("progress_updates", "model"):     # the prompt can name prices of the model
+        if key in ("progress_updates", "model") or providers.model_status_enabled(self.agent.cfg) != had_status:
             self.agent.load_prompt()
         self.mine()                                  # a switch of API is journaled
         if self.persist_user_defaults:

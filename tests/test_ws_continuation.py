@@ -25,7 +25,7 @@ def srv():
 
 
 def start(tmp_path, srv, **settings):
-    config = {"mid_turn_steering": True, "websocket_continuation": True, "status_line": False,
+    config = {"mid_turn_steering": True, "websocket_continuation": True,
               "model": "gpt-6.3-astra", "auth": "none", **settings}
     agent = runtime.Agent(make_session(tmp_path, srv.url, **config))
     agent.steerable = True

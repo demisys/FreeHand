@@ -381,6 +381,17 @@ IMAGE_REMOVED = "[harness] an attached image was removed because the API rejecte
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
+def is_astra_63(cfg: dict[str, Any]) -> bool:
+    return (cfg.get("provider") or RESPONSES) == RESPONSES and cfg.get("model") == "gpt-6.3-astra"
+
+
+def model_status_enabled(cfg: dict[str, Any]) -> bool:
+    """A transient reading prevents the next request from extending this one. A session override wins."""
+    if cfg.get("status_line") is not None:
+        return bool(cfg["status_line"])
+    return not is_astra_63(cfg) or cfg.get("reasoning_effort") == "persistent"
+
+
 def python_tool_format(cfg: dict[str, Any]) -> str:
     """The effective format, including after a provider switch or when reading a recorded run."""
     if ((cfg.get("provider") or RESPONSES) == RESPONSES and python_only(cfg.get("python_repl", "off"))
@@ -741,7 +752,7 @@ class Responses:
                  for it in self.sendable(_wire_items(imagefiles.outgoing(agent, self.transcript_format)))
                  if persistent or it.get("type") not in self.TIMING]
         status = agent.meta.get("pending_status_line")
-        if status and cfg.get("status_line", True):
+        if status and model_status_enabled(cfg):
             # Keep even queued messages and attachments in the stable prefix when this reading expires.
             items.append(self.note(status))
         tools = agent.tools

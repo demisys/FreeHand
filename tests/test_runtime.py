@@ -80,6 +80,42 @@ def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     assert m["cost_usd"] == pytest.approx(2 * ((100 * 1e-5 + 900 * 1e-6) + 50 * 5e-5) + 1e-5, rel=0.05)
 
 
+@pytest.mark.parametrize("model,settings,expected", [
+    ("gpt-6.3-astra", {}, False),
+    ("gpt-6.3-astra", {"status_line": True}, True),
+    ("gpt-6.3-astra", {"status_line": False}, False),
+    ("gpt-6.2-astra", {}, True),
+    ("gateway/gpt-6.3-astra", {}, True),
+])
+def test_astra_status_default_and_session_overrides(tmp_path, model, settings, expected):
+    srv = FakeResponses([[call("bash", 1, command="echo hello")], [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url, model=model, **settings)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.meta["pending_status_line"] = "[harness] turn 0 | old reading"
+        assert bool(developer_texts(agent.provider.body(agent, False)["input"])) is expected
+        assert agent.submit("check") == ("replied", "done")
+    finally:
+        srv.close()
+    first, second = srv.requests
+    assert bool(developer_texts(second["input"])) is expected
+    assert first["instructions"] == second["instructions"]
+    assert ("After each turn the framework appends" in first["instructions"]) is expected
+    assert "When the task is done, reply without calling a tool" in first["instructions"]
+    assert "After each turn the framework appends" in (h / "prompt.md").read_text()
+    assert "turn 1 | context 1,000 tokens" in (h / "log" / "harness.log").read_text()
+
+
+def test_astra_preserves_custom_status_instructions(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1", model="gpt-6.3-astra")
+    custom = "After each turn the framework appends a custom report. Keep it."
+    (h / "prompt.md").write_text(custom)
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    assert agent.prompt == custom
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 def test_responses_status_is_only_in_continuation_requests(tmp_path, enabled):
     srv = FakeResponses([[call("bash", 1, command="echo first")], [call("bash", 2, command="echo second")],
