@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import ssl
 import threading
 import time
 import urllib.error
@@ -569,6 +570,10 @@ def _ws_rejected(event: dict[str, Any], error: dict[str, Any], failure: StreamFa
     return INVALID_IMAGE.search(failure.body) is not None
 
 
+def ws_continuation(agent: Any) -> bool:
+    return agent.cfg.get("websocket_continuation") is True and agent.cfg.get("reasoning_effort") != "persistent"
+
+
 class Responses:
     """OpenAI Responses API (also the ChatGPT sign-in route). The transcript is the `input` item list."""
 
@@ -804,19 +809,29 @@ class Responses:
         agent.sending(body, "input")
         if self.steerable(agent):
             ws = _wsclient()
+            if agent._ws_probing:
+                agent.trace.note(agent._req, "websocket_recovery")
             try:
                 return self.send_ws(agent, url, headers, body)
             except ws.HandshakeError as exc:
-                if exc.status in (401, 429) or exc.status >= 500:
-                    raise HTTPStatusError(exc.status, exc.body, _retry_after(exc.headers)) from None
-                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", exc)
+                agent._check_cancel()
+                retry_after = _retry_after(exc.headers)
+                # A transient gateway failure on a probe shouldn't cost the working HTTP request its retries.
+                gateway = (agent._ws_probing and 500 <= exc.status < 600 and retry_after is None
+                           and _auth.error_code(exc.body) not in NON_RETRYABLE_CODES and not overflow(exc))
+                if exc.status in (401, 429) or (exc.status >= 500 and not gateway):
+                    raise HTTPStatusError(exc.status, exc.body, retry_after) from None
+                # Not Implemented and HTTP Version Not Supported are explicit refusals.
+                transient = gateway and exc.status not in (501, 505)
+                agent.fallback_http(f"WebSocket mode refused (HTTP {exc.status}).", exc, recoverable=transient)
             except (ws.Closed, OSError, TimeoutError) as exc:
                 agent._check_cancel()
                 if agent._response_started:
                     # A local failure (e.g. writing the trace) after sending must not start a second generation.
                     raise
                 # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
-                agent.fallback_http(f"WebSocket connection failed ({exc}).", exc)
+                transient = not isinstance(exc, (ssl.SSLCertVerificationError, ws.ProtocolError))
+                agent.fallback_http(f"WebSocket connection failed ({exc}).", exc, recoverable=transient)
         agent._last_transport = "http"
         agent._response_started = False
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
@@ -826,14 +841,16 @@ class Responses:
                                 and isinstance(d.get("output", []), list))
 
 
-    def steerable(self, agent: Any) -> bool:
+    def steerable(self, agent: Any, *, ignore_fallback: bool = False) -> bool:
         """Whether this call goes over the WebSocket mode, where a message typed while the model works steers the
         running response (`response.steer`) instead of waiting for the next call. Only for an interface someone types
         into, and by default only where it exists: the GPT-6 family at OpenAI itself. `mid_turn_steering`: "auto",
         true or false."""
         cfg = agent.cfg
         setting = cfg.get("mid_turn_steering", "auto")
-        if setting in (False, "off") or not getattr(agent, "steerable", False) or getattr(agent, "_ws_off", False):
+        if not ignore_fallback and getattr(agent, "_ws_off", False):
+            return False
+        if setting in (False, "off") or not getattr(agent, "steerable", False):
             return False
         if setting in (True, "on"):
             return True
@@ -844,8 +861,7 @@ class Responses:
     def send_ws(self, agent: Any, url: str, headers: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
         """Borrow the last response's socket only for an exact extension of its input and output.
         Keep hashes, not a second copy of the images or references into the editable transcript."""
-        enabled = (agent.cfg.get("websocket_continuation") is True
-                   and agent.cfg.get("reasoning_effort") != "persistent")
+        enabled = ws_continuation(agent)
         params = {k: v for k, v in body.items() if k != "input"}
         settings = fingerprint([url, headers, response_timeout(agent), params]) if enabled else ""
         items = [fingerprint(item) for item in body["input"]] if enabled else []
@@ -884,6 +900,8 @@ class Responses:
                 try:
                     agent._check_cancel()
                     result, clean = self._exchange_ws(agent, ws, tracker, create, parent, reason if enabled else "")
+                    agent._ws_worked = True
+                    agent._ws_retry_at = None
                     if enabled and clean:
                         output = _ws_output(result)
                         if output:

@@ -501,6 +501,13 @@ A changed prefix (including an expired status message), different settings, a st
 requires a fresh full request. If the service explicitly rejects a continuation before generation, Freehand
 can send the full request once. An interrupted stream still uses the usual retry limits.
 
+Once WebSockets have worked on this service, a temporary connection or upload failure switches to HTTPS.
+After five minutes, the next eligible model call tries a fresh full WebSocket request. No background probes
+run, and HTTPS retries and context summaries never switch transport mid-call. An unsupported endpoint, a
+certificate or protocol error, or a service where WebSockets never worked keeps Freehand on HTTPS until you
+restart or change services. The usual fallback after exhausting stream retries also stays on HTTPS, except
+during a recovery attempt, when Freehand can try again after another five minutes.
+
 `freehand trace <id>` shows the logical request size and the JSON bytes written for each `WS full` or `WS delta`
 request, excluding framing and connection overhead. A rejected delta and its full retry share a row. `--request N`
 and `--verify` always use the full logical request, not the smaller WebSocket message.

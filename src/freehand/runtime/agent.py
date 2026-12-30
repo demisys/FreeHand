@@ -81,6 +81,7 @@ H = Path(os.environ.get("FREEHAND_SESSION", "/freehand"))
 RUNTIME_DIR = Path(__file__).resolve().parent
 RETRY_DELAY_S = 0.2
 CONNECTION_RETRY_DELAY_S = 5.0
+WS_COOLDOWN_S = 300
 NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
 NON_RETRYABLE_CODES = _providers.NON_RETRYABLE_CODES
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
@@ -926,7 +927,7 @@ class Agent:
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
-        self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
+        self._reset_websocket()
         self._service: tuple[Any, ...] | None = None   # as config.json last named it, to notice another process's move
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
@@ -1262,7 +1263,7 @@ class Agent:
         self.edited_pending = False
         self._edit_tail.clear()
         self.trim_model = None
-        self._ws_off = False                           # the old service's refusal, not the new one's
+        self._reset_websocket()
         if before and provider != old:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
@@ -1539,7 +1540,7 @@ class Agent:
         self.request_ends = []
         self.edited_pending = False
         self.context_est = self.trim_model = None
-        self._ws_off = False
+        self._reset_websocket()
 
     def _stage_meta(self, digest: str) -> None:
         self.meta["elapsed_s"] = round(now() - self.meta["t0"], 1)
@@ -1663,15 +1664,30 @@ class Agent:
             self.meta["throttle_wait_s"] += wait
         return True
 
-    def fallback_http(self, detail: str, exc: Exception | None = None) -> None:
+    def _reset_websocket(self) -> None:
+        self._ws_off = False
+        self._ws_worked = False
+        self._ws_retry_at: float | None = None
+
+    @property
+    def _ws_probing(self) -> bool:
+        return not self._ws_off and self._ws_retry_at is not None
+
+    def fallback_http(self, detail: str, exc: Exception | None = None, *, recoverable: bool = False) -> None:
+        probing = self._ws_probing
         self._ws_off = True
+        retry = recoverable and self._ws_worked and _providers.ws_continuation(self)
+        self._ws_retry_at = time.monotonic() + WS_COOLDOWN_S if retry else None
         # A failed upgrade and the HTTP retry can share one request number and a successful outcome.
         if self._req is not None:
             network = _network_details(exc, self._network_trace) if exc else self._network_trace
-            self.trace.note(self._req, "transport_fallback", network=network)
-        message = "Falling back from WebSockets to HTTPS transport."
-        self.log(f"{message} {detail}")
-        self.observe("transport_fallback", message=message, detail=detail[:2000])
+            self.trace.note(self._req, "transport_fallback", network=network,
+                            cooldown_s=WS_COOLDOWN_S if retry else None)
+        # Don't repeat the notice during an outage unless the UI needs to clear partial output or a retry.
+        if not probing or self._response_started or self._retry_waited:
+            message = "Falling back from WebSockets to HTTPS transport."
+            self.log(f"{message} {detail}")
+            self.observe("transport_fallback", message=message, detail=detail[:2000])
         self._requested_at_ms = int(now() * 1000)  # The HTTP retry can reuse the WebSocket trace without sending().
 
     def _network_error(self, exc: BaseException) -> bool:
@@ -1812,6 +1828,22 @@ class Agent:
         return f"{host} answered HTTP {status}: {detail}"
 
     def call_model(self) -> dict[str, Any]:
+        # Only a new foreground call can try WebSockets again, never a nested HTTP retry or a summary.
+        if (self._ws_retry_at is None or self._summary_request or time.monotonic() < self._ws_retry_at
+                or not _providers.ws_continuation(self) or not self.provider.steerable(self, ignore_fallback=True)):
+            return self._call_model()
+        self._check_cancel()
+        self._ws_retry_at = time.monotonic() + WS_COOLDOWN_S
+        self._ws_off = False
+        try:
+            return self._call_model()
+        finally:
+            # Only a WebSocket result or an explicit refusal clears the deadline. Even cancellation
+            # or a terminal error must not leave WebSockets enabled for the next call.
+            if self._ws_retry_at is not None:
+                self._ws_off = True
+
+    def _call_model(self) -> dict[str, Any]:
         persistent = self.cfg.get("reasoning_effort") == "persistent"
         if persistent and not supports_persistent(self.cfg):
             raise ModelError(0, PERSISTENT_UNAVAILABLE)
@@ -1847,6 +1879,9 @@ class Agent:
                 if unreadable > 1:
                     raise last from None
                 reason, status = "the response could not be read", 200
+                if self._ws_probing and self._response_started and retries < limit:
+                    # Spend the existing parse retry on the working transport, not another probe.
+                    self.fallback_http(reason, recoverable=True)
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
@@ -1896,13 +1931,15 @@ class Agent:
                 self._check_cancel()
                 raise
             self._check_cancel()
-            if retries >= limit:
-                if getattr(self, "_last_transport", None) == "websocket" and not getattr(self, "_ws_off", False):
+            # A dropped recovery probe should not make a working HTTP session wait for more WS attempts.
+            if retries >= limit or (self._ws_probing and isinstance(last, StreamInterrupted)):
+                if self._last_transport == "websocket" and not self._ws_off:
                     if retry_after is not None:
                         if not self._backoff(retry_after, reason, retries, status, detail, max_retries=limit):
                             break
-                    self.fallback_http(detail or reason)
-                    retries = 0
+                    self.fallback_http(detail or reason, recoverable=self._ws_probing)
+                    if retries >= limit:
+                        retries = 0
                     continue
                 break
             wait = retry_after if retry_after is not None else retry_delay(retries)

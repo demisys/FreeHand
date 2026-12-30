@@ -36,6 +36,10 @@ class Closed(Exception):
     """The connection ended (a close frame, or the socket went away)."""
 
 
+class ProtocolError(Closed):
+    """A malformed handshake, rather than a transient disconnect."""
+
+
 def _proxy_for(scheme: str, host: str) -> str | None:
     """Return an HTTP(S) proxy URL for *host* when configured and not bypassed by NO_PROXY."""
     if not host or host in ("127.0.0.1", "localhost", "::1") or urllib.request.proxy_bypass(host):
@@ -80,7 +84,7 @@ def _connect(host: str, port: int, scheme: str, timeout: float,
         buf += chunk
         if len(buf) > 65536:
             raw.close()
-            raise Closed("proxy CONNECT response too large")
+            raise ProtocolError("proxy CONNECT response too large")
     first = buf.split(b"\r\n", 1)[0].decode("latin-1")
     parts = first.split()
     code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
@@ -136,7 +140,7 @@ class WebSocket:
             accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
             if got.get("sec-websocket-accept") != accept:
                 self.close()
-                raise Closed("the server's handshake did not match")
+                raise ProtocolError("the server's handshake did not match")
             self.sock.settimeout(timeout)
         except BaseException:
             self.close()
