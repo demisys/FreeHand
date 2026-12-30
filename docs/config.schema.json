@@ -125,6 +125,18 @@
       "description": "Experimental: send only new input on compatible Responses WebSocket requests within a turn.",
       "type": "boolean", "default": false
     },
+    "websocket_fragmentation": {
+      "description": "Experimental: split Responses WebSocket uploads into frames of at most 1 MiB.",
+      "type": "boolean", "default": false
+    },
+    "websocket_compression": {
+      "description": "Experimental: negotiate permessage-deflate on Responses WebSockets.",
+      "type": "boolean", "default": false
+    },
+    "http_zstd": {
+      "description": "Experimental: compress direct ChatGPT Responses HTTP uploads with Python 3.14+ compression.zstd.",
+      "type": "boolean", "default": false
+    },
     "context_window": { "description": "Model context size in tokens.", "type": ["integer", "null"], "minimum": 1 },
     "max_output_tokens": {
       "description": "Requested output token limit.", "type": ["integer", "null"], "minimum": 1

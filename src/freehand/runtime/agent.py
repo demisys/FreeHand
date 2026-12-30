@@ -221,6 +221,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auth": "auto",
     "stream": True,
     "websocket_continuation": False,
+    "websocket_fragmentation": False,
+    "websocket_compression": False,
+    "http_zstd": False,
     "prompt_cache_key": True,
     "reasoning_effort": "high",
     "reasoning_summary": None,
@@ -290,6 +293,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
                                  "the full text is saved under log/outputs/",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
         "websocket_continuation": "reuse the latest WebSocket response within a turn when history only grew",
+        "websocket_fragmentation": "split outgoing WebSocket messages into frames of at most 1 MiB",
+        "websocket_compression": "offer permessage-deflate on Responses WebSockets",
+        "http_zstd": "compress direct ChatGPT Responses HTTP uploads when Python provides compression.zstd",
         "status_line": "send turn, context size, tokens, cost and elapsed time between calls; null = model default",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
@@ -2000,13 +2006,14 @@ class Agent:
                 self._check_cancel()
                 raise
             self._check_cancel()
-            # A dropped recovery probe should not make a working HTTP session wait for more WS attempts.
-            if retries >= limit or (self._ws_probing and isinstance(last, StreamInterrupted)):
+            # A protocol violation rules out this transport, even when it happens during a recovery probe.
+            protocol_error = isinstance(last, _providers.StreamProtocolError)
+            if retries >= limit or protocol_error or (self._ws_probing and isinstance(last, StreamInterrupted)):
                 if self._last_transport == "websocket" and not self._ws_off:
                     if retry_after is not None:
                         if not self._backoff(retry_after, reason, retries, status, detail, max_retries=limit):
                             break
-                    self.fallback_http(detail or reason, recoverable=self._ws_probing)
+                    self.fallback_http(detail or reason, recoverable=self._ws_probing and not protocol_error)
                     if retries >= limit:
                         retries = 0
                     continue

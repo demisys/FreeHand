@@ -63,6 +63,9 @@ own `config.json`.
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
 | `websocket_continuation` | boolean | `false` | [incremental uploads](usage.md#websocket-continuation) (beta) |
+| `websocket_fragmentation` | boolean | `false` | [1 MiB WebSocket frames](usage.md#upload-experiments) |
+| `websocket_compression` | boolean | `false` | [WebSocket permessage-deflate](usage.md#upload-experiments) |
+| `http_zstd` | boolean | `false` | [Zstd for direct ChatGPT HTTP requests](usage.md#upload-experiments) |
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
 | `cache_instructions` | boolean | `false` | let GPT-6.3 Astra cache fixed instructions (see below) |
 | `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |

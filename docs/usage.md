@@ -521,11 +521,29 @@ If the server advertises a WebSocket message size limit, Freehand compares it wi
 1009) before the response starts has the same effect. With continuation enabled, the five-minute cooldown
 applies even if this was the first request: after a trim the history may fit again.
 
-`freehand trace <id>` shows the logical request size and the JSON bytes written for each `WS full` or `WS delta`
-request, excluding framing and connection overhead. A rejected delta and its full retry share a row.
+`freehand trace <id>` shows the logical request size and the JSON bytes before compression for each `WS full`
+or `WS delta` request, excluding framing and connection overhead. A rejected delta and its full retry share a row.
 For a skipped or failed upload, the size marked `planned` is **not** a count of bytes sent. The trace also
 shows advertised limits, close codes, cooldowns and recovery attempts. `--request N` and `--verify` always
 use the full logical request, not the smaller WebSocket message.
+
+### Upload experiments
+
+These settings in `~/.freehand/config.json` are independent and off by default. They apply to new Responses
+sessions. They don't change the transport, what the model sees, or which requests Freehand retries.
+
+- `websocket_fragmentation`: send a large request as **one** WebSocket message in frames of at most 1 MiB each.
+  This doesn't reduce upload size or bypass the message limit. Freehand checks the full JSON size before
+  compression and splits the resulting payload into frames.
+- `websocket_compression`: offer `permessage-deflate` on the WebSocket handshake. If Python lacks `zlib`
+  or the server declines, Freehand sends ordinary JSON. With either WebSocket experiment on,
+  `freehand trace <id>` shows `WS full` or `WS delta` even without continuation, and a frame count for
+  multi-frame uploads. Look for `permessage-deflate` and the compressed payload size, `deflate unavailable`
+  (no `zlib`) or `deflate declined`.
+- `http_zstd`: compress HTTP request bodies with `Content-Encoding: zstd` only for Responses calls to
+  `https://api.openai.com/v1` with a ChatGPT sign-in, including HTTP fallback. This needs Python 3.14+
+  with the standard library's `compression.zstd`; otherwise the request stays uncompressed. The trace
+  shows the encoding and planned body size on eligible calls. Zstd never applies to WebSocket messages.
 
 ### Questions from the model
 

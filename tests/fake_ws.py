@@ -10,6 +10,7 @@ import json
 import queue
 import struct
 import threading
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from fakes import SERVER_POLL_INTERVAL, stream_events
@@ -32,15 +33,18 @@ def _read_frame(rfile):
         n = struct.unpack("!H", rfile.read(2))[0]
     elif n == 127:
         n = struct.unpack("!Q", rfile.read(8))[0]
+    assert b2 & 0x80, "unmasked client frame"
     mask = rfile.read(4)
     data = bytes(b ^ mask[i % 4] for i, b in enumerate(rfile.read(n)))
-    return b1 & 0x0F, data
+    return b1, data
 
 
 class FakeResponsesWS:
     def __init__(self, script, refuse=None):
         self.script = list(script)
         self.upgrade_headers: dict[str, str] = {}
+        self.extensions: list[str] = []
+        self.frames: list[tuple[int, int]] = []  # first byte (FIN, RSV, opcode), payload length
         self.creates: list[dict] = []          # every response.create body
         self.inputs: list[list] = []           # full input after resolving the last response on this connection
         self.connections = self.pings = self.responses = 0
@@ -77,6 +81,7 @@ class FakeResponsesWS:
                     self.end_headers()
                     self.wfile.write(b"no")
                     return
+                srv.extensions.append(self.headers.get("Sec-WebSocket-Extensions", ""))
                 accept = base64.b64encode(hashlib.sha1((self.headers["Sec-WebSocket-Key"] + GUID).encode()).digest())
                 self.send_response(101)
                 self.send_header("Upgrade", "websocket")
@@ -90,16 +95,28 @@ class FakeResponsesWS:
                 inbox: queue.Queue = queue.Queue()
 
                 def reader():
+                    message = bytearray()
+                    compressed = False
                     try:
                         while True:
-                            op, data = _read_frame(self.rfile)
+                            flags, data = _read_frame(self.rfile)
+                            srv.frames.append((flags, len(data)))
+                            op = flags & 0x0F
                             if op == 8:
                                 break
                             if op == 9:
                                 srv.pings += 1
                                 self.wfile.write(srv.pong(data))
-                            if op == 1:
-                                inbox.put(json.loads(data))
+                            if op in (0, 1):
+                                if op == 1:
+                                    compressed = bool(flags & 0x40)
+                                message.extend(data)
+                                if flags & 0x80:
+                                    if compressed:
+                                        decoder = zlib.decompressobj(-15)
+                                        message = decoder.decompress(message + b"\x00\x00\xff\xff")
+                                    inbox.put(json.loads(message))
+                                    message = bytearray()
                     except Exception:  # noqa: BLE001
                         pass
                     finally:

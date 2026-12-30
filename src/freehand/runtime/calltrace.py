@@ -17,11 +17,12 @@ removed, so the model must not be able to look it up there. Two files:
          "network": {"transport": "https", "phase": "send", "cause": "ConnectionResetError", "errno": 104}}
                      a WebSocket fallback can precede a successful HTTP response for the same request:
         {"n": 10, "kind": "transport_fallback", "ts": ..., "network": {"transport": "websocket", ...}}
-                     with continuation, record each response.create payload separately from the full logical request:
+                     with continuation or upload experiments, distinguish JSON size from framed payload bytes:
         {"n": 11, "kind": "websocket_send", "ts": ..., "incremental": true, "reason": "extension",
-         "items": 1, "bytes": 1573}
+         "items": 1, "bytes": 1573, "frames": 1, "payload_bytes": 561, "compression": "permessage-deflate"}
                      planned bytes are NOT bytes sent: a size check or an interrupted write can prevent a full send:
         {"n": 12, "kind": "websocket_send_failed", "ts": ..., "phase": "write", "planned_bytes": 6301523, ...}
+        {"n": 12, "kind": "http_upload", "ts": ..., "encoding": "zstd", "planned_bytes": 3402226}
                      a new attempt after a fallback cooldown (the send and outcome follow as above):
         {"n": 19, "kind": "websocket_recovery", "ts": ...}
                      per context edit, the hashes it removed, added (what the model wrote) and the list after it:
@@ -35,7 +36,7 @@ removed, so the model must not be able to look it up there. Two files:
 A request is its frame (everything but the item list: model, instructions, tools, settings) with the item list put
 back under `key`; the list is the first `keep` items of the previous request's list followed by `add`. Retries and
 the usual append-only growth therefore cost a few hashes per call, and the transcript's items are stored once however
-often they are sent. `sha` is the sha256 of json.dumps(request), the bytes sent over HTTP, so rebuild() can be checked.
+often they are sent. `sha` is the sha256 of json.dumps(request) before compression, so rebuild() can be checked.
 
 Nothing here is shown to the model; the record only grows (resumed sessions continue it).
 """

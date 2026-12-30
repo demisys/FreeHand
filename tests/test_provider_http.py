@@ -1,19 +1,22 @@
 """Provider HTTP headers on the wire, including the standalone runtime copied into containers."""
 from __future__ import annotations
 
+import io
+import json
 import os
 import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from fake_providers import FakeChat, _Server
 from fakes import FakeResponses, make_session, meta, say, send_json
 from freehand import __version__, cli
-from freehand.runtime import agent as runtime, auth, providers
+from freehand.runtime import agent as runtime, auth, calltrace, providers
 
 
 @pytest.mark.parametrize("provider", ["openai-chat", "openai-responses"])
@@ -193,3 +196,44 @@ def test_reasoning_check_sends_the_user_agent(tmp_path):
         srv.close()
     agents = [{k.lower(): v for k, v in h.items()}.get("user-agent") for h in srv.headers]
     assert agents == [f"freehand/{__version__}"] * 2
+
+
+@pytest.mark.parametrize("enabled,kind,base,available", [
+    (True, "chatgpt", auth.RESOURCE, True),
+    (True, "chatgpt", auth.RESOURCE, False),
+    (False, "chatgpt", auth.RESOURCE, True),
+    (True, "api_key", auth.RESOURCE, True),
+    (True, "chatgpt", "https://gateway.invalid/v1", True),
+])
+def test_http_zstd_only_for_direct_plan_requests(tmp_path, monkeypatch, enabled, kind, base, available):
+    eligible = enabled and kind == "chatgpt" and base == auth.RESOURCE
+    if eligible and available:
+        zstd = pytest.importorskip("compression.zstd")
+    if not available:
+        monkeypatch.setitem(sys.modules, "compression.zstd", None)
+    agent = runtime.Agent(make_session(tmp_path, base, auth="none", http_zstd=enabled))
+    agent.start()
+    agent.items.append(agent.provider.note("tool output " * 10000))
+    opener = Mock()
+    response = io.BytesIO(b'{"status":"completed","output":[]}')
+    response.headers = {"Content-Type": "application/json"}
+    opener.open.return_value = response
+    monkeypatch.setattr(providers, "_abortable_opener", lambda *args: opener)
+    agent.provider.send(agent, None, kind)
+    opener.open.assert_called_once()
+    req = opener.open.call_args.args[0]
+    trace = calltrace.Reader(agent.trace.dir)
+    data = json.dumps(trace.body(1)).encode()
+    assert trace.check(1) and req.full_url == base + "/responses"
+    encoding = req.get_header("Content-encoding")
+    if eligible and available:
+        assert encoding == "zstd" and len(req.data) < len(data)
+        assert zstd.decompress(req.data) == data
+    else:
+        assert encoding is None and req.data == data
+    uploads = [note for note in trace.notes if note["kind"] == "http_upload"]
+    if eligible:
+        upload, = uploads
+        assert upload["encoding"] == (encoding or "identity") and upload["planned_bytes"] == len(req.data)
+    else:
+        assert not uploads

@@ -1002,6 +1002,12 @@ def _trace_ws_send(send: dict) -> str:
         details.append(f"limit {limit:,} B")
     if send["kind"] == "websocket_send":
         status = f"{send['bytes']:,} B"
+        if send.get("compression") == "permessage-deflate":
+            details.append(f"permessage-deflate {send['payload_bytes']:,} B")
+        elif send.get("compression") in ("declined", "unavailable"):
+            details.append(f"deflate {send['compression']}")
+        if send.get("frames", 1) > 1:
+            details.append(f"{send['frames']} frames")
     else:
         status = "not sent" if send.get("phase") == "preflight" else "write failed"
         if send.get("planned_bytes") is not None:
@@ -1048,6 +1054,7 @@ def cmd_trace(args: argparse.Namespace) -> int:
         return 1 if bad else 0
     fallbacks = {note["n"]: note for note in r.notes if note.get("kind") == "transport_fallback"}
     recoveries = {note["n"] for note in r.notes if note.get("kind") == "websocket_recovery"}
+    http_uploads = {note["n"]: note for note in r.notes if note.get("kind") == "http_upload"}
     sends: dict[int, list[dict]] = {}
     for note in r.notes:
         if note.get("kind") in ("websocket_send", "websocket_send_failed"):
@@ -1082,6 +1089,9 @@ def cmd_trace(args: argparse.Namespace) -> int:
                 what += f" ({detail})"
             if cooldown := fallbacks[n].get("cooldown_s"):
                 what += f" · cooldown {cooldown}s"
+        if upload := http_uploads.get(n):
+            encoding = "zstd" if upload.get("encoding") == "zstd" else "uncompressed"
+            what += f" · HTTP {encoding} {upload['planned_bytes']:,} B planned"
         print(f"{n:>4}  {rec['turn']:>4}  {rec['items']:>5}  {len(rec['add']):>4}  {what}")
     print("freehand trace ID --request N prints the full logical request; --verify checks them all.")
     return 0

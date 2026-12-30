@@ -31,6 +31,7 @@ import math
 import os
 import re
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -166,6 +167,10 @@ class StreamFailure(Exception):
 
 class StreamInterrupted(Exception):
     """The stream ended before its final event; the request did not succeed."""
+
+
+class StreamProtocolError(StreamInterrupted):
+    """A malformed WebSocket reply; retrying the same protocol won't help."""
 
 
 class StreamStalled(TimeoutError):
@@ -960,7 +965,9 @@ class Responses:
                 agent.fallback_http(f"WebSocket connection failed ({exc}).", exc, recoverable=transient)
         agent._last_transport = "http"
         agent._response_started = False
-        out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
+        # This is a backend-specific HTTP feature, not a WebSocket extension or an API-key default.
+        zstd = cfg.get("http_zstd") is True and kind == "chatgpt" and url == _auth.RESOURCE + "/responses"
+        out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream), zstd)
         # read_stream returns only a completed or incomplete response; a service that ignored "stream" (or a JSON
         # route) answers with one object, which must be one too.
         return check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")
@@ -989,7 +996,10 @@ class Responses:
         Keep hashes, not a second copy of the images or references into the editable transcript."""
         enabled = ws_continuation(agent)
         params = {k: v for k, v in body.items() if k != "input"}
-        settings = fingerprint([url, headers, response_timeout(agent), params]) if enabled else ""
+        fragmentation = agent.cfg.get("websocket_fragmentation") is True
+        compression = agent.cfg.get("websocket_compression") is True
+        settings = (fingerprint([url, headers, response_timeout(agent), params, fragmentation, compression])
+                    if enabled else "")
         items = [fingerprint(item) for item in body["input"]] if enabled else []
         request = {k: v for k, v in params.items() if k not in ("stream", "background")}
         request["type"] = "response.create"
@@ -997,7 +1007,7 @@ class Responses:
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
             parent, self._parent = self._parent, None
-            reason = "initial" if enabled else ""
+            reason = "initial" if enabled or fragmentation or compression else ""
             if parent is not None:
                 try:
                     reason = parent.mismatch(settings, items, tracker)
@@ -1020,11 +1030,12 @@ class Responses:
                     opened = time.time()
                     ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
                                           timeout=response_timeout(agent), on_socket=tracker.track,
-                                          check_cancel=getattr(agent, "_check_cancel", None))
+                                          check_cancel=getattr(agent, "_check_cancel", None),
+                                          fragmentation=fragmentation, compression=compression)
                     create = {**request, "input": body["input"]}
                 try:
                     agent._check_cancel()
-                    result, clean = self._exchange_ws(agent, ws, tracker, create, parent, reason if enabled else "")
+                    result, clean = self._exchange_ws(agent, ws, tracker, create, parent, reason)
                     agent._ws_worked = True
                     agent._ws_retry_at = None
                     if enabled and clean:
@@ -1096,7 +1107,8 @@ class Responses:
             agent._network_trace["phase"] = "response"
             if reason:
                 agent.trace.note(agent._req, "websocket_send", incremental=incremental, reason=reason,
-                                 items=len(request["input"]), bytes=size, limit_bytes=ws.max_message_bytes)
+                                 items=len(request["input"]), bytes=size, limit_bytes=ws.max_message_bytes,
+                                 frames=ws.last_frames, payload_bytes=ws.last_payload_bytes, compression=ws.compression)
             watch.start()
             while True:
                 try:
@@ -1104,6 +1116,8 @@ class Responses:
                 except (ws_mod.Closed, OSError) as exc:
                     if watch.fired:       # like a silent socket: a retry here, not the fallback to HTTP
                         raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
+                    if isinstance(exc, ws_mod.ProtocolError):
+                        raise StreamProtocolError(f"WebSocket protocol error ({exc}).") from None
                     if isinstance(exc, ws_mod.Closed) and exc.code is not None:
                         _ws_close(agent, exc.code, started)
                     raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None
@@ -1365,9 +1379,22 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
         backend.connect_tcp = connect_tcp
 
 
-def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:
+def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any,
+          use_zstd: bool = False) -> dict[str, Any]:
     """POST a JSON body; read a stream when one was asked for (the ChatGPT route sends no Content-Type), else JSON."""
-    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
+    data = json.dumps(body).encode("utf-8")
+    if use_zstd:
+        if sys.version_info >= (3, 14):
+            try:
+                import compression.zstd as zstd
+            except ImportError:
+                pass  # Optional even on Python 3.14, e.g. in minimal container builds.
+            else:
+                data = zstd.compress(data, level=3)
+                headers = {**headers, "Content-Encoding": "zstd"}
+        agent.trace.note(agent._req, "http_upload", encoding=headers.get("Content-Encoding", "identity"),
+                         planned_bytes=len(data))
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     if not req.has_header("User-agent"):
         req.add_header("User-Agent", agent.user_agent)
     try:

@@ -74,6 +74,12 @@ def test_custom_tool_continues_then_recovers_a_rejected_parent(tmp_path, srv):
     assert not srv.http and agent.meta["tool_calls"] == 2 and agent.meta["model_calls"] == 3
 
 
+@pytest.mark.parametrize("key", ["websocket_fragmentation", "websocket_compression", "http_zstd"])
+def test_upload_experiments_are_opt_in(tmp_path, key):
+    assert not session.new_config(tmp_path, interactive=True).get(key)
+    assert session.new_config(tmp_path, interactive=True, settings={key: True})[key] is True
+
+
 def test_continuation_is_opt_in(tmp_path):
     assert not session.new_config(tmp_path, interactive=True).get("websocket_continuation")
     settings = {"websocket_continuation": True}

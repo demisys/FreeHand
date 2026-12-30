@@ -1,10 +1,14 @@
 """Transport recovery between Responses calls, using a local server and a controlled cooldown clock."""
 from __future__ import annotations
 
+import importlib.util
 import json
+import random
 import socket
 import ssl
 import struct
+import sys
+import zlib
 from unittest.mock import Mock
 
 import pytest
@@ -498,3 +502,330 @@ def test_failed_send_checks_only_pending_socket_data_and_honors_cancel(session, 
             agent.call_model()
             assert notes(agent, "transport_fallback")[0]["network"]["close_code"] == 1009
             assert len(srv.http) == 1
+
+
+MIB = 1 << 20
+EXTENSIONS = "Sec-WebSocket-Extensions"
+
+
+@pytest.mark.parametrize("size,enabled,frames", [
+    (MIB + 1, False, [(0x81, MIB + 1)]),
+    (MIB, True, [(0x81, MIB)]),
+    (MIB + 1, True, [(0x01, MIB), (0x80, 1)]),
+    (2 * MIB, True, [(0x01, MIB), (0x80, MIB)]),
+    (2 * MIB + 1, True, [(0x01, MIB), (0x00, MIB), (0x80, 1)]),
+])
+def test_fragmentation_preserves_one_json_message(session, size, enabled, frames):
+    agent, srv, _ = session
+    agent.cfg.update(websocket_fragmentation=enabled, websocket_continuation=False)
+    agent.items.append(agent.provider.note(""))
+    agent.items[-1]["content"][0]["text"] = "x" * (size - full_bytes(agent))
+    srv.upgrade_headers[LIMIT_HEADER] = str(size)
+    agent.call_model()
+    assert srv.frames == frames and srv.extensions == [""]
+    request, = srv.creates
+    assert request["input"] == agent.items and not srv.http
+    if enabled:
+        sent, = notes(agent, "websocket_send")
+        assert sent["bytes"] == sent["payload_bytes"] == size and sent["frames"] == len(frames)
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_deflate_only_when_negotiated_and_fragment_the_encoded_delta(session, accepted):
+    agent, srv, _ = session
+    agent.cfg.update(websocket_fragmentation=True, websocket_compression=True)
+    if accepted:
+        srv.upgrade_headers[EXTENSIONS] = "permessage-deflate; client_no_context_takeover"
+    extend(agent)
+    image = runtime.image_part(b"\x89PNG\r\n\x1a\n" + random.Random(123).randbytes(MIB + 8192))
+    agent.items.append(agent.provider.user([image]))
+    agent.call_model()
+    assert len(srv.extensions) == 1 and "permessage-deflate" in srv.extensions[0]
+    assert srv.frames[0][0] == (0xC1 if accepted else 0x81)
+    assert srv.frames[1:3] == [(0x89, 8), (0x41 if accepted else 0x01, MIB)]  # ping, text
+    assert srv.frames[3][0] == 0x80 and 0 < srv.frames[3][1] < MIB
+    assert srv.creates[-1]["previous_response_id"] == "resp1"
+    assert srv.creates[-1]["input"] == agent.items[-2:]
+    full, delta = notes(agent, "websocket_send")
+    assert full["frames"] == 1 and delta["frames"] == 2
+    assert delta["compression"] == ("permessage-deflate" if accepted else "declined")
+    assert delta["bytes"] == len(json.dumps(srv.creates[-1]).encode())
+    assert delta["payload_bytes"] == MIB + srv.frames[3][1]
+    assert (delta["payload_bytes"] < delta["bytes"]) is accepted
+    reader = calltrace.Reader(agent.trace.dir)
+    assert reader.check(2) and reader.body(2)["input"] == srv.inputs[-1]
+
+
+def test_experimental_upload_settings_invalidate_parent(session):
+    agent, srv, _ = session
+    extend(agent)
+    agent.cfg["websocket_fragmentation"] = True
+    extend(agent)
+    agent.cfg["websocket_compression"] = True
+    agent.call_model()
+    assert srv.connections == 3 and "permessage-deflate" in srv.extensions[-1]
+    assert all("previous_response_id" not in create for create in srv.creates)
+
+
+def test_deflate_does_not_bypass_message_preflight(session):
+    agent, srv, _ = session
+    agent.cfg.update(websocket_fragmentation=True, websocket_compression=True)
+    srv.upgrade_headers.update({EXTENSIONS: "permessage-deflate", LIMIT_HEADER: str(MIB)})
+    agent.items.append(agent.provider.note("A" * MIB))
+    agent.call_model()
+    assert "permessage-deflate" in srv.extensions[0] and not srv.frames and len(srv.http) == 1
+    skipped, = notes(agent, "websocket_send_failed")
+    assert skipped["phase"] == "preflight" and skipped["planned_bytes"] == full_bytes(agent)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_unavailable_zlib_still_uses_plain_websockets(session, monkeypatch, enabled):
+    agent, srv, _ = session
+    spec = importlib.util.spec_from_file_location(wsclient.__name__, wsclient.__file__)
+    client = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "zlib", None)
+        spec.loader.exec_module(client)
+    monkeypatch.setattr(providers, "_wsclient", lambda: client)
+    agent.cfg["websocket_compression"] = enabled
+    agent.call_model()
+    assert srv.extensions == [""] and srv.frames[0][0] == 0x81 and not srv.http
+    sent, = notes(agent, "websocket_send")
+    assert sent.get("compression") == ("unavailable" if enabled else None)
+
+
+@pytest.mark.parametrize("bits", ['"8"', '"13"', "15", r'"1\5"', r'"\1\5"', r'"\13"', r'"\8"'])
+def test_server_window_bits_can_be_quoted(session, bits):
+    agent, srv, _ = session
+    agent.cfg["websocket_compression"] = True
+    srv.upgrade_headers[EXTENSIONS] = f"permessage-deflate; server_max_window_bits = {bits}; server_no_context_takeover"
+    agent.call_model()
+    assert not srv.http and srv.frames[0][0] == 0xC1
+
+
+@pytest.mark.parametrize("extension", ["permessage-zstd", "permessage-deflate, permessage-deflate",
+                                       "permessage-deflate; client_max_window_bits=9",
+                                       r'permessage-deflate; server_max_window_bits=1\5',
+                                       r'permessage-deflate; server_max_window_bits="1\\5"',
+                                       r'permessage-deflate; server_max_window_bits="\15\"',
+                                       r'permessage-deflate; server_max_window_bits="0\8"',
+                                       r'permessage-deflate; server_max_window_bits="1\6"',
+                                       r'permessage-deflate; server_max_window_bits="\8"; server_max_window_bits=8',
+                                       r'permessage-deflate; client_max_window_bits="1\5"',
+                                       'permessage-deflate; server_max_window_bits="10',
+                                       'permessage-deflate; server_max_window_bits="08"',
+                                       'permessage-deflate; server_max_window_bits="16"',
+                                       'permessage-deflate; server_max_window_bits="9"; server_max_window_bits=9',
+                                       "permessage-deflate; server_no_context_takeover=1"])
+def test_invalid_compression_response_falls_back_before_upload(session, extension):
+    agent, srv, _ = session
+    agent.cfg["websocket_compression"] = True
+    srv.upgrade_headers[EXTENSIONS] = extension
+    agent.call_model()
+    assert not srv.frames and len(srv.http) == 1 and agent._ws_off
+
+
+def deflated_frame(encoder, event, fragmented=False):
+    data = encoder.compress(json.dumps(event).encode()) + encoder.flush(zlib.Z_SYNC_FLUSH)
+    data = data[:-4]
+    assert len(data) < 126
+    if fragmented:
+        return b"\x41\x02" + data[:2] + b"\x8a\x00" + bytes([0x80, len(data) - 2]) + data[2:]
+    return bytes([0xC1, len(data)]) + data
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+def test_compressed_events_with_fragmentation_and_optional_server_context(session, takeover):
+    agent, srv, _ = session
+    agent.cfg["websocket_compression"] = True
+    srv.upgrade_headers[EXTENSIONS] = "permessage-deflate" + ("" if takeover else "; server_no_context_takeover")
+    encoder = zlib.compressobj(wbits=-15)
+    frame = deflated_frame(encoder, {"type": "response.created", "response": {"id": "response-id"}})
+    error = {"type": "error", "response_id": "response-id",
+             "error": {"code": "invalid_request_error", "message": "Request blocked."}}
+    frame += deflated_frame(encoder if takeover else zlib.compressobj(wbits=-15), error, fragmented=True)
+    srv.script.insert(0, frame)
+    with pytest.raises(runtime.ModelError) as exc:
+        agent.call_model()
+    assert exc.value.code == "invalid_request_error" and len(srv.creates) == 1
+    assert not agent._sleep.called and not srv.http
+
+
+def test_failed_continuation_frame_preserves_compressed_provider_error(session, monkeypatch):
+    agent, srv, _ = session
+    agent.cfg.update(websocket_fragmentation=True, websocket_compression=True)
+    srv.upgrade_headers[EXTENSIONS] = "permessage-deflate"
+    monkeypatch.setattr(wsclient, "FRAGMENT_BYTES", 256)
+    send_frame = wsclient.WebSocket._send_frame
+    writes = []
+
+    def fail_second(ws, flags, data):
+        writes.append(flags)
+        if len(writes) == 1:
+            return send_frame(ws, flags, data)
+        error = {"type": "error", "error": {"code": "authentication_error"}}
+        ws._buf = deflated_frame(zlib.compressobj(wbits=-15), error)
+        raise BrokenPipeError()
+
+    monkeypatch.setattr(wsclient.WebSocket, "_send_frame", fail_second)
+    with pytest.raises(runtime.ModelError) as exc:
+        agent.call_model()
+    assert writes[0] == 0x41 and len(writes) == 2 and writes[1] & 0x0F == 0
+    assert exc.value.code == "authentication_error" and not srv.http and not srv.creates
+    assert not notes(agent, "websocket_send")
+    failed, = notes(agent, "websocket_send_failed")
+    assert failed["phase"] == "write" and failed["planned_bytes"] == full_bytes(agent)
+
+
+def test_pending_deflate_is_bounded_by_scan_budget(session, monkeypatch):
+    agent, srv, _ = session
+    agent.cfg["websocket_compression"] = True
+    srv.upgrade_headers[EXTENSIONS] = "permessage-deflate"
+    compressor = zlib.compressobj(wbits=-15)
+    data = compressor.compress(json.dumps({"type": "error", "error": {"code": "authentication_error"},
+                                           "detail": "a" * 70000}).encode())
+    data += compressor.flush(zlib.Z_SYNC_FLUSH)[:-4]
+    fail_write(monkeypatch, b"\xc1\x7e" + struct.pack("!H", len(data)) + data)
+    agent.call_model()
+    assert len(srv.http) == 1 and not srv.creates
+
+
+def test_invalid_or_oversized_compressed_message_is_not_a_json_reply(session, monkeypatch):
+    _, srv, _ = session
+    srv.upgrade_headers[EXTENSIONS] = "permessage-deflate"
+    monkeypatch.setattr(wsclient, "MAX_INFLATED_BYTES", 1024)
+    for data in (b"\xc1\x01\xff", deflated_frame(zlib.compressobj(wbits=-15), {"text": "x" * 4096}),
+                 b"\x41\x00\xc0\x00", b"\xc9\x00"):
+        ws = wsclient.WebSocket(srv.url, {}, timeout=2, compression=True)
+        try:
+            ws._buf = data
+            with pytest.raises(wsclient.ProtocolError):
+                ws.recv_json()
+        finally:
+            ws.close()
+
+
+@pytest.mark.parametrize("delta,limit", [(False, 5), (True, 5), (False, 0)])
+def test_protocol_error_after_upload_goes_directly_to_http(session, delta, limit):
+    agent, srv, clock = session
+    agent.cfg.update(websocket_compression=True, stream_max_retries=limit)
+    srv.upgrade_headers[EXTENSIONS] = "permessage-deflate"
+    if delta:
+        extend(agent)
+    srv.script.insert(0, b"\xc1\x01\xff")
+    agent.call_model()
+    assert len(srv.creates) == 1 + delta and ("previous_response_id" in srv.creates[-1]) == delta
+    assert len(srv.http) == 1 and srv.http[0]["input"] == srv.inputs[-1]
+    assert not agent._sleep.called and fallback_notice_count(agent) == 1
+    responses = calltrace.Reader(agent.trace.dir).responses
+    failed = responses[1 + delta][0]
+    assert not failed["ok"] and failed["network"]["phase"] == "response"
+    assert "protocol" in failed["error_type"].lower() and responses[2 + delta][0]["ok"]
+    clock.return_value = 3600
+    agent.call_model()
+    assert len(srv.http) == 2 and agent._ws_off
+
+
+def test_protocol_error_during_probe_clears_partial_reply_and_stops_recovery(due):
+    agent, srv, clock = due
+    created = _frame({"type": "response.created", "response": {"id": "r2"}})
+    partial = _frame({"type": "response.output_text.delta", "delta": "unfinished"})
+    srv.script.insert(0, created + partial + b"\xc9\x00")  # RSV1 on a ping
+    agent.call_model()
+    assert len(srv.http) == 2 and fallback_notice_count(agent) == 2 and not agent._sleep.called
+    clock.return_value = 600
+    agent.call_model()
+    assert len(srv.http) == 3 and len(srv.creates) == 2 and agent._ws_off
+
+
+def test_cancel_takes_priority_over_protocol_fallback(session, monkeypatch):
+    agent, srv, _ = session
+
+    def fail(ws):
+        agent.cancel()
+        raise wsclient.ProtocolError("invalid compressed event")
+
+    monkeypatch.setattr(wsclient.WebSocket, "recv_json", fail)
+    with pytest.raises(runtime.Cancelled):
+        agent.call_model()
+    assert not agent._ws_off and not srv.http and not notes(agent, "transport_fallback")
+
+
+def final_deflate_frame(event, suffix):
+    encoder = zlib.compressobj(wbits=-15)
+    data = encoder.compress(json.dumps(event).encode()) + encoder.flush() + suffix
+    assert len(data) < 126
+    return bytes([0xC1, len(data)]) + data
+
+
+@pytest.fixture
+def deflate_socket(session):
+    _, srv, _ = session
+    srv.upgrade_headers[EXTENSIONS] = "permessage-deflate"
+    ws = wsclient.WebSocket(srv.url, {}, timeout=2, compression=True)
+    try:
+        yield ws
+    finally:
+        ws.close()
+
+
+@pytest.mark.parametrize("suffix,valid", [
+    (b"\x00", True), (b"\x01", True), (b"\x08", True), (b"\x09", True), (b"\xf8", True), (b"\xf9", True),
+    (b"", False), (b"\x02", False), (b"\x04", False), (b"\x06", False), (b"\xff", False),
+    (b"\x00junk", False), (b"\x09\x00", False), (b"\x09junk", False),
+])
+def test_final_deflate_block_must_end_with_empty_stored_block(deflate_socket, suffix, valid):
+    event = {"type": "response.completed", "response": {"id": "r1"}}
+    ws = deflate_socket
+    ws._buf = final_deflate_frame(event, suffix)
+    if valid:
+        assert ws.recv_json() == event
+        ws._buf = deflated_frame(zlib.compressobj(wbits=-15), event)
+        assert ws.recv_json() == event
+    else:
+        with pytest.raises(wsclient.ProtocolError):
+            ws.recv_json()
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("suffix,valid", [(b"\x00", True), (b"\x09", True), (b"\x00junk", False), (b"\x09junk", False)])
+def test_deflate_checks_whole_payload_before_accepting_an_error(session, monkeypatch, pending, suffix, valid):
+    agent, srv, _ = session
+    agent.cfg["websocket_compression"] = True
+    srv.upgrade_headers[EXTENSIONS] = "permessage-deflate"
+    event = {"type": "error", "error": {"code": "authentication_error"}}
+    frame = final_deflate_frame(event, suffix)
+    if pending:
+        fail_write(monkeypatch, frame)
+    else:
+        srv.script.insert(0, frame)
+    if valid:
+        with pytest.raises(runtime.ModelError) as exc:
+            agent.call_model()
+        assert exc.value.code == "authentication_error" and not srv.http
+    else:
+        agent.call_model()
+        assert len(srv.http) == 1
+
+
+@pytest.mark.parametrize("payload", [
+    b"\x00\x09\x00\xf6\xffHello",  # Truncated stored data must not consume the appended flush tail.
+    b"\x00\x02\x00\xfd\xff{}",     # Decodes to complete JSON but is missing the empty block header.
+    b"",                            # Even an empty message needs a block.
+])
+def test_deflate_requires_a_complete_flush_boundary(deflate_socket, payload):
+    with pytest.raises(wsclient.ProtocolError):
+        deflate_socket._inflate(payload, 32)
+
+
+def test_deflate_empty_stored_block_can_itself_be_final(deflate_socket):
+    # A compressor can finish with an empty stored block, so no extra one is needed (RFC 7692 §7.2.1).
+    assert deflate_socket._inflate(b"\x00\x02\x00\xfd\xff{}\x01", 2) == b"{}"
+
+
+def test_deflate_limit_at_flush_boundary_and_takeover(deflate_socket):
+    # RFC 7692 7.2.3.2: the second message refers to the first message's history.
+    assert deflate_socket._inflate(bytes.fromhex("f2 48 cd c9 c9 07 00"), 5) == b"Hello"
+    assert deflate_socket._inflate(bytes.fromhex("f2 00 11 00 00"), 5) == b"Hello"
+    with pytest.raises(wsclient.ProtocolError):
+        deflate_socket._inflate(bytes.fromhex("f2 00 11 00 00"), 4)

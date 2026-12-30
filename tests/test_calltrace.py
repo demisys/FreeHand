@@ -287,6 +287,27 @@ def test_trace_distinguishes_full_input_from_websocket_payloads(tmp_path, capsys
     assert json.loads(capsys.readouterr().out) == body
 
 
+def test_trace_shows_upload_encoding_separately_from_logical_bytes(tmp_path, capsys):
+    from freehand import cli, session
+    d = session.create(tmp_path, interactive=True)
+    trace = calltrace.Trace(calltrace.trace_dir(d))
+    n = trace.request({"input": ["foo"]}, "input", 1)
+    trace.note(n, "websocket_send", incremental=True, reason="extension", items=1, bytes=1638400,
+               payload_bytes=1100000, compression="permessage-deflate", frames=2)
+    trace.response(n, True)
+    n = trace.request({"input": ["bar"]}, "input", 2)
+    trace.note(n, "http_upload", encoding="zstd", planned_bytes=4096)
+    trace.response(n, True)
+    n = trace.request({"input": ["baz"]}, "input", 3)
+    trace.note(n, "websocket_send", incremental=False, reason="initial", items=1, bytes=512, compression="unavailable")
+    trace.response(n, True)
+    assert cli.main(["trace", d.name]) == 0
+    out = capsys.readouterr().out
+    assert "WS delta 1,638,400 B" in out and "permessage-deflate 1,100,000 B" in out and "2 frames" in out
+    assert "HTTP zstd 4,096 B planned" in out
+    assert "deflate unavailable" in out
+
+
 def test_removing_a_session_removes_its_trace(tmp_path):
     from freehand import cli, session
     d = session.create(tmp_path, interactive=True)
