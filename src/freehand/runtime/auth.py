@@ -102,7 +102,7 @@ def jwt_claims(token: str) -> dict[str, Any]:
 def error_code(body: str) -> str | None:
     try:
         data = json.loads(body)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None

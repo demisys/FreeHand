@@ -72,6 +72,187 @@ def test_unrelated_stream_validation_keeps_its_retry_budget(runner):
     assert agent.edited_pending is True
 
 
+@pytest.mark.parametrize("code,attempts", [("invalid_request_error", 1), ("server_error", 2)])
+def test_server_error_without_message_does_not_dump_event_or_untrusted_metadata(runner, code, attempts):
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg.update(stream_max_retries=1)
+    error = {"code": code, "param": "input[0]: fixture-private", "type": "fixture-private " * 100}
+    event = {"type": "error", "sequence_number": "fixture-private", "response_id": "resp_1\nfixture-private",
+             "request_id": {"name": "fixture-private"}, "error": error}
+
+    def failed(agent):
+        return mod._providers.read_stream([f"data: {json.dumps(event)}\n".encode(), b"\n"])
+
+    script([failed] * attempts)
+    status, summary = agent.submit("hello")
+    assert status == "error" and code in summary and len(sends) == attempts
+    assert "fixture-private" not in summary and "no details" in summary
+    assert all("fixture-private" not in str(data) for kind, data in events if kind in ("log", "retry"))
+
+
+@pytest.mark.parametrize("code,rejected", [
+    ("server_overloaded", False), ("policy_capacity_unavailable", False), ("rate_limit_exceeded", False),
+    (429, False), ("429.0", False), (503, False), ("503.0", False), (400, True), ("invalid_request_error", True),
+    (" 503 ", False), ("\trate_limit_error\n", False),
+])
+def test_gateway_service_error_code_takes_precedence_over_generic_type(runner, code, rejected):
+    mod, agent, waits, _, sends, script = runner
+    agent.cfg["stream_max_retries"] = 0
+    event = {"type": "error", "error": {"code": code, "type": "invalid_request_error", "message": "Try later"}}
+
+    def failed(agent):
+        return mod.read_stream([f"data: {json.dumps(event)}\n".encode(), b"\n"])
+
+    script([failed])
+    status, summary = agent.submit("hello")
+    assert status == "error" and len(sends) == 1 and not waits
+    assert str(code).strip() in summary and "invalid_request_error" in summary and "Try later" in summary
+    assert ("rejected the request" if rejected else "reported an error") in summary
+
+
+@pytest.mark.parametrize("websocket", [False, True])
+@pytest.mark.parametrize("kind", ["error", "response.failed"])
+@pytest.mark.parametrize("code", ["server_error", "invalid_request_error"])
+def test_deep_gateway_message_cannot_interrupt_retry_handling(runner, websocket, kind, code):
+    mod, agent, waits, events, sends, script = runner
+    # The JSON recursion limit varies across supported Pythons. Exercise broken and balanced embedded JSON.
+    message = 'Gateway: {"x":' + "[" * 300_000
+    if code == "invalid_request_error":
+        message += "]" * 300_000 + "}"
+    event = {"type": kind, "message": message}
+    if kind == "error":
+        event["error"] = {"code": code}
+    else:
+        event["response"] = {"error": {"code": code}}
+
+    def failed(agent):
+        if websocket:
+            raise mod._providers._ws_error(event, incremental=False, started=False)
+        return mod.read_stream([f"data: {json.dumps(event)}\n".encode(), b"\n"])
+
+    script([failed, {"output": []}])
+    if code == "server_error":
+        assert agent.call_model()["output"] == []
+        assert len(sends) == 2 and waits == [.2]
+        assert [data["detail"] for k, data in events if k == "retry"] == [message[:400]]
+    else:
+        with pytest.raises(mod.ModelError) as exc:
+            agent.call_model()
+        assert len(sends) == 1 and not waits
+        assert exc.value.code == code and exc.value.provider_detail == message[:400]
+
+
+def test_deep_http_error_body_preserves_request_retry(runner):
+    mod, agent, waits, events, sends, script = runner
+    body = '{"x":' + "[" * 300_000
+    script([mod._providers.HTTPStatusError(503, body), {"output": []}])
+    assert agent.call_model()["output"] == []
+    assert len(sends) == 2 and waits == [.2]
+    assert [data["detail"] for k, data in events if k == "retry"] == [body[:400]]
+
+
+@pytest.mark.parametrize("outer,error,reported", [
+    (503, {}, True), ("503.0", {}, True), (429, {}, True), ("rate_limit_exceeded", {}, True),
+    (" 503 ", {}, True), ("\t429.0\n", {}, True), (" server_error ", {}, True),
+    (503, {"type": "content_policy_violation"}, False), (503, {"code": "invalid_request_error"}, False),
+    (400, {}, False), (" 400 ", {}, False), ("private_code", {}, False), (" private_code ", {}, False),
+    ({"private": 503}, {}, False), ([503], {}, False), (503, {"code": " private_code "}, False),
+])
+def test_failed_event_outer_service_code_is_only_for_display(runner, outer, error, reported):
+    mod, agent, waits, _, sends, script = runner
+    agent.cfg["stream_max_retries"] = 1
+    error = {"type": "invalid_request_error", "message": "Try later", **error}
+    event = {"type": "response.failed", "code": outer, "response": {"error": error}}
+
+    def failed(agent):
+        with pytest.raises(mod.StreamFailure) as exc:
+            mod.read_stream([f"data: {json.dumps(event)}\n".encode(), b"\n"])
+        assert exc.value.code == error.get("code") and json.loads(exc.value.body) == {"error": error}
+        return exc.value
+
+    script([failed, failed])
+    status, summary = agent.submit("hello")
+    assert status == "error" and error["type"] in summary and "Try later" in summary
+    assert ("reported an error" if reported else "rejected the request") in summary
+    label = f"{str(outer).strip()}, " if reported else ""
+    assert f"({label}{error['type']})" in summary and "private" not in summary
+    assert waits == ([] if error.get("code") == "invalid_request_error" else [.2]) and len(sends) == 1 + len(waits)
+
+
+def test_failed_event_does_not_format_a_container_as_a_status(runner):
+    mod, agent, waits, _, sends, script = runner
+    error = {"type": "invalid_request_error"}
+    event = {"type": "response.failed", "code": [503], "response": {"error": error}}
+    seen = []
+
+    # An array can be shallow enough for JSON decoding but too deep for str() on the retry path.
+    class OuterCode(list):
+        def __repr__(self):
+            raise AssertionError("formatted a non-scalar gateway code")
+
+    def mark_code(kind, data):
+        seen.append(kind)
+        data["code"] = OuterCode(data["code"])
+
+    def failed(agent):
+        with pytest.raises(mod.StreamFailure) as exc:
+            mod.read_stream([f"data: {json.dumps(event)}\n".encode(), b"\n"], mark_code)
+        assert exc.value.code is None and "code" not in exc.value.details
+        assert json.loads(exc.value.body) == {"error": error}
+        return exc.value
+
+    script([failed, {"output": []}])
+    assert agent.call_model()["output"] == []
+    assert seen == ["response.failed"] and len(sends) == 2 and waits == [.2]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_websocket_service_status_is_trimmed_only_for_display(runner, nested):
+    mod, agent, waits, _, sends, script = runner
+    agent.cfg["stream_max_retries"] = 0
+    error = {"type": "invalid_request_error"}
+    event = {"type": "response.failed", "response": {"error": error}}
+    (error if nested else event)["code"] = " 503 "
+    failure = mod._providers._ws_error(event, incremental=False, started=False)
+    assert failure.code == " 503 " and json.loads(failure.body)["error"]["code"] == " 503 "
+    script([failure])
+    status, summary = agent.submit("hello")
+    assert status == "error" and "reported an error (503, invalid_request_error)" in summary
+    assert len(sends) == 1 and not waits
+
+
+def test_unstreamed_outer_service_code_does_not_replace_retry_code(runner):
+    mod, agent, waits, _, sends, script = runner
+    reply = {"object": "response", "code": 503, "error": {"type": "invalid_request_error"}}
+
+    def failed(agent):
+        return mod._providers.check_json_reply(reply, lambda data: False)
+
+    script([failed])
+    status, summary = agent.submit("hello")
+    assert status == "error" and "reported an error (503, invalid_request_error)" in summary
+    assert len(sends) == 1 and not waits
+
+
+def test_reported_error_keeps_diagnostics_after_exhausting_retries(runner):
+    mod, agent, waits, events, sends, script = runner
+    agent.cfg.update(stream_max_retries=1)
+    error = {"code": "server_error", "type": "api_error", "message": "Temporarily unavailable"}
+
+    def failed(agent):
+        event = {"type": "response.failed", "sequence_number": 8,
+                 "response": {"id": f"resp_{len(sends)}", "error": error, "output": ["fixture-private"]}}
+        return mod._providers.read_stream([f"data: {json.dumps(event)}\n".encode(), b"\n"])
+
+    script([failed, failed])
+    status, summary = agent.submit("hello")
+    assert status == "error" and len(sends) == 2 and waits == [.2]
+    assert "reported an error" in summary and "could not be read" not in summary and "retrying" in summary
+    assert "server_error" in summary and "api_error" in summary and "Temporarily unavailable" in summary
+    assert "response.failed sequence 8" in summary and "response_id=resp_2" in summary
+    assert "fixture-private" not in summary and "resp_1" not in summary
+
+
 @pytest.mark.parametrize("status", [200, 400])
 def test_invalid_prompt_stops_without_retry_or_transcript_repair(runner, status):
     mod, agent, waits, events, sends, script = runner

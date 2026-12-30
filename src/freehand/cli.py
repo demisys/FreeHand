@@ -965,9 +965,25 @@ def _trace_network(outcome: dict) -> str:
     return " · ".join(filter(None, (" ".join(parts), transport, network.get("tls_version"), phase)))
 
 
+def _trace_provider_error(outcome: dict) -> str:
+    """Only known labels, not provider text, parameter names or correlation IDs."""
+    code = outcome.get("code")
+    info = outcome.get("provider_error") or providers.stream_error_details(outcome.get("error"), code)
+    known = providers.NON_RETRYABLE_CODES | {"server_error", "server_overloaded", "policy_capacity_unavailable",
+                                            "rate_limit_exceeded", "rate_limit_error", "validation_error"}
+    fields = []
+    if isinstance(code, str) and code in known:
+        fields.append(code)
+    if info.get("blocked") is True:
+        fields.append("Request blocked.")
+    fields.append(runtime.stream_event_label(info))
+    return " · ".join(filter(None, fields))
+
+
 def _trace_failure(request: dict, outcome: dict) -> str:
     parts = [f"failed: {outcome.get('status') or outcome.get('error_type') or 'no answer'}"]
-    detail = _trace_network(outcome)
+    detail = (_trace_provider_error(outcome) if outcome.get("error_type") == "StreamFailure"
+              else _trace_network(outcome))
     if detail:
         parts.append(detail)
     if "bytes" in request:

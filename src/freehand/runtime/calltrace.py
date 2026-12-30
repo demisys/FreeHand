@@ -9,6 +9,9 @@ removed, so the model must not be able to look it up there. Two files:
          "items": 43, "sha": ..., "bytes": ...}
         {"n": 7, "kind": "response", "ts": ..., "ok": true, "latency_s": ..., "output": [h, ...], "usage": {...}}
         {"n": 8, "kind": "response", "ts": ..., "ok": false, "status": 429, "error": "<the whole error body>"}
+                     provider errors may include correlation fields not present in the normalized error body:
+        {"n": 8, "kind": "response", "ts": ..., "ok": false, "error_type": "StreamFailure", "error": ...,
+         "provider_error": {"transport": "websocket", "incremental": true, "event": "error", "sequence_number": 3}}
                      network failures may also carry structured details, separate from the exception text:
         {"n": 9, "kind": "response", "ts": ..., "ok": false, "error_type": "URLError", "error": ...,
          "network": {"transport": "https", "phase": "send", "cause": "ConnectionResetError", "errno": 104}}

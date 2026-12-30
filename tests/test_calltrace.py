@@ -137,6 +137,31 @@ def test_trace_lists_legacy_nullable_or_string_usage(tmp_path, capsys, raw, disp
     assert f"ok · {display} in, 12 out" in capsys.readouterr().out
 
 
+def test_trace_identifies_provider_rejections_without_showing_messages_or_ids(tmp_path, capsys):
+    from freehand import cli, session
+    d = session.create(tmp_path, interactive=True)
+    trace = calltrace.Trace(calltrace.trace_dir(d))
+    # Already recorded WebSocket blocks have only the raw event and the code.
+    event = {"type": "error", "sequence_number": 3, "response_id": "resp_private",
+             "error": {"type": "invalid_request_error", "code": "invalid_request_error", "message": "Request blocked."}}
+    for body, code, fields in [
+        (json.dumps(event), "invalid_request_error", {}),
+        (json.dumps({"type": "error", "message": "Request blocked.", "param": "private",
+                     "error": {"code": "invalid_request_error"}}), "invalid_request_error", {}),
+        ('{"error":{"message":"Request blocked. private"}}', "invalid_request_error", {}),
+        ('{"error":{"message":"private"}}', "server_error",
+         {"provider_error": {"event": "response.failed", "sequence_number": 5, "request_id": "req_private"}}),
+        ("not json: private", "private_code", {}),
+    ]:
+        n = trace.request({"input": []}, "input", 1)
+        trace.response(n, False, error_type="StreamFailure", error=body, code=code, **fields)
+    assert cli.main(["trace", d.name]) == 0
+    out = capsys.readouterr().out
+    assert out.count("invalid_request_error") == 3 and out.count("Request blocked.") == 2
+    assert "error sequence 3" in out and "response.failed sequence 5" in out and "server_error" in out
+    assert "private" not in out and out.count("failed: StreamFailure") == 5
+
+
 def test_trace_explains_legacy_network_failures_without_echoing_private_errors(tmp_path, capsys):
     from freehand import cli, session
     d = session.create(tmp_path, interactive=True)

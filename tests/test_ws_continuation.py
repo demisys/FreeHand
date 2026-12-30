@@ -553,6 +553,39 @@ def image():
         "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR42mP8z4AATAxEcQAz0QEH0oWRNwAAAABJRU5ErkJggg=="))
 
 
+def test_block_after_response_started_reports_server_rejection_not_unreadable_reply(tmp_path, srv, monkeypatch):
+    agent = start(tmp_path, srv)
+    srv.script = [[call("bash", 1, command="echo ok")], [], [say("continued")]]
+    events = fake_ws.stream_events
+    blocked = {"type": "error", "response_id": "resp2", "sequence_number": 3,
+               "error": {"type": "invalid_request_error", "code": "invalid_request_error",
+                         "message": "Request blocked."}}
+
+    def fail_second(response):
+        if response["id"] == "resp2":
+            yield next(events(response))
+            yield blocked
+        else:
+            yield from events(response)
+
+    monkeypatch.setattr(fake_ws, "stream_events", fail_second)
+    status, summary = agent.submit("run")
+    assert status == "error" and len(srv.creates) == 2 and srv.creates[1]["previous_response_id"] == "resp1"
+    assert "rejected the request" in summary and "could not be read" not in summary
+    assert "invalid_request_error" in summary and "Request blocked." in summary and "no more specific reason" in summary
+    assert "trace #2" in summary and "WebSocket delta" in summary
+    assert "error sequence 3" in summary and "response_id=resp2" in summary
+    trace = calltrace.Reader(agent.trace.dir)
+    failed = trace.responses[2][0]
+    assert json.loads(failed["error"]) == blocked and failed["code"] == "invalid_request_error"
+    info = failed["provider_error"]
+    assert info["event"] == "error" and info["sequence_number"] == 3 and info["response_id"] == "resp2"
+    assert info["transport"] == "websocket" and info["incremental"]
+    assert not agent._ws_off and trace.check(2)
+    assert agent.submit("continue") == ("replied", "continued")
+    assert "previous_response_id" not in srv.creates[2]
+
+
 @pytest.mark.parametrize("when", ["throttled", "started", "full"])
 def test_only_a_full_request_can_confirm_an_image_rejection(tmp_path, srv, monkeypatch, when, image):
     agent = start(tmp_path, srv, stream_max_retries=1)

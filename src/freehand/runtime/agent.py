@@ -684,6 +684,8 @@ class ModelError(Exception):
         self.status = status
         self.body = body
         self.code = _auth.error_code(body)
+        self.provider_error: dict[str, Any] | None = None
+        self.provider_detail: str | None = None
         self.incremental = incremental
         self.retried_s = 0.0
 
@@ -777,13 +779,13 @@ def refused_here(exc: BaseException, api_base: Any) -> bool:
     return refused and (host in ("localhost", "::1", "0.0.0.0") or host.startswith("127."))
 
 
-def error_detail(body: str) -> str:
+def error_detail(body: str, *, message_only: bool = False, outer_message: Any = None) -> str:
     """The message inside a service's error body: {"error": {"message"}} (OpenAI, Anthropic, most gateways), a list
     of those (Google), {"message"} or {"detail"}; an HTML page by its title; anything else as it came, cut short."""
     text = (body or "").strip()
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if isinstance(data, list) and data:
         data = data[0]
@@ -791,17 +793,61 @@ def error_detail(body: str) -> str:
         inner = data.get("error", data)
         if isinstance(inner, str):
             return _innermost(inner)
-        if isinstance(inner, dict):
-            for key in ("message", "detail", "error_description"):
-                if isinstance(inner.get(key), str) and inner[key].strip():
-                    return _innermost(inner[key])
+        if isinstance(inner, dict) and (message := _providers.error_message(inner)):
+            return _innermost(message)
+        if message_only:
+            # Outer gateway text is for display only, never for retry or transcript repair decisions.
+            message = outer_message or data.get("message")
+            if isinstance(message, str) and message.strip():
+                return _innermost(message)
         if isinstance(data.get("detail"), str):
             return _innermost(data["detail"])
+    if message_only and isinstance(data, (dict, list)):
+        return "no details"
     title = re.search(r"<title>(.*?)</title>", text, re.I | re.S)
     if title:
         return title.group(1).strip()[:200]
     text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text)).strip()
     return text[:400] or "no details"
+
+
+def stream_event_label(info: dict[str, Any]) -> str:
+    """Safe to include on a shareable trace row."""
+    event = info.get("event")
+    if event not in ("error", "response.failed"):
+        return ""
+    sequence = info.get("sequence_number")
+    return f"{event} sequence {sequence}" if type(sequence) is int and 0 <= sequence < 2**31 else event
+
+
+def _provider_context(info: dict[str, Any] | None, request: int | None) -> str:
+    if info is None:
+        return ""
+    transport = info.get("transport", "").upper()
+    if transport == "WEBSOCKET":
+        transport = "WebSocket delta" if info.get("incremental") else "WebSocket full"
+    context = [f"trace #{request}" if request is not None else "", transport, stream_event_label(info)]
+    context.extend(f"{key}={info[key]}" for key in ("param", "request_id", "response_id") if key in info)
+    return " [" + " · ".join(filter(None, context)) + "]" if any(context) else ""
+
+
+def _provider_failure_text(host: str, info: dict[str, Any], detail: str, retried_s: float, context: str) -> str:
+    code, kind = info.get("code"), info.get("type")
+    labels = [code] if code else []
+    if kind and kind not in (code, "error"):
+        labels.append(kind)
+    rejections = ("invalid_request_error", "content_policy_violation", "validation_error")
+    # Gateways also put invalid_request_error on throttles and outages.
+    rejected = info.get("blocked") or (not _providers.is_service_error(code) and any(k in rejections for k in labels))
+    action = "rejected the request" if rejected else "reported an error"
+    if retried_s:
+        action += f" after retrying for {retried_s:.1f}s"
+    if labels:
+        action += f" ({', '.join(labels)})"
+    if info.get("blocked") and not info.get("param") and (not labels or labels == ["invalid_request_error"]):
+        detail += " The service gave no more specific reason."
+
+    return f"{host} {action}: {detail}{context}"
 
 
 def _innermost(message: str) -> str:
@@ -812,12 +858,11 @@ def _innermost(message: str) -> str:
     if start >= 0:
         try:
             inner, _ = json.JSONDecoder().raw_decode(message[start:])
-        except ValueError:
-            inner = None
-        if isinstance(inner, (dict, list)):
             deeper = error_detail(json.dumps(inner))
             if deeper != "no details" and not deeper.startswith("{"):
                 return deeper
+        except (ValueError, RecursionError):
+            pass  # An unreadable embedded error must not interrupt the normal retry decision.
     return re.sub(r"\s+", " ", message).strip()[:400]
 
 
@@ -1711,10 +1756,20 @@ class Agent:
         except BaseException as exc:
             network = (isinstance(exc, StreamInterrupted)
                        or isinstance(exc, NETWORK_ERRORS) and self._network_error(exc))
+            diagnostics = {}
+            if isinstance(exc, StreamFailure):
+                info = exc.details
+                info["transport"] = self._network_trace.get("transport", self._last_transport)
+                if self._last_transport == "websocket":
+                    info["incremental"] = exc.incremental
+                if "request_id" in self._network_trace:
+                    info["request_id"] = self._network_trace["request_id"]
+                diagnostics["provider_error"] = info
+            elif network:
+                diagnostics["network"] = _network_details(exc, self._network_trace)
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
-                          error=str(getattr(exc, "body", None) or exc),
-                          **({"network": _network_details(exc, self._network_trace)} if network else {}))
+                          error=str(getattr(exc, "body", None) or exc), **diagnostics)
             raise
         out["_latency_s"] = now() - t1
         if self._last_transport != "websocket":  # A steered chain reports each response as it finishes.
@@ -1767,7 +1822,7 @@ class Agent:
     def _gave_up(self, last: Exception | None, local: bool = False) -> ModelError:
         waited = f"after retrying for {self._retry_waited:.0f}s"
         if isinstance(last, ModelError):
-            err = ModelError(last.status, last.body, incremental=last.incremental)
+            err = last
         elif local:
             from urllib.parse import urlparse
             where = urlparse(str(self.cfg.get("api_base") or ""))
@@ -1778,7 +1833,10 @@ class Agent:
         else:
             err = ModelError(0, _connection_problem(last))
         err.retried_s = self._retry_waited
-        self.log(f"model call failed {waited}: {err}")
+        if err.provider_error is not None:
+            self.log(f"model call failed: {self.failure_text(err)}")
+        else:
+            self.log(f"model call failed {waited}: {err}")
         return err
 
     def failure_text(self, exc: ModelError) -> str:
@@ -1786,7 +1844,9 @@ class Agent:
         message, and what to do; the raw body stays in the call trace."""
         from urllib.parse import urlparse
         host = urlparse(str(self.cfg.get("api_base") or "")).hostname or "the service"
-        detail = error_detail(exc.body) if exc.status else exc.body
+        detail = exc.provider_detail
+        if detail is None:
+            detail = error_detail(exc.body, message_only=exc.provider_error is not None) if exc.status else exc.body
         # a sentence ends with a full stop, unless it ends with a link, which the stop would break when clicked
         detail = detail if detail.endswith((".", "!", "?")) or re.search(r"https?://\S+$", detail) else detail + "."
         chatgpt = self.meta.get("auth") == "chatgpt"
@@ -1798,8 +1858,9 @@ class Agent:
             return detail + (" Run `claude` in a terminal to sign in again." if advise else "")
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
+        context = _provider_context(exc.provider_error, self._req)
         if exc.code == "invalid_prompt":
-            return f"{host} rejected the prompt (invalid_prompt): {detail}"
+            return f"{host} rejected the prompt (invalid_prompt): {detail}{context}"
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
         if status == 401:
@@ -1811,7 +1872,8 @@ class Agent:
                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
             return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"
         if status == 402 or exc.code == "insufficient_quota":
-            return f"{host} says the account has no credit or quota left (HTTP {status}): {detail}"
+            http = f" (HTTP {status})" if exc.provider_error is None else ""
+            return f"{host} says the account has no credit or quota left{http}: {detail}{context}"
         if status == 403:
             return f"{host} refused the request (HTTP 403): {detail}"
         if status == 404:
@@ -1820,9 +1882,11 @@ class Agent:
         if status == 413:
             return f"The request is too large for {host} (HTTP 413): {detail}"
         if status == 429:
-            return f"{host} is limiting requests from this account (HTTP 429){retried}: {detail}"
+            return f"{host} is limiting requests from this account (HTTP 429){retried}: {detail}{context}"
         if status >= 500:
             return f"{host} is failing (HTTP {status}){retried}: {detail}"
+        if status == 200 and exc.provider_error is not None:
+            return _provider_failure_text(host, exc.provider_error, detail, exc.retried_s, context)
         if status == 200:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
@@ -1900,13 +1964,18 @@ class Agent:
             except StreamFailure as exc:
                 self._check_cancel()
                 last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, incremental=exc.incremental)
+                last.provider_error = exc.details
+                last.provider_detail = error_detail(exc.body, message_only=True, outer_message=exc.outer_message)
                 if (exc.code in NON_RETRYABLE_CODES or last.rejects_image() or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
                 if exc.code in ("server_overloaded", "policy_capacity_unavailable") and retry_after is None:
                     raise last from None
-                status, reason, detail = last.status, f"the stream failed ({exc.code})", error_detail(exc.body)
+                status, reason = last.status, "the stream failed"
+                if exc.details.get("code"):
+                    reason += f" ({exc.details['code']})"
+                detail = last.provider_detail
             except StreamInterrupted as exc:
                 self._check_cancel()
                 last, reason = exc, _connection_problem(exc)
@@ -2938,8 +3007,9 @@ class Agent:
                     return "error", ("The service rejected the compacted conversation. Restored the original and "
                                      "stopped to avoid repeated summary charges. " + self.failure_text(exc))
                 if exc.code == USAGE_LIMIT_CODE:
+                    context = _provider_context(exc.provider_error, self._req)
                     return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
-                                                   f"of it). Manage usage: {_auth.USAGE_URL}")
+                                                   f"of it). Manage usage: {_auth.USAGE_URL}{context}")
                 if exc.code == _providers.CLAUDE_LIMIT_CODE:
                     return "stopped_usage_limit", self.failure_text(exc)
                 if exc.code == "context_length_exceeded" or re.search(

@@ -77,15 +77,82 @@ NON_RETRYABLE_CODES = {
     "model_not_found", "content_policy_violation", "invalid_prompt", "reasoning_deadline_exceeded",
 }
 
+SERVICE_ERROR_CODES = ("rate_limit_exceeded", "rate_limit_error", "server_overloaded", "policy_capacity_unavailable",
+                       "server_error", "service_unavailable")
+
+
+_ERROR_ID = re.compile(r"[a-zA-Z0-9_.-]{1,160}")
+_ERROR_PARAM = re.compile(r"[a-zA-Z0-9_.\[\]-]{1,160}")
+
+
+def error_message(error: dict[str, Any]) -> str | None:
+    for key in ("message", "detail", "error_description"):
+        value = error.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def stream_error_details(event: Any, code: Any) -> dict[str, Any]:
+    """Keep correlation fields even when a response.failed event is reduced to its error for retry checks.
+    Old traces may have the event only as a JSON string. Never copy response output or arbitrary headers."""
+    if isinstance(event, str):
+        try:
+            event = json.loads(event)
+        except (ValueError, RecursionError):
+            event = {}
+    if not isinstance(event, dict):
+        event = {}
+    response = event if event.get("object") == "response" else event.get("response")
+    if not isinstance(response, dict):
+        response = {}
+    error = response.get("error") or event.get("error") or event
+    if not isinstance(error, dict):
+        error = {"message": error}
+
+    # Some readers pass the generic error type as the retry code. Prefer a gateway service code for display only.
+    code = code or error.get("code")
+    candidate = code
+    if not error.get("code") and not _specific_error_type(error.get("type")):
+        candidate = event.get("code", code)
+    if isinstance(candidate, str):
+        candidate = candidate.strip()
+    if is_service_error(candidate):
+        code = candidate
+    if isinstance(code, (int, float)):
+        code = str(code)
+
+    info: dict[str, Any] = {}
+    if event.get("type") in ("error", "response.failed"):
+        info["event"] = event["type"]
+    sequence = event.get("sequence_number")
+    if type(sequence) is int and 0 <= sequence < 2**31:
+        info["sequence_number"] = sequence
+    if (error_message(error) or event.get("message")) == "Request blocked.":
+        info["blocked"] = True
+    for key, value in (
+        ("code", code), ("type", error.get("type")),
+        ("param", error.get("param") or event.get("param")),
+        ("response_id", event.get("response_id") or response.get("id")),
+        ("request_id", event.get("request_id") or error.get("request_id")),
+    ):
+        pattern = _ERROR_PARAM if key == "param" else _ERROR_ID
+        if isinstance(value, str) and pattern.fullmatch(value):
+            info[key] = value
+    return info
+
 
 class StreamFailure(Exception):
     """The stream reported a failure (`response.failed` or an `error` event) after the HTTP 200."""
 
     def __init__(self, code: str | int | float | None, body: str, retry_after: float | None = None, *,
-                 incremental: bool = False):
+                 incremental: bool = False, event: dict[str, Any] | None = None):
         super().__init__(f"{code or 'error'}: {body[:2000]}")
         self.code = code
         self.body = body
+        self.details = stream_error_details(event if event is not None else body, code)
+        # response.failed may put the only explanation outside the error we retain for retry checks.
+        self.outer_message = event.get("message") if event else None
         self.incremental = incremental
         self.retry_after = retry_after
         if retry_after is None:
@@ -257,9 +324,9 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
             return stream.finish(kind, d)
         elif kind == "response.failed":
             err = (d.get("response") or {}).get("error") or {}
-            raise StreamFailure(err.get("code"), json.dumps({"error": err}))
+            raise StreamFailure(err.get("code"), json.dumps({"error": err}), event={**d, "type": kind})
         elif kind == "error":
-            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), data)
+            raise StreamFailure(d.get("code") or (d.get("error") or {}).get("code"), data, event={**d, "type": kind})
     raise StreamInterrupted("the stream ended before response.completed")
 
 
@@ -272,7 +339,7 @@ def check_json_reply(data: Any, complete: Callable[[dict[str, Any]], bool]) -> d
         raise StreamInterrupted(f"the API returned {type(data).__name__} instead of a response object")
     if data.get("error"):
         err = data["error"] if isinstance(data["error"], dict) else {"message": str(data["error"])}
-        raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+        raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}), event=data)
     if not complete(data):
         raise StreamInterrupted("the API returned an unfinished response: " + json.dumps(data)[:500])
     return data
@@ -510,8 +577,21 @@ INVALID_IMAGE = re.compile(r"input_image image_url normalization error|\binvalid
 
 def _ws_status(value: Any) -> str | None:
     # A gateway may serialize the same HTTP status as 429, 429.0 or a string.
+    if not isinstance(value, (str, int, float)):
+        return None
     match = re.fullmatch(r"(\d+)(?:\.0+)?", str(value).strip())
     return match[1] if match else None
+
+
+def is_service_error(code: Any) -> bool:
+    return code in SERVICE_ERROR_CODES or re.fullmatch(r"429|5\d\d", _ws_status(code) or "") is not None
+
+
+def _specific_error_type(kind: Any) -> bool:
+    # Gateways also use invalid_request_error and authentication_error on ordinary throttles.
+    return isinstance(kind, str) and (
+        kind in ("server_overloaded", "policy_capacity_unavailable")
+        or kind in NON_RETRYABLE_CODES and kind not in ("invalid_request_error", "authentication_error"))
 
 
 def _ws_error(event: dict[str, Any], incremental: bool, started: bool) -> StreamFailure:
@@ -519,14 +599,10 @@ def _ws_error(event: dict[str, Any], incremental: bool, started: bool) -> Stream
     error = (event.get("response") or {}).get("error") or event.get("error") or event
     if not isinstance(error, dict):
         error = {"message": error}
-    # Gateways also use invalid_request_error and authentication_error on ordinary throttles.
     # Keep more specific types so the agent can stop on quota or require retry advice on overload.
     code = error.get("code")
     kind = error.get("type")
-    specific_type = isinstance(kind, str) and (
-        kind in ("server_overloaded", "policy_capacity_unavailable")
-        or kind in NON_RETRYABLE_CODES and kind not in ("invalid_request_error", "authentication_error"))
-    if not code and not specific_type and re.fullmatch(r"429|5\d\d", _ws_status(event.get("code")) or ""):
+    if not code and not _specific_error_type(kind) and re.fullmatch(r"429|5\d\d", _ws_status(event.get("code")) or ""):
         code = event["code"]
     if kind == "authentication_error" and (not code or _ws_status(code) == "401"):
         code = "authentication_error"
@@ -541,7 +617,7 @@ def _ws_error(event: dict[str, Any], incremental: bool, started: bool) -> Stream
         body = {"error": detail}
     else:
         body = {**event, "error": detail}
-    failure = StreamFailure(code or kind, json.dumps(body), incremental=incremental)
+    failure = StreamFailure(code or kind, json.dumps(body), incremental=incremental, event=event)
     if incremental and not started and _ws_rejected(event, error, failure):
         raise _WSRejected()
     return failure
@@ -567,8 +643,7 @@ def _ws_rejected(event: dict[str, Any], error: dict[str, Any], failure: StreamFa
         return (error.get("param") or event.get("param")) == "previous_response_id"
     # Even a gateway-specific error can explicitly diagnose a broken image. Don't let
     # incidental image references override a known auth, throttle or service failure.
-    if code in NON_RETRYABLE_CODES or code in ("rate_limit_exceeded", "rate_limit_error", "server_overloaded",
-                                              "policy_capacity_unavailable", "server_error", "service_unavailable"):
+    if code in NON_RETRYABLE_CODES or code in SERVICE_ERROR_CODES:
         return False
     return INVALID_IMAGE.search(failure.body) is not None
 
@@ -1303,6 +1378,9 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                 agent._response_started = True
                 agent._resp = resp
                 try:
+                    request_id = resp.headers.get("X-Request-Id")
+                    if isinstance(request_id, str) and _ERROR_ID.fullmatch(request_id):
+                        agent._network_trace["request_id"] = request_id
                     ctype = resp.headers.get("Content-Type") or ""
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
                         try:
@@ -1724,7 +1802,7 @@ class Chat:
                 continue
             if chunk.get("error"):
                 err = chunk["error"] if isinstance(chunk["error"], dict) else {"message": str(chunk["error"])}
-                raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}))
+                raise StreamFailure(err.get("code") or err.get("type"), json.dumps({"error": err}), event=chunk)
             model = chunk.get("model") or model
             if chunk.get("usage"):
                 usage = chunk["usage"]

@@ -10,7 +10,7 @@ import pytest
 
 import fake_ws
 import fakes
-from freehand.runtime import providers
+from freehand.runtime import calltrace, providers
 from fakes import (FakeAuth, FakeResponses, call, say, load_runtime, make_session, meta, send_json, send_sse,
                    signed_in_store, stream_events)
 from test_runtime import serve
@@ -253,6 +253,88 @@ def test_a_stream_without_content_type_is_read_as_a_stream(tmp_path):
         server.shutdown()
         server.server_close()
     assert meta(h)["status"] == "done" and meta(h)["model_calls"] == 1
+
+
+@pytest.mark.parametrize("websocket", [False, True])
+@pytest.mark.parametrize("kind", ["error", "response.failed"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_gateway_message_and_param_fall_back_to_outer_event(tmp_path, monkeypatch, websocket, kind, nested):
+    error = {"code": "invalid_request_error"}
+    if nested:
+        error.update(message="Invalid field", param="input[1]")
+    event = {"type": kind, "message": "Request blocked.", "param": "private_param", "request_id": "req_private"}
+    if kind == "error":
+        event["error"] = error
+    else:
+        event["response"] = {"error": error, "output": ["fixture-private"]}
+    monkeypatch.setattr(fake_ws, "stream_events", lambda response: iter([event]))
+    srv = fake_ws.FakeResponsesWS([[]])
+    try:
+        h = make_session(tmp_path, srv.url, mid_turn_steering=websocket)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.steerable = websocket
+        status, summary = agent.submit("go")
+    finally:
+        srv.close()
+    assert status == "error" and (len(srv.creates), len(srv.http)) == ((1, 0) if websocket else (0, 1))
+    assert "rejected the request" in summary and "fixture-private" not in summary
+    assert ("Invalid field" if nested else "Request blocked.") in summary
+    assert ("param=input[1]" if nested else "param=private_param") in summary
+    failed = calltrace.Reader(agent.trace.dir).responses[1][0]
+    assert json.loads(failed["error"]) == (event if kind == "error" else {"error": error})
+    info = failed["provider_error"]
+    assert bool(info.get("blocked")) == (not nested) and "message" not in info
+    assert info["param"] == ("input[1]" if nested else "private_param")
+
+
+@pytest.mark.parametrize("code,advice", [
+    ("invalid_prompt", "rejected the prompt"),
+    ("insufficient_quota", "no credit or quota"),
+    ("subscription_sharing_usage_limit_exceeded", "Manage usage:"),
+])
+def test_specialized_stream_failure_keeps_advice_and_trace_ids(tmp_path, code, advice):
+    event = {"type": "error", "error": {"code": code}, "request_id": "req_1", "response_id": "resp_1"}
+    srv = fake_ws.FakeResponsesWS([event])
+    try:
+        h = make_session(tmp_path, srv.url, mid_turn_steering=True)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.steerable = True
+        _, summary = agent.submit("go")
+    finally:
+        srv.close()
+    assert len(srv.creates) == 1 and not srv.http and advice in summary
+    assert "trace #1" in summary and "request_id=req_1" in summary and "response_id=resp_1" in summary
+    assert "WebSocket full" in summary and "HTTP 200" not in summary
+
+
+def test_json_error_reports_only_the_provider_fields_and_request_id(tmp_path):
+    error = {"code": "invalid_request_error", "param": "input[2].content[0]", "message": "Missing text"}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            response = {"object": "response", "id": "resp_123", "error": error, "output": ["fixture-private"]}
+            send_json(self, 200, response, {"X-Request-Id": "req_123", "Other": "fixture-private"})
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, stream=False)
+        assert load_runtime(h).Agent(h).run() == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+    summary = meta(h)["finish_summary"]
+    assert "rejected the request" in summary and "invalid_request_error" in summary and "Missing text" in summary
+    assert "param=input[2].content[0]" in summary and "request_id=req_123" in summary and "trace #1" in summary
+    assert "response_id=resp_123" in summary and "HTTP" in summary
+    assert "fixture-private" not in summary and "WebSocket" not in summary
+    trace = (calltrace.trace_dir(h) / "requests.jsonl").read_text(encoding="utf-8")
+    assert "req_123" in trace and "fixture-private" not in trace
 
 
 def test_an_unreadable_response_is_retried_once_then_reported(tmp_path):

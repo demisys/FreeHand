@@ -411,6 +411,14 @@ an HTTP request failed (connecting, handshake, sending, waiting for headers or r
 version if negotiated, and WebSocket fallbacks even when the HTTP retry succeeded. Older traces can show the
 error code but not the phase. A reset or TLS alert alone does not say which machine caused the failure.
 
+`StreamFailure` means the service returned an error Freehand could read. For example,
+`invalid_request_error · Request blocked. · error sequence 3` identifies a rejection, not a broken
+connection. The sequence number identifies the event within the response, not the input that caused it.
+If the service gives no other reason, Freehand cannot tell what triggered the block.
+
+For a rejection, match `trace #N` in the stop message to row `N` for the UTC time and request size.
+The message can also name a rejected parameter (`param`) and include a `request_id` or `response_id`
+to give the provider's support team. Trace summary rows omit those fields and arbitrary error text.
 The raw trace and `freehand trace <id> --request N` can contain private prompts, files and tool output.
 Share the relevant summary rows instead.
 
