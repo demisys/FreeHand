@@ -514,7 +514,7 @@ def _ws_status(value: Any) -> str | None:
     return match[1] if match else None
 
 
-def _ws_error(event: dict[str, Any], incremental: bool) -> tuple[dict[str, Any], StreamFailure]:
+def _ws_error(event: dict[str, Any], incremental: bool, started: bool) -> StreamFailure:
     """Keep the original detail for status checks even if a provider code replaces its numeric code."""
     error = (event.get("response") or {}).get("error") or event.get("error") or event
     if not isinstance(error, dict):
@@ -541,7 +541,10 @@ def _ws_error(event: dict[str, Any], incremental: bool) -> tuple[dict[str, Any],
         body = {"error": detail}
     else:
         body = {**event, "error": detail}
-    return error, StreamFailure(code or kind, json.dumps(body), incremental=incremental)
+    failure = StreamFailure(code or kind, json.dumps(body), incremental=incremental)
+    if incremental and not started and _ws_rejected(event, error, failure):
+        raise _WSRejected()
+    return failure
 
 
 def _ws_rejected(event: dict[str, Any], error: dict[str, Any], failure: StreamFailure) -> bool:
@@ -572,6 +575,47 @@ def _ws_rejected(event: dict[str, Any], error: dict[str, Any], failure: StreamFa
 
 def ws_continuation(agent: Any) -> bool:
     return agent.cfg.get("websocket_continuation") is True and agent.cfg.get("reasoning_effort") != "persistent"
+
+
+def _ws_close(agent: Any, code: int, started: bool) -> None:
+    agent._network_trace["close_code"] = code
+    if code == 1009 and not started:
+        raise _wsclient().MessageTooLarge("WebSocket message too large (close 1009).") from None
+
+
+def _send_create(agent: Any, ws: Any, request: dict[str, Any], incremental: bool, reason: str) -> int:
+    ws_mod = _wsclient()
+    before = time.monotonic()
+    try:
+        return ws.send_json(request)
+    except (ws_mod.MessageTooLarge, ws_mod.Closed, OSError) as exc:
+        agent._check_cancel()
+        skipped = isinstance(exc, ws_mod.MessageTooLarge)
+        reply = None if skipped else ws.pending_rejection()
+        agent._check_cancel()
+        # sendall cannot tell us how many bytes made it onto the wire. Keep failed attempts
+        # separate from websocket_send, including when a rejection leads to a successful retry.
+        code = reply if isinstance(reply, int) else None
+        if skipped:
+            agent._network_trace["phase"] = "preflight"
+        agent.trace.note(agent._req, "websocket_send_failed", incremental=incremental, reason=reason or "initial",
+                         items=len(request["input"]), phase="preflight" if skipped else "write",
+                         planned_bytes=ws.last_json_bytes, limit_bytes=ws.max_message_bytes,
+                         elapsed_ms=round((time.monotonic() - before) * 1000), close_code=code,
+                         cause=type(exc).__name__, errno=getattr(exc, "errno", None))
+        if code is not None:
+            _ws_close(agent, code, started=False)
+        if isinstance(reply, dict):
+            try:
+                failure = _ws_error(reply, incremental, started=False)
+            except (AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+                pass  # A malformed error can't supersede the original write failure.
+            else:
+                if failure.code is None or isinstance(failure.code, (str, int, float)):
+                    raise failure from None
+        if skipped or not incremental:
+            raise
+        raise StreamInterrupted(f"the reused WebSocket failed while sending ({exc})") from None
 
 
 class Responses:
@@ -813,6 +857,12 @@ class Responses:
                 agent.trace.note(agent._req, "websocket_recovery")
             try:
                 return self.send_ws(agent, url, headers, body)
+            except ws.MessageTooLarge as exc:
+                agent._check_cancel()
+                # Even a completed write can be rejected before there's any output for the UI to clear.
+                agent._response_started = False
+                # A later trim can fit even if the very first request didn't.
+                agent.fallback_http(str(exc), exc, recoverable=True)
             except ws.HandshakeError as exc:
                 agent._check_cancel()
                 retry_after = _retry_after(exc.headers)
@@ -830,7 +880,8 @@ class Responses:
                     # A local failure (e.g. writing the trace) after sending must not start a second generation.
                     raise
                 # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
-                transient = not isinstance(exc, (ssl.SSLCertVerificationError, ws.ProtocolError))
+                permanent = isinstance(exc, (ssl.SSLCertVerificationError, ws.ProtocolError))
+                transient = (agent._ws_worked or agent._ws_probing) and not permanent
                 agent.fallback_http(f"WebSocket connection failed ({exc}).", exc, recoverable=transient)
         agent._last_transport = "http"
         agent._response_started = False
@@ -870,7 +921,6 @@ class Responses:
         ws_mod = _wsclient()
         with _SocketTracker(agent) as tracker:
             agent._last_transport = "websocket"
-            agent._network_trace = {"transport": "websocket", "phase": "connect"}
             parent, self._parent = self._parent, None
             reason = "initial" if enabled else ""
             if parent is not None:
@@ -884,6 +934,7 @@ class Responses:
                     parent = None
             while True:
                 agent._response_started = False
+                agent._network_trace = {"transport": "websocket", "phase": "connect"}
                 if parent is not None:
                     ws, opened = parent.ws, parent.opened
                     reason = "extension"
@@ -892,7 +943,6 @@ class Responses:
                 else:
                     agent._check_cancel()
                     opened = time.time()
-                    agent._network_trace["phase"] = "connect"
                     ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
                                           timeout=response_timeout(agent), on_socket=tracker.track,
                                           check_cancel=getattr(agent, "_check_cancel", None))
@@ -966,17 +1016,12 @@ class Responses:
         try:
             agent.set_steering(steer)
             agent._network_trace["phase"] = "send"
-            try:
-                size = ws.send_json(request)
-            except (ws_mod.Closed, OSError) as exc:
-                if not incremental:
-                    raise
-                raise StreamInterrupted(f"the reused WebSocket failed while sending ({exc})") from None
+            size = _send_create(agent, ws, request, incremental, reason)
             agent._response_started = True
             agent._network_trace["phase"] = "response"
             if reason:
                 agent.trace.note(agent._req, "websocket_send", incremental=incremental, reason=reason,
-                                 items=len(request["input"]), bytes=size)
+                                 items=len(request["input"]), bytes=size, limit_bytes=ws.max_message_bytes)
             watch.start()
             while True:
                 try:
@@ -984,6 +1029,8 @@ class Responses:
                 except (ws_mod.Closed, OSError) as exc:
                     if watch.fired:       # like a silent socket: a retry here, not the fallback to HTTP
                         raise StreamInterrupted(f"the WebSocket stalled: {watch.error()}") from None
+                    if isinstance(exc, ws_mod.Closed) and exc.code is not None:
+                        _ws_close(agent, exc.code, started)
                     raise StreamInterrupted(f"the WebSocket closed before the response finished ({exc})") from None
                 watch.data()
                 if not isinstance(d, dict):
@@ -991,9 +1038,7 @@ class Responses:
                 kind = str(d.get("type") or "")
                 failure = None
                 if kind in ("error", "response.failed"):
-                    error, failure = _ws_error(d, incremental)
-                    if incremental and not started and _ws_rejected(d, error, failure):
-                        raise _WSRejected()
+                    failure = _ws_error(d, incremental, started)
                 if kind.startswith("response."):
                     started = True
                 ended = False

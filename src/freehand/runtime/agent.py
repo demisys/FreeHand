@@ -1676,7 +1676,7 @@ class Agent:
     def fallback_http(self, detail: str, exc: Exception | None = None, *, recoverable: bool = False) -> None:
         probing = self._ws_probing
         self._ws_off = True
-        retry = recoverable and self._ws_worked and _providers.ws_continuation(self)
+        retry = recoverable and _providers.ws_continuation(self)
         self._ws_retry_at = time.monotonic() + WS_COOLDOWN_S if retry else None
         # A failed upgrade and the HTTP retry can share one request number and a successful outcome.
         if self._req is not None:

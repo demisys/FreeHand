@@ -292,3 +292,23 @@ def test_removing_a_session_without_confirmation_keeps_it(tmp_path, monkeypatch,
     assert cli.main(["sessions", "rm", d.name]) == 1
     assert "nothing was deleted" in capsys.readouterr().err
     assert d.is_dir()
+
+
+def test_trace_labels_planned_bytes_and_recovery_separately_from_writes(tmp_path, capsys):
+    from freehand import cli, session
+    d = session.create(tmp_path, interactive=True)
+    trace = calltrace.Trace(calltrace.trace_dir(d))
+    for phase in ("write", "preflight"):
+        n = trace.request({"input": ["x"]}, "input", 1)
+        if phase == "preflight":
+            trace.note(n, "websocket_recovery")
+        trace.note(n, "websocket_send_failed", phase=phase, planned_bytes=5120, limit_bytes=4096,
+                   incremental=False, reason="initial", elapsed_ms=12)
+        trace.note(n, "transport_fallback", network={"close_code": 1009}, cooldown_s=300)
+        trace.response(n, True)
+    assert cli.main(["trace", d.name]) == 0
+    failed, skipped = [line for line in capsys.readouterr().out.splitlines() if "ok ·" in line]
+    assert "WS full 5,120 B" not in failed and "5,120 B planned" in failed and "close 1009" in failed
+    assert "WS recovery" in skipped and "not sent" in skipped and "limit 4,096 B" in skipped
+    assert "cooldown 300s" in failed and "12 ms" in failed
+    assert cli.main(["trace", d.name, "--verify"]) == 0

@@ -17,6 +17,10 @@ removed, so the model must not be able to look it up there. Two files:
                      with continuation, record each response.create payload separately from the full logical request:
         {"n": 11, "kind": "websocket_send", "ts": ..., "incremental": true, "reason": "extension",
          "items": 1, "bytes": 1573}
+                     planned bytes are NOT bytes sent: a size check or an interrupted write can prevent a full send:
+        {"n": 12, "kind": "websocket_send_failed", "ts": ..., "phase": "write", "planned_bytes": 6301523, ...}
+                     a new attempt after a fallback cooldown (the send and outcome follow as above):
+        {"n": 19, "kind": "websocket_recovery", "ts": ...}
                      per context edit, the hashes it removed, added (what the model wrote) and the list after it:
         {"kind": "edit", "ts": ..., "turn": 9, "when": "mid-turn", "removed": [h, ...], "added": [h, ...], "after": [...]}
                      and notes about a request, such as a streamed reasoning summary:

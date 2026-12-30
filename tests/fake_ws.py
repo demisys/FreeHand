@@ -40,6 +40,7 @@ def _read_frame(rfile):
 class FakeResponsesWS:
     def __init__(self, script, refuse=None):
         self.script = list(script)
+        self.upgrade_headers: dict[str, str] = {}
         self.creates: list[dict] = []          # every response.create body
         self.inputs: list[list] = []           # full input after resolving the last response on this connection
         self.connections = self.pings = self.responses = 0
@@ -81,6 +82,8 @@ class FakeResponsesWS:
                 self.send_header("Upgrade", "websocket")
                 self.send_header("Connection", "Upgrade")
                 self.send_header("Sec-WebSocket-Accept", accept.decode())
+                for name, value in srv.upgrade_headers.items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.flush()
                 srv.connections += 1
@@ -118,6 +121,9 @@ class FakeResponsesWS:
                     entry = srv.script.pop(0) if srv.script else [{"type": "message", "role": "assistant",
                                                                    "content": [{"type": "output_text",
                                                                                 "text": "script exhausted"}]}]
+                    if isinstance(entry, bytes):  # Raw frames, e.g. a server-initiated close.
+                        self.wfile.write(entry)
+                        return
                     spec = entry if isinstance(entry, dict) else {"output": entry}
                     if "error" in spec or spec.get("type") == "response.failed":
                         send({"type": "error", **spec})

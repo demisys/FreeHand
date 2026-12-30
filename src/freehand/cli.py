@@ -952,6 +952,8 @@ def _trace_network(outcome: dict) -> str:
         parts.append("gaierror (DNS)" if network["cause"] == "gaierror" else network["cause"])
     if "errno" in network:
         parts.append(f"[Errno {network['errno']}]")
+    if network.get("close_code"):
+        parts.append(f"close {network['close_code']}")
     if network.get("ssl_reason"):
         parts.append(network["ssl_reason"])
     if "verify_code" in network:
@@ -975,6 +977,22 @@ def _trace_failure(request: dict, outcome: dict) -> str:
     if "ts" in outcome:
         parts.append(time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(outcome["ts"])))
     return " · ".join(parts)
+
+
+def _trace_ws_send(send: dict) -> str:
+    mode = "delta" if send["incremental"] else "full"
+    details = [send["reason"]]
+    if limit := send.get("limit_bytes"):
+        details.append(f"limit {limit:,} B")
+    if send["kind"] == "websocket_send":
+        status = f"{send['bytes']:,} B"
+    else:
+        status = "not sent" if send.get("phase") == "preflight" else "write failed"
+        if send.get("planned_bytes") is not None:
+            details.append(f"{send['planned_bytes']:,} B planned")
+        if send.get("elapsed_ms") is not None:
+            details.append(f"{send['elapsed_ms']} ms")
+    return f"WS {mode} {status} ({', '.join(details)})"
 
 
 def cmd_trace(args: argparse.Namespace) -> int:
@@ -1013,9 +1031,10 @@ def cmd_trace(args: argparse.Namespace) -> int:
               + (f"; these do not: {', '.join(map(str, bad))}" if bad else ""))
         return 1 if bad else 0
     fallbacks = {note["n"]: note for note in r.notes if note.get("kind") == "transport_fallback"}
+    recoveries = {note["n"] for note in r.notes if note.get("kind") == "websocket_recovery"}
     sends: dict[int, list[dict]] = {}
     for note in r.notes:
-        if note.get("kind") == "websocket_send":
+        if note.get("kind") in ("websocket_send", "websocket_send_failed"):
             sends.setdefault(note["n"], []).append(note)
     edits: dict[int, list[dict]] = {}
     for ev in r.edits:
@@ -1037,13 +1056,16 @@ def cmd_trace(args: argparse.Namespace) -> int:
                 else _trace_failure(rec, o) if o else "no outcome (cut short)")
         if n in sends and o.get("ok"):
             what += f" · logical {rec['bytes']:,} B"
+        if n in recoveries:
+            what += " · WS recovery"
         for send in sends.get(n, []):
-            mode = "delta" if send["incremental"] else "full"
-            what += f" · WS {mode} {send['bytes']:,} B ({send['reason']})"
+            what += " · " + _trace_ws_send(send)
         if n in fallbacks:
             what += " · WebSocket fallback"
             if detail := _trace_network(fallbacks[n]):
                 what += f" ({detail})"
+            if cooldown := fallbacks[n].get("cooldown_s"):
+                what += f" · cooldown {cooldown}s"
         print(f"{n:>4}  {rec['turn']:>4}  {rec['items']:>5}  {len(rec['add']):>4}  {what}")
     print("freehand trace ID --request N prints the full logical request; --verify checks them all.")
     return 0

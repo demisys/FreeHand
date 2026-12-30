@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -34,6 +35,14 @@ class HandshakeError(Exception):
 
 class Closed(Exception):
     """The connection ended (a close frame, or the socket went away)."""
+
+    def __init__(self, message: str, *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class MessageTooLarge(Exception):
+    """A known message limit or an explicit size rejection, not a lost connection."""
 
 
 class ProtocolError(Closed):
@@ -110,6 +119,7 @@ class WebSocket:
         self.sock.settimeout(ht)
         self._send_lock = threading.Lock()
         self._buf = b""
+        self.last_json_bytes: int | None = None
         self.closed = False
         try:
             key = base64.b64encode(os.urandom(16)).decode()
@@ -141,6 +151,8 @@ class WebSocket:
             if got.get("sec-websocket-accept") != accept:
                 self.close()
                 raise ProtocolError("the server's handshake did not match")
+            limit = got.get("x-codex-websocket-max-message-bytes", "")
+            self.max_message_bytes = (int(limit) or None) if re.fullmatch(r"[0-9]{1,19}", limit) else None
             self.sock.settimeout(timeout)
         except BaseException:
             self.close()
@@ -148,6 +160,9 @@ class WebSocket:
 
     def send_json(self, obj: Any) -> int:
         payload = json.dumps(obj).encode("utf-8")
+        self.last_json_bytes = len(payload)
+        if self.max_message_bytes is not None and len(payload) > self.max_message_bytes:
+            raise MessageTooLarge(f"WebSocket message of {len(payload)} bytes exceeds limit {self.max_message_bytes}.")
         self._send(0x1, payload)
         return len(payload)
 
@@ -198,6 +213,48 @@ class WebSocket:
         finally:
             self.sock.settimeout(timeout)
 
+    def pending_rejection(self) -> int | dict[str, Any] | None:
+        """A broken pipe can hide a close or error already sent by the server. This socket is being
+        discarded: never wait for more data, answer pings or accept output from a failed upload."""
+        budget = 65536
+        buf = bytearray(self._buf[:budget])
+        try:
+            self.sock.setblocking(False)
+            while len(buf) < budget:
+                chunk = self.sock.recv(budget - len(buf))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        except OSError:
+            pass  # Even after a reset we may have buffered the reply.
+        pos = 0
+        while pos + 2 <= len(buf):
+            frame, size = buf[pos:pos + 2]
+            pos += 2
+            # Only complete, unmasked text and control frames that fit the scan budget.
+            if frame == 0x81 and size == 126 and pos + 2 <= len(buf):
+                size = struct.unpack_from("!H", buf, pos)[0]
+                pos += 2
+            elif frame not in (0x81, 0x88, 0x89, 0x8A) or size > 125:
+                break
+            end = pos + size
+            if end > len(buf):
+                break
+            if frame == 0x88:
+                return struct.unpack_from("!H", buf, pos)[0] if size >= 2 else None
+            if frame == 0x81:
+                try:
+                    event = json.loads(buf[pos:end].decode("utf-8"))
+                except (ValueError, RecursionError):
+                    break
+                kind = event.get("type") if isinstance(event, dict) else None
+                if kind in ("error", "response.failed"):
+                    return event
+                if not isinstance(kind, str) or kind.startswith("response."):
+                    break
+            pos = end
+        return None
+
     def recv_json(self) -> Any:
         message, opcode = b"", 0
         while True:
@@ -219,7 +276,8 @@ class WebSocket:
                 continue
             if op == 0x8:
                 code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 0
-                raise Closed(f"closed by the server ({code}) {payload[2:].decode('utf-8', 'replace')}".strip())
+                reason = payload[2:].decode("utf-8", "replace")
+                raise Closed(f"closed by the server ({code}) {reason}".strip(), code=code or None)
             if op in (0x1, 0x2):
                 opcode = op
             message += payload

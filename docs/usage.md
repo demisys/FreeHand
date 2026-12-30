@@ -501,16 +501,23 @@ A changed prefix (including an expired status message), different settings, a st
 requires a fresh full request. If the service explicitly rejects a continuation before generation, Freehand
 can send the full request once. An interrupted stream still uses the usual retry limits.
 
-Once WebSockets have worked on this service, a temporary connection or upload failure switches to HTTPS.
-After five minutes, the next eligible model call tries a fresh full WebSocket request. No background probes
-run, and HTTPS retries and context summaries never switch transport mid-call. An unsupported endpoint, a
-certificate or protocol error, or a service where WebSockets never worked keeps Freehand on HTTPS until you
-restart or change services. The usual fallback after exhausting stream retries also stays on HTTPS, except
-during a recovery attempt, when Freehand can try again after another five minutes.
+After a temporary connection or upload failure, Freehand falls back to HTTPS. If WebSockets worked before
+on this service, the next eligible model call at least five minutes later tries a fresh full WebSocket request.
+There are no background probes. HTTPS retries and context summaries never switch transport mid-call.
+A failed first connection, an unsupported endpoint or a certificate or protocol error keeps Freehand on HTTPS
+until you restart or change services. The usual fallback after exhausting stream retries also stays on HTTPS,
+except during a recovery attempt, when Freehand can try again after another five minutes.
+
+If the server advertises a WebSocket message size limit, Freehand compares it with the JSON it would send
+(full or delta). A message over that limit goes straight to HTTPS. A server rejection for size (close code
+1009) before the response starts has the same effect. With continuation enabled, the five-minute cooldown
+applies even if this was the first request: after a trim the history may fit again.
 
 `freehand trace <id>` shows the logical request size and the JSON bytes written for each `WS full` or `WS delta`
-request, excluding framing and connection overhead. A rejected delta and its full retry share a row. `--request N`
-and `--verify` always use the full logical request, not the smaller WebSocket message.
+request, excluding framing and connection overhead. A rejected delta and its full retry share a row.
+For a skipped or failed upload, the size marked `planned` is **not** a count of bytes sent. The trace also
+shows advertised limits, close codes, cooldowns and recovery attempts. `--request N` and `--verify` always
+use the full logical request, not the smaller WebSocket message.
 
 ### Questions from the model
 
