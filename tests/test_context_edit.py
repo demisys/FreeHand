@@ -180,6 +180,7 @@ def test_range_trim_resolves_gaps_and_open_end_at_staging_not_save(range_trim):
     (["1-3"], ["3.1", "3.1"]), (["1-3"], ["1.1", "3.1", "3.2"]), (["1-3"], ["1.1.1"]),
     (["1-3"], [("1.1", 2, 1)]), (["1-3"], [("1.1", 1, 3)]), (["1-3"], [("1.1", 1)]),
     (["1-3"], [("1.1", 0, 2)]), (["1-3"], [("1.1", True, 2)]),
+    (["1-"], 0), (["1-"], False), (["1-"], None),
 ])
 def test_invalid_range_trim_is_atomic(range_trim, refs, keep):
     editor, path = range_trim

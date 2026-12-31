@@ -122,6 +122,7 @@ def test_a_text_reply_within_the_turn_does_not_lose_the_request():
     ("context.rewind('1.1', 'n', keep='1.1')", "stays without a copy"),
     ("context.rewind('1.1', 'n', keep=[('2.1', 9, 10)])", "2.1 has no lines 9-10"),
     ("context.rewind('1.1', 'n', keep='7.1')", "no result '7.1' in the conversation to keep"),
+    ("context.rewind('1.1', 'n', keep=False)", "keep must be"),
     ("context.rewind('1.1', 'n', keep=('2.1', 1, -1))", 'Lines in keep are ("2.1", first, last)'),
     ("context.rewind('1.1', 'n', keep=['2.1', 1, 2.5])", 'Lines in keep are ("2.1", first, last)'),
     ("context.view('a.png'); context.rewind('1.1', 'n')", "separate call from rewinding"),

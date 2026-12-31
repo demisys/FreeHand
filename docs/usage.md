@@ -600,7 +600,8 @@ context.save()
 PY
 ```
 
-`remove` drops tool pairs. `replace` substitutes an assistant summary at the last changed pair. Both accept
+`remove` drops tool pairs. `replace` puts an assistant summary at the last changed pair in selector order.
+List selectors chronologically to keep the summary after all the work it describes. Both methods accept
 inclusive turn ranges: `"13-24"` selects all saved pairs on those turns, including parallel calls and skipping
 gaps from earlier edits. `"25-"` runs through the last saved turn **when staged**, not through subsequent calls
 before `save()`. Combine selectors as `context.remove("1-5", "8-9", "10.1")` or

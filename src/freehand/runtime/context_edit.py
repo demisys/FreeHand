@@ -284,8 +284,10 @@ def _expand_ranges(refs: list[str], items: list[Item]) -> list[str]:
 
 
 def _keeps(keep: Keep | Iterable[Keep]) -> Iterator[tuple[str, tuple[int, int] | None]]:
+    if not isinstance(keep, Iterable):
+        raise ValueError("keep must be a tool reference, a line range or an iterable of either")
     single = isinstance(keep, str) or (isinstance(keep, (list, tuple)) and any(isinstance(x, int) for x in keep))
-    for wanted in [keep] if single else keep or ():
+    for wanted in [keep] if single else keep:
         if isinstance(wanted, str):
             yield wanted, None
             continue
