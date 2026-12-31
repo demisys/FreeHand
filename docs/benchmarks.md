@@ -285,6 +285,35 @@ matches identical `read_file` path and range expressions, not resolved paths. `n
 count `numbered=True`, direct arguments to `print` and final expressions, respectively. `guards` counts checks
 for `'context' in globals()` or its negation. `git_status` matches text in Bash calls and literal `bash()` commands.
 
+#### How often did a trim take one call, and what was cached afterward?
+
+```bash
+uv run python scripts/analyze-sessions.py --trims ~/.freehand/sessions/SESSION_ID
+```
+
+Each `T` row is a model turn with a mid-turn transcript edit, excluding image views and rewinds. Direct file
+edits count too. `calls` estimates the number of model calls from `context.beginTrim()` through `context.save()`,
+inclusive. It recognizes direct top-level calls in successful Python cells and the documented `$FREEHAND_CONTEXT`
+Bash example. It does not execute code or infer what a helper did. `single` and `multi` count known spans;
+`extra_calls` counts calls beyond one in each. A `?` means there wasn't enough evidence.
+
+`input`, `cached` and `uncached` are journal tokens on the next metered call. `net` is its input minus the input
+on the editing turn (negative means smaller). `measured` counts comparable pairs; these columns sum over those
+pairs only. They include new work and harness notes, not just the effect of the edit. Uncached input isn't a
+measure of avoidable cost or of subscription usage.
+
+For Responses, the report also looks for the session's `requests.jsonl` trace, not the content blobs.
+`boundary=#N` identifies the longest intact earlier request in an uninterrupted chain with the same request frame.
+`expected` is the cached count observed when a successful append first extended that request, **not** its full
+input size. The prediction uses only observations before the post-trim call. Gaps (including retries), changed
+settings, provider transformations or missing metering can leave the boundary unknown. A prefix restored after
+an earlier edit broke it is not tracked.
+
+`idle_s` is time since the append or the last exact post-trim match for that boundary. `recent` means under 30
+minutes, `stale` 30 minutes or more. This is an exploratory comparison, not a provider expiration rule. `exact`
+means the next cached count matched, `zero` a cache miss, and `different` any other positive count. The totals
+give matches / predictions for each age group and the number of trims without predictions (`unknown`).
+
 #### What did rewinding cost?
 
 ```bash

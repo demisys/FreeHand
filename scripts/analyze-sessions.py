@@ -14,6 +14,7 @@ from freehand import export, session
 from freehand.runtime import compaction, context_edit
 
 import rewind_report
+import trim_report
 
 
 GIT_STATUS = re.compile(r"\bgit\s+status\b")
@@ -25,6 +26,16 @@ def called_name(node: ast.AST) -> str | None:
     return None
 
 
+def parse_cell(code: str | None) -> ast.Module | None:
+    try:
+        # Parser warnings can quote a line of the recorded source.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return ast.parse(code) if isinstance(code, str) else None
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
 class Activity(ast.NodeVisitor):
     """Count source patterns, not executions. A loop counts once and a function body isn't a new cell."""
 
@@ -34,7 +45,7 @@ class Activity(ast.NodeVisitor):
         self.reads = set()
         self.names = defaultdict(Counter)
 
-    def cell(self, code: str | None, result: dict, counts: Counter) -> None:
+    def cell(self, tree: ast.Module | None, result: dict, counts: Counter) -> None:
         counts["python"] += 1
         if result.get("reused_worker") and not result.get("reset"):
             counts["reused"] += 1
@@ -45,13 +56,6 @@ class Activity(ast.NodeVisitor):
             counts["resets"] += 1
         if result.get("exit_code") or result.get("killed") or result.get("crashed"):
             counts["errors"] += 1
-        try:
-            # Parser warnings can quote a line of the recorded source.
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                tree = ast.parse(code) if isinstance(code, str) else None
-        except (SyntaxError, ValueError, RecursionError):
-            tree = None
         if tree is None:
             counts["unparsed"] += 1
             return
@@ -139,7 +143,7 @@ def prefix_mismatches(entries) -> set[str]:
             and entry.get("reason") == "prefix_mismatch" and isinstance(entry.get("id"), str)}
 
 
-def steps(directory: Path, trace: rewind_report.Trace | None = None):
+def steps(directory: Path, trace: rewind_report.Trace | None = None, trims: trim_report.Trace | None = None):
     """Group by journal turn, not by tool call. Compaction can add requests to the same turn."""
     activity = Activity()
     rows = []
@@ -157,6 +161,8 @@ def steps(directory: Path, trace: rewind_report.Trace | None = None):
                 continue
             if trace is not None:
                 trace.record(turn, event, pending)
+            if trims is not None:
+                trims.record(turn, event)
             if kind in EVENTS:
                 counts[EVENTS[kind]] += 1
             if kind == "model_call":
@@ -179,9 +185,18 @@ def steps(directory: Path, trace: rewind_report.Trace | None = None):
                     continue
                 args = export._args(raw) if isinstance(raw, str) else {}
                 if tool == "python":
-                    activity.cell(args.get("code"), event, counts)
-                elif tool == "bash" and GIT_STATUS.search(str(args.get("command", ""))):
-                    counts["git_status"] += 1
+                    tree = parse_cell(args.get("code"))
+                    activity.cell(tree, event, counts)
+                    if trims is not None:
+                        trims.cell(tree, event)
+                elif tool == "bash":
+                    command = str(args.get("command", ""))
+                    if GIT_STATUS.search(command):
+                        counts["git_status"] += 1
+                    if trims is not None and "$FREEHAND_CONTEXT" in command:
+                        lines = command.strip().split("\n")
+                        if lines[0] == "python3 \"$FREEHAND_CONTEXT\" <<'PY'" and lines[-1] == "PY":
+                            trims.cell(parse_cell("\n".join(lines[1:-1])), event)
         new = removed - previous
         counts["mismatch"] = len(removed)
         counts["new"] = len(new)
@@ -266,6 +281,8 @@ def main() -> None:
     parser.add_argument("--schedule", action="store_true",
                         help="retained transcript: R reasoning, R!5 first mismatch on turn 5, t tool result, A reply")
     parser.add_argument("--names", action="store_true", help="include import and helper identifiers across sessions")
+    parser.add_argument("--trims", action="store_true",
+                        help="mid-turn trims, model calls per trim, net context changes and Responses cache boundaries")
     parser.add_argument("--rewinds", action="store_true",
                         help="context.rewind attempts, cache write lifetimes, refetches and estimated 1h savings")
     parser.add_argument("--claude-project", type=Path, metavar="DIR",
@@ -282,11 +299,13 @@ def main() -> None:
 
     totals = Counter()
     rewind_totals = Counter()
+    trim_totals = Counter()
     names = defaultdict(Counter)
     for directory in sorted(sessions):
         trace = rewind_report.Trace() if args.rewinds else None
+        trims = trim_report.Trace() if args.trims else None
         try:
-            rows, first_mismatch, identifiers = steps(directory, trace)
+            rows, first_mismatch, identifiers = steps(directory, trace, trims)
         except (OSError, ValueError, RecursionError):
             print(f"Skipping unreadable session: {directory}", file=sys.stderr)
             continue
@@ -299,6 +318,8 @@ def main() -> None:
             print_steps(rows)
         if args.schedule:
             print("schedule:", schedule(directory, first_mismatch))
+        if trims is not None:
+            trim_totals.update(trim_report.report(directory, trims))
         if trace is not None:
             rewind_totals.update(rewind_report.report(directory, trace, args.claude_project))
         if args.names:
@@ -309,6 +330,8 @@ def main() -> None:
         parser.error("no readable Freehand sessions")
     if totals["sessions"] > 1:
         print_summary(f"Total ({totals['sessions']} sessions)", totals)
+        if args.trims:
+            trim_report.summary(trim_totals)
         if args.rewinds:
             rewind_report.summary(rewind_totals)
     for (kind, name), counts in sorted(names.items()):

@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from freehand.runtime import calltrace
+
 from fakes import FakeResponses, call, make_session, run_runner, say
 
 
@@ -303,3 +305,176 @@ def test_rewind_summary_handles_partial_cache_hits_missing_archives_and_user_und
     assert "cuts=1 failed=0 retries=0  output=100 thinking=12" in total
     assert "refetch_chars=? refetch_tokens~?" in total and "net=?" in total
     assert "private" not in report.stdout + report.stderr
+
+
+def trim(turn, **extra):
+    return {"turn": turn, "kind": "transcript_edit", "when": "mid-turn", "items_before": 9, "items_after": 6, **extra}
+
+
+def test_trim_report_matches_the_saved_edit_to_model_calls_not_inventory_mentions(tmp_path):
+    srv = FakeResponses([[call("python", 1, code="print('private result')")],
+                         [call("python", 2, code="context.beginTrim(); print(context.inventory())")],
+                         [call("python", 3, code="context.remove('1-1'); context.save()")],
+                         [call("python", 4, code="print('context.beginTrim()')")],
+                         [call("python", 5, code="context.beginTrim(); context.remove('4-'); context.save()")],
+                         [say("private answer")]])
+    try:
+        session = make_session(tmp_path, srv.url, python_repl="stateful", status_line=False)
+        assert run_runner(session).returncode == 0
+    finally:
+        srv.close()
+    report = analyze("--trims", session)
+    assert report.returncode == 0, report.stderr
+    assert "T3 calls=2 net=+1 input=1003 cached=900 uncached=103" in report.stdout
+    assert "T5 calls=1 net=+1 input=1005 cached=900 uncached=105" in report.stdout
+    assert "trims=2 single=1 multi=1 extra_calls=1" in report.stdout
+    assert "measured=2 net=+2 input=2008 cached=1800 uncached=208" in report.stdout
+    assert "private" not in report.stdout + report.stderr
+
+
+def write_records(path, records, tail=""):
+    path.write_text("".join(json.dumps(r) + "\n" for r in records) + tail, encoding="utf-8")
+
+
+def cache_trace(session, rows):
+    """Use real keep/add encoding, without retaining any blobs for the analyzer."""
+    events = []
+    trace = calltrace.Trace(calltrace.trace_dir(session))
+    for turn, (ts, items, cached, edit) in enumerate(rows, 1):
+        n = trace.request({"model": "private", "input": list(items)}, "input", turn)
+        inp = 5000 + len(items) * 1000
+        trace.response(n, True, usage={"input_tokens": inp, "input_tokens_details": {"cached_tokens": cached}})
+        events.append({"kind": "model_call", "turn": turn, "request": n, "input_tokens": inp, "cached_tokens": cached})
+        if edit:
+            events.append(trim(turn))
+    record(session, events)
+    trace.blobs.unlink()
+    records = [json.loads(line) for line in trace.requests.read_text().splitlines()]
+    for row in records:
+        row["ts"] = rows[row["n"] - 1][0]
+    return trace.requests, records, events
+
+
+def test_trim_boundaries_are_whole_prior_inputs_last_used_before_the_prediction(tmp_path):
+    path, records, _ = cache_trace(tmp_path, [
+        (0, "a", 0, False), (10, "abc", 3987, False), (20, "abcde", 7123, True),
+        (1200, "abcdf", 7123, True), (2400, "abcg", 7123, True), (4200, "abch", 0, True),
+        (4210, "abci", 7296, True), (4220, "abz", 3987, True), (4230, "x", 128, False),
+    ])
+    records.append({"kind": "summary", "text": "private summary"})
+    write_records(path, records, tail='{"private')
+    report = analyze("--trims", tmp_path)
+    assert report.returncode == 0, report.stderr
+    output = report.stdout
+    # T3 keeps one more item than request 2. Its endpoint came from the append on request 3, not 2's input.
+    assert "T3 calls=? net=+0 input=10000 cached=7123 uncached=2877" in output
+    assert "boundary=#2 expected=7123 idle_s=1180 recent exact" in output
+    assert "boundary=#2 expected=7123 idle_s=1200 recent exact" in output
+    assert "boundary=#2 expected=7123 idle_s=1800 stale zero" in output
+    assert "boundary=#2 expected=7123 idle_s=1810 stale different" in output
+    assert "boundary=#1 expected=3987 idle_s=4210 stale exact" in output
+    assert "recent_exact=2/2 stale_exact=1/3 unknown=1" in output
+    assert "private" not in output + report.stderr
+
+
+def test_trim_with_no_changed_prefix_cannot_teach_or_bypass_a_boundary(tmp_path):
+    # An edit can leave the whole request intact, e.g. if it only removed the editing cell itself.
+    path, records, _ = cache_trace(tmp_path, [
+        (0, "a", 0, False), (5, "abc", 1000, True), (10, "abcd", 2000, True),
+        (15, "abce", 2000, True), (20, "af", 1000, False),
+    ])
+    write_records(path, records)
+    report = analyze("--trims", tmp_path)
+    assert report.returncode == 0, report.stderr
+    # No clean append measured #2. Do not predict #1 until #2's prefix is actually broken.
+    assert report.stdout.count("boundary=?") == 2
+    assert "boundary=#1 expected=1000 idle_s=15 recent exact" in report.stdout
+
+
+def test_trim_predictions_abstain_on_ambiguous_histories_and_missing_metering(tmp_path):
+    cases = ("frame", "gap", "transform", "steering", "missing", "zero", "chat", "not_append", "duplicate", "retry",
+             "duplicate_request", "unmetered", "time_reversal", "aggregate", "malformed")
+    for case in cases:
+        session = tmp_path / case
+        path, rows, events = cache_trace(session, [
+            (0, "a", 0, False), (5, "abc", 1000, True), (10, "ad", 1000, False)])
+        if case == "frame":
+            rows[4]["frame"] = "other"
+        elif case == "gap":
+            del rows[:2]
+        elif case == "transform":
+            events.insert(1, {"turn": 1, "kind": "input_transformations", "entries": [{"id": "private"}]})
+        elif case == "steering":
+            # Multiple model_call events can share one WebSocket request number.
+            events.insert(1, {"kind": "model_call", "turn": 2, "request": 2, "input_tokens": 7000, "cached_tokens": 1})
+        elif case == "missing":
+            del rows[5]["usage"]["input_tokens_details"]
+        elif case == "zero":
+            rows[3]["usage"]["input_tokens_details"]["cached_tokens"] = events[1]["cached_tokens"] = 0
+        elif case == "chat":
+            for row in rows[::2]:
+                row["key"] = "messages"
+        elif case == "not_append":
+            rows[2].update(keep=0, add=["other"] + rows[2]["add"])
+        elif case == "duplicate":
+            rows.append(rows[-1])
+        elif case == "duplicate_request":
+            rows.append(rows[2])
+        elif case == "unmetered":
+            rows[5]["usage"]["input_tokens"] += 1
+        elif case == "time_reversal":
+            rows[4]["ts"] = 4
+        elif case == "aggregate":
+            rows[5]["usage"]["requests"] = [{}, {}]
+            rows[5]["usage"]["last_request"] = {"input_tokens": 1200}
+        elif case == "malformed":
+            rows[4]["items"] += 1
+        elif case == "retry":
+            events[-1]["request"] = 4
+            rows[4]["n"] = rows[5]["n"] = 4
+            rows[4:4] = [{**rows[4], "n": 3}, {"kind": "response", "ok": False, "n": 3, "error": "private"}]
+        write_records(path, rows)
+        write_records(session / "log/journal.jsonl", events)
+    report = analyze("--trims", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert f"recent_exact=0/0 stale_exact=0/0 unknown={len(cases)}" in report.stdout
+    assert "boundary=#" not in report.stdout and "private" not in report.stdout + report.stderr
+    # Aggregated usage does not measure one context; do not report it as a net change.
+    assert report.stdout.count("T2 calls=? net=?") == 1
+
+
+def test_trim_report_counts_only_direct_saves_without_crossing_a_reset(tmp_path):
+    command = """python3 "$FREEHAND_CONTEXT" <<'PY'
+context.beginTrim()
+context.remove("1-2")
+context.save()
+PY"""
+    record(tmp_path, [
+        model_call(1, 1, 1), *cell(1, "context.beginTrim()"),
+        model_call(2, 1, 1), *cell(2, "context.save()", reset=True), trim(2),
+        model_call(3, 1, 1), {"turn": 3, "kind": "tool_call", "tool": "bash", "args": json.dumps({"command": command})},
+        {"turn": 3, "kind": "tool_result", "tool": "bash", "exit_code": 0}, trim(3),
+        model_call(4, 1, 1), *cell(4, "def f(): context.beginTrim()\ncontext.save()"), trim(4),
+        model_call(5, 1, 1), *cell(5, "context.beginTrim(); context.save()", exit_code=1), trim(5),
+    ])
+    report = analyze("--trims", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert "T3 calls=1" in report.stdout
+    assert "trims=4 single=1 multi=0 extra_calls=0" in report.stdout
+    assert report.stdout.count("calls=?") == 3
+
+
+def test_trim_report_without_trace_excludes_views_rewinds_and_compaction(tmp_path):
+    record(tmp_path, [
+        model_call(1, 3, 10), trim(1, viewed=[123]), model_call(2, 4, 5), trim(2, rewound_to=0),
+        model_call(3, 5, 6), trim(3, when="between turns"),
+        model_call(4, 6, 9), *cell(4, "context.beginTrim(); context.cancel()"), trim(4),
+        model_call(5, 5, 3), trim(5), model_call(6, 1, 150, purpose="compaction"),
+        model_call(7, 6, 7), trim(7),
+    ])
+    report = analyze("--trims", "--rewinds", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert "trims=3 single=0 multi=0 extra_calls=0" in report.stdout
+    assert "measured=1 net=-7 input=8 cached=5 uncached=3" in report.stdout
+    assert "T5 calls=? net=? input=?" in report.stdout and "T7 calls=? net=? input=?" in report.stdout
+    assert "recent_exact=0/0 stale_exact=0/0 unknown=3" in report.stdout
