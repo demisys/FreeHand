@@ -7,15 +7,17 @@ import re
 import runpy
 import sys
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Union
 
 
 Item = dict[str, Any]
+Keep = Union[str, tuple[str, int, int]]
 RESPONSE_CALLS = ("function_call", "custom_tool_call")
 RESPONSE_RESULTS = tuple(kind + "_output" for kind in RESPONSE_CALLS)
 # Only the final line of a native tool result identifies a pair, never a marker printed by the command.
 _LABEL = re.compile(r"\n\[tool (\d+\.\d+)\]\Z")
 _IMAGE_REF = re.compile(r"(\d+\.\d+)\.\d+")
+_TURN_RANGE = re.compile(r"([1-9][0-9]*)-([1-9][0-9]*)?")
 
 REASONING_EDITS = (
     "\nWhen you edit the conversation, the framework automatically discards all reasoning blocks from the earliest\n"
@@ -258,21 +260,69 @@ def _trim_images(items: list[Item], owners: set[str], remove: set[str], keep: se
     return out
 
 
+def _expand_ranges(refs: list[str], items: list[Item]) -> list[str]:
+    """Resolve ranges now, not at save: an open end must not swallow later turns."""
+    if not refs or not all(isinstance(r, str) for r in refs):
+        raise ValueError('Use tool references like "35.1", turn ranges like "12-34" or images like "35.1.2"')
+    if not any("-" in r for r in refs):
+        return refs
+    saved = [(ref, int(ref.split(".")[0])) for ref, _, _, _ in _pairs(items)]
+    expanded = []
+    for ref in refs:
+        if "-" not in ref:
+            expanded.append(ref)
+            continue
+        match = _TURN_RANGE.fullmatch(ref)
+        if not match:
+            raise ValueError(f'Invalid turn range {ref!r}; use "12-34" or "12-"')
+        start, end = int(match[1]), int(match[2]) if match[2] else None
+        pairs = [label for label, turn in saved if start <= turn and (end is None or turn <= end)]
+        if not pairs:
+            raise ValueError(f"No saved tool pairs in turn range {ref}")
+        expanded.extend(pairs)
+    return expanded
+
+
+def _keeps(keep: Keep | Iterable[Keep]) -> Iterator[tuple[str, tuple[int, int] | None]]:
+    single = isinstance(keep, str) or (isinstance(keep, (list, tuple)) and any(isinstance(x, int) for x in keep))
+    for wanted in [keep] if single else keep or ():
+        if isinstance(wanted, str):
+            yield wanted, None
+            continue
+        if not isinstance(wanted, (tuple, list)) or not wanted or not isinstance(wanted[0], str):
+            raise ValueError('Use keep=["35.1", ("36.1", first, last)]')
+        ref, *lines = wanted
+        if len(lines) != 2 or not all(type(n) is int for n in lines) or not 1 <= lines[0] <= lines[1]:
+            raise ValueError(f'Lines in keep are ("{ref}", first, last), counted from 1')
+        yield ref, (lines[0], lines[1])
+
+
 def rewrite(items: list[Item], changes: dict[str, str | None], editors: set[str],
-            keep_images: set[str] | None = None) -> list[Item]:
+            keep_images: set[str] | None = None, keep: dict[str, tuple[int, int] | None] | None = None) -> list[Item]:
     """Remove exact pairs, not entire messages containing them or other calls with the same ID."""
+    keep = keep or {}
     images = {ref for ref in changes if _IMAGE_REF.fullmatch(ref)}
-    missing = set(changes) - images
+    missing = (set(changes) - images) | keep.keys()
     owners: set[str] = set()
     drop: set[int] = set()
     summaries: dict[int, Item] = {}
     for ref, call, result, output in _pairs(items):
-        if ref in changes:
+        if ref in changes or ref in keep:
             if ref not in missing:
                 raise ValueError(f"Duplicate tool reference {ref}")
             missing.remove(ref)
-            if changes[ref]:
-                summaries[id(result)] = _summary(result, changes[ref])
+            if ref not in changes:
+                continue
+            text = changes[ref]
+            if lines := keep.get(ref):
+                first, last = lines
+                shown = output.split("\n")
+                if last > len(shown):
+                    raise ValueError(f"{ref} has no lines {first}-{last}")
+                copy = f"Copy of {ref}, lines {first}-{last}:\n" + "\n".join(shown[first - 1:last])
+                text = text + "\n\n" + copy if text else copy
+            if text:
+                summaries[id(result)] = _summary(result, text)
         elif ref not in editors or not output.rsplit("\n", 1)[-1].startswith("[exit 0,"):
             # A failed cell, including one that raised after save(), still needs its diagnostic.
             continue
@@ -329,6 +379,7 @@ class Context:
 
     def cancel(self) -> None:
         self._changes: dict[str, str | None] = {}
+        self._keep: dict[str, tuple[int, int] | None] = {}
         self._keep_images: set[str] = set()
         self._editors: set[str] = set()
         self._recording = False
@@ -384,34 +435,48 @@ class Context:
                 return text
         raise ValueError(f"Unknown or unpaired tool reference {ref}")
 
-    def _stage(self, refs: list[str], summary: str | None, keep: list[str]) -> None:
-        if self._read().get("_context_rewind", {}).get("ref") == self._ref:
+    def _stage(self, refs: list[str], summary: str | None, keep: Keep | Iterable[Keep],
+               keep_images: Iterable[str] = ()) -> None:
+        data = self._read()
+        if data.get("_context_rewind", {}).get("ref") == self._ref:
             raise ValueError("Trim in a separate call from rewinding")
-        if not refs or not all(isinstance(r, str) for r in refs):
-            raise ValueError('Use tool references like "35.1" or image references like "35.1.2"')
-        unique = set(refs + keep)
-        if len(unique) != len(refs) + len(keep) or not unique.isdisjoint(self._changes.keys() | self._keep_images):
+        refs = _expand_ranges(refs, data["items"])
+        images = [keep_images] if isinstance(keep_images, str) else list(keep_images)
+        kept = {}
+        for ref, lines in _keeps(keep):
+            if ref not in refs or _IMAGE_REF.fullmatch(ref):
+                raise ValueError(f"Keep only tool pairs in this selection, not {ref!r}")
+            if ref in kept:
+                raise ValueError(f"Reference {ref} used twice in keep")
+            kept[ref] = lines
+        changed = [r for r in refs if r not in kept or kept[r] is not None]
+        if not changed:
+            raise ValueError("Nothing to trim after keep")
+        for ref in images:
+            match = _IMAGE_REF.fullmatch(ref) if isinstance(ref, str) else None
+            if not match or match[1] not in changed:
+                raise ValueError(f"Image {ref} must belong to a tool being replaced")
+        selected = set(refs + images)
+        reserved = self._changes.keys() | self._keep.keys() | self._keep_images
+        if len(selected) != len(refs) + len(images) or not selected.isdisjoint(reserved):
             raise ValueError("Reference used twice; context.cancel() discards pending edits")
-        self._keep_images.update(keep)
-        self._changes.update(dict.fromkeys(refs))
-        self._changes[refs[-1]] = summary
+        self._keep_images.update(images)
+        self._keep.update(kept)
+        self._changes.update(dict.fromkeys(changed))
+        self._changes[changed[-1]] = summary
         self._editors.add(self._ref)
 
-    def remove(self, *refs: str) -> None:
-        self._stage(list(refs), None, [])
+    def remove(self, *refs: str, keep: Keep | Iterable[Keep] = ()) -> None:
+        self._stage(list(refs), None, keep)
 
-    def replace(self, refs: str | Iterable[str], summary: str, *, keep_images: Iterable[str] = ()) -> None:
+    def replace(self, refs: str | Iterable[str], summary: str, *, keep: Keep | Iterable[Keep] = (),
+                keep_images: Iterable[str] = ()) -> None:
         if not isinstance(summary, str) or not summary.strip():
             raise ValueError("Supply summary text or use context.remove()")
         tools = [refs] if isinstance(refs, str) else list(refs)
         if any(isinstance(r, str) and _IMAGE_REF.fullmatch(r) for r in tools):
             raise ValueError("Replace tool pairs or use context.remove() for individual images")
-        keep = [keep_images] if isinstance(keep_images, str) else list(keep_images)
-        for ref in keep:
-            match = _IMAGE_REF.fullmatch(ref) if isinstance(ref, str) else None
-            if not match or match[1] not in tools:
-                raise ValueError(f"Image {ref} must belong to a tool being replaced")
-        self._stage(tools, summary, keep)
+        self._stage(tools, summary, keep, keep_images)
 
     def save(self) -> None:
         data = self._read()
@@ -424,7 +489,7 @@ class Context:
             data["_context_views"] = [p for p in pending if p["_context_image"]["ref"] not in changes]
             for part in pending:
                 changes.pop(part["_context_image"]["ref"], None)
-        data["items"] = rewrite(data["items"], changes, self._editors, self._keep_images)
+        data["items"] = rewrite(data["items"], changes, self._editors, self._keep_images, self._keep)
         # The current turn, including this call, is still in the agent's memory. Multiple saves can share a turn.
         turn = self._ref.split(".")[0]
         editors = self._editors | {self._ref} | set(data.get("_context_editors", []))
@@ -443,7 +508,7 @@ class Context:
                              "to cut after, only 0 goes back that far")
         return calls[turn] if turn else 0
 
-    def rewind(self, to: str | int, notes: str, keep: str | Iterable[str | tuple[str, int, int]] = ()) -> None:
+    def rewind(self, to: str | int, notes: str, keep: Keep | Iterable[Keep] = ()) -> None:
         """Ask the agent to go on after turn *to*, a number or one of its calls (0: after the first user message), with
         *notes* and copies of results. It does so once this call has succeeded, in sessions with `context_rewind`."""
         data = self._read()
@@ -463,12 +528,7 @@ class Context:
             raise ValueError("View images in a separate call from rewinding")
         last_turn = int(str(to).split(".")[0])
         copies = []
-        single = isinstance(keep, str) or (isinstance(keep, (list, tuple))
-                                           and any(isinstance(part, int) for part in keep))
-        for wanted in [keep] if single else keep or ():
-            ref, *lines = [wanted] if isinstance(wanted, (str, int)) else wanted
-            if not isinstance(ref, str) or not all(type(line) is int for line in lines):
-                raise ValueError(f'Lines in keep are ("{ref}", first, last), counted from 1')
+        for ref, lines in _keeps(keep):
             if ref not in shown:
                 raise ValueError(f"There is no result {ref!r} in the conversation to keep. A copy from an earlier "
                                  "rewind cannot be kept, but notes can include text from the call's file in "
@@ -477,8 +537,6 @@ class Context:
             if int(ref.split(".")[0]) <= last_turn:
                 raise ValueError(f"{ref} is not after turn {last_turn}, so it stays without a copy")
             if lines:
-                if len(lines) != 2 or not 1 <= lines[0] <= lines[1]:
-                    raise ValueError(f'Lines in keep are ("{ref}", first, last), counted from 1')
                 first, last = lines
                 text = "\n".join(text.split("\n")[first - 1:last])     # splitlines() also counts form feeds and others
                 label += f", lines {first}-{last}"

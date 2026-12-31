@@ -303,9 +303,8 @@ def test_prompt_names_the_real_transcript_path(tmp_path):
 python3 "$FREEHAND_CONTEXT" <<'PY'
 context.beginTrim()
 context.remove("12.1", "12.2")""" in sent
-    assert 'context.replace(["13.1", "14.1"]' in sent
-    assert 'source = context.output("15.1").splitlines(keepends=True)' in sent
-    assert r'context.replace("15.1", "parser.py:41-60\n" + "".join(source[40:60]))' in sent
+    assert 'context.replace("13-24"' in sent and 'keep=["18.2", ("21.1", 40, 60)]' in sent
+    assert '"25-"' in sent and "without printing an inventory" in unwrapped
     assert "context.save()\nPY\n```" in sent
     assert "`context.inventory()` lists `(ref, output_chars)`" in unwrapped
     assert "`context.inventory(preview=40)`" in sent

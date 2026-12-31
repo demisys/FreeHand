@@ -117,6 +117,131 @@ def test_inventory_lists_only_saved_pairs_in_result_order(tmp_path, monkeypatch,
     assert "checked" in path.read_text()
 
 
+@pytest.mark.parametrize("provider", [providers.RESPONSES, providers.CHAT, providers.ANTHROPIC])
+def test_range_trim_in_one_cell_preserves_parallel_pairs_and_copies_lines(tmp_path, provider):
+    code = '''context.beginTrim()
+context.replace("1-2", "Checked both.", keep=["1.2", ("2.1", 2, 3)])
+context.save()'''
+    steps = [("Inspecting", [("bash", {"command": "echo obsolete"}), ("bash", {"command": "echo retained"})]),
+             ("Checking", [("bash", {"command": r"printf 'first\nsecond  \nthird\nfourth\n'"})]),
+             (None, [("python", {"code": code})]),
+             ("done", [])]
+    srv = scripted(provider, steps)
+    submit(tmp_path, srv, provider, mode="stateless")
+    sent = srv.requests[-1]["input" if provider == providers.RESPONSES else "messages"]
+    if provider == providers.CHAT:
+        sent = sent[1:]
+    wire = json.dumps(sent)
+    assert all(word not in wire for word in ("obsolete", "fourth", "context.save", "[tool 2.1]"))
+    assert all(word in wire for word in ("please check", "Inspecting", "Checking"))
+    assert wire.count("Checked both.") == 1 and r"Copy of 2.1, lines 2-3:\nsecond  \nthird" in wire
+    pairs = providers.convert(sent, provider, providers.RESPONSES)
+    kept, = results(pairs)
+    assert "retained" in kept and "[tool 1.2]" in kept
+    assert len([i for i in pairs if i.get("type") == "function_call"]) == 1
+    if provider == providers.RESPONSES:
+        assert reasoning(sent) == ["enc0"]  # Only the first turn's reasoning precedes the first edit.
+
+
+@pytest.fixture()
+def range_trim(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_SESSION", str(tmp_path))
+    editor = context_edit.Context()
+    editor._start_cell("9.1")
+    api = providers.Responses()
+    items = []
+    for k, ref in enumerate(("1.1", "3.1", "3.2", "6.1", "8.1")):
+        items += [custom(k, "print(1)"), api.tool_result(f"call_{k}", f"a\nb\n[tool {ref}]", custom=True)]
+    path = tmp_path / "transcript.json"
+    path.write_text(json.dumps({"items": items}))
+    return editor, path
+
+
+def test_range_trim_resolves_gaps_and_open_end_at_staging_not_save(range_trim):
+    editor, path = range_trim
+    editor.beginTrim()
+    editor.replace(["1.1", "2-4", "7-"], "done", keep="3.1")
+    items = json.loads(path.read_bytes())["items"]
+    items += [call("bash", 9, command="new"), providers.Responses().tool_result("call_bash_9", "new\n[tool 9.2]")]
+    path.write_text(json.dumps({"items": items}))
+    editor._start_cell("10.1")
+    editor.save()
+    assert [ref for ref, _ in editor.inventory()] == ["3.1", "6.1", "9.2"]
+    assert path.read_text().count("[Tool summary] done") == 1
+    editor.remove("3-3", "5-6", keep=("3.1", 2, 2))
+    editor.save()
+    assert editor.inventory() == [("9.2", 3)]
+    assert r"Copy of 3.1, lines 2-2:\nb" in path.read_text()
+
+
+@pytest.mark.parametrize("refs,keep", [
+    (["0-3"], []), (["4-3"], []), (["1--3"], []), (["1-3", "4-5"], []), (["10-"], []),
+    (["1-3", "3-"], []), (["1-3", "3.1"], ["3.1"]), (["1-3"], ["6.1"]), (["1-3"], ["2.1"]),
+    (["1-3"], ["3.1", "3.1"]), (["1-3"], ["1.1", "3.1", "3.2"]), (["1-3"], ["1.1.1"]),
+    (["1-3"], [("1.1", 2, 1)]), (["1-3"], [("1.1", 1, 3)]), (["1-3"], [("1.1", 1)]),
+    (["1-3"], [("1.1", 0, 2)]), (["1-3"], [("1.1", True, 2)]),
+])
+def test_invalid_range_trim_is_atomic(range_trim, refs, keep):
+    editor, path = range_trim
+    before = path.read_bytes()
+    with pytest.raises(ValueError):
+        editor.remove(*refs, keep=keep)
+        editor.save()
+    assert path.read_bytes() == before
+    editor.cancel()
+    editor.remove("1-3")
+    editor.save()
+    assert [ref for ref, _ in editor.inventory()] == ["6.1", "8.1"]
+
+
+def test_range_trim_checks_kept_results_and_overlap_even_between_cells(range_trim):
+    editor, path = range_trim
+    editor.remove("1-3", keep="3.1")
+    with pytest.raises(ValueError, match="twice"):
+        editor.replace("3.1", "oops")
+    with pytest.raises(ValueError, match="twice"):
+        editor.remove("3-")
+    items = json.loads(path.read_bytes())["items"]
+    del items[2:4]  # Another edit dropped 3.1 before save.
+    path.write_text(json.dumps({"items": items}))
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="3.1"):
+        editor.save()
+    assert path.read_bytes() == before
+
+
+def test_range_trim_from_bash_and_stateful_cells_uses_saved_refs_only(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="echo old"), call("bash", 2, command="echo retained")],
+        [shell(3, 'context.beginTrim()\ncontext.remove("1-", keep="1.2")\ncontext.save()')],
+        [cell(4, 'context.beginTrim()\ncontext.replace("1-", "found it")')],
+        [call("bash", 5, command="echo intervening")],
+        [cell(6, 'context.save()')],
+        [say("done")],
+    ])
+    submit(tmp_path, srv)
+    kept, = results(srv.requests[2]["input"])
+    assert "retained" in kept
+    last = srv.requests[-1]["input"]
+    new, = results(last)
+    assert "[tool 4.1]" in new and "intervening" in new
+    assert json.dumps(last).count("[Tool summary] found it") == 1
+
+
+def test_range_trim_keeps_views_with_whole_pairs_and_only_named_images_with_copies(range_trim):
+    editor, path = range_trim
+    data = json.loads(path.read_bytes())
+    for ref in ("3.1.1", "3.2.1", "3.2.2"):
+        info = {"ref": ref, "name": "test.png"}
+        data["items"].append(providers.Responses().user([{**image_part(PNG), "_context_image": info}]))
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="belong"):
+        editor.replace("3-3", "test", keep="3.1", keep_images=["3.1.1"])
+    editor.replace("3-3", "test", keep=["3.1", ("3.2", 1, 1)], keep_images=["3.2.2"])
+    editor.save()
+    assert [v["ref"] for v in editor.images()] == ["3.1.1", "3.2.2"]
+
+
 def test_trimmed_source_survives_provider_switch_for_tracebacks_and_inspect(tmp_path):
     line = "return 1 / n  # original definition"
     source = f"def divide(n):\n    {line}\n"

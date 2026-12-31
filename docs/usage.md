@@ -595,16 +595,26 @@ edit `transcript.json` directly. For tool pairs, the prompt shows how to use the
 python3 "$FREEHAND_CONTEXT" <<'PY'
 context.beginTrim()
 context.remove("12.1", "12.2")
-context.replace(["14.1", "16.2"], "The server rejects a missing filename with HTTP 400.")
-context.replace("35.1", "Relevant output:\n" + context.output("35.1")[:300])
+context.replace("13-24", "The server rejects a missing filename with HTTP 400.", keep=["18.2", ("21.1", 40, 60)])
 context.save()
 PY
 ```
 
-`output` reads the result in the transcript, not the full log. `replace` substitutes one assistant summary for
-one or more complete pairs. `save` checks the references against the latest transcript before writing; a missing
-reference leaves the file unchanged. The next request includes the usual edit notice, not the successful calls
-that staged or saved edits. The journal, tool logs and request trace are not pruned.
+`remove` drops tool pairs. `replace` substitutes an assistant summary at the last changed pair. Both accept
+inclusive turn ranges: `"13-24"` selects all saved pairs on those turns, including parallel calls and skipping
+gaps from earlier edits. `"25-"` runs through the last saved turn **when staged**, not through subsequent calls
+before `save()`. Combine selectors as `context.remove("1-5", "8-9", "10.1")` or
+`context.replace(["1-5", "8-9", "10.1"], summary)`. User messages and assistant text stay in place.
+
+Both methods take `keep` exceptions within the selection. Here `18.2` stays intact, including its images.
+For `21.1` only lines 40 through 60 remain as a labelled copy in an assistant summary. Count from 1 in
+`context.output("21.1")`, the result as shown, not the full log or source file. Copies aren't tool results
+and can't be referenced again. Use `keep_images` on `replace` to retain individual images from a changed pair.
+
+Each range must match a saved pair. Do not repeat references or overlap selections, even across staged edits.
+`save` checks references and line bounds against the latest transcript before writing. Errors leave the file
+unchanged; `context.cancel()` clears staged edits. The next request includes the usual edit notice, not the
+successful calls that staged or saved edits. The journal, tool logs and request trace are not pruned.
 
 `context.inventory()` reads the saved transcript once and returns `(ref, output_chars)` tuples in result order.
 The length is `len(context.output(ref))`, not a token count. `context.inventory(preview=40)` adds the first

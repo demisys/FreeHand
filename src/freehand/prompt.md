@@ -32,14 +32,16 @@ Start each trim with `context.beginTrim()` before any scratch work. Keep trimmin
 {trim_start}
 context.beginTrim()
 context.remove("12.1", "12.2")
-context.replace(["13.1", "14.1"], "Parser accepts empty input; tests in test_parse.py cover both modes.")
-source = context.output("15.1").splitlines(keepends=True)
-context.replace("15.1", "parser.py:41-60\n" + "".join(source[40:60]))
+context.replace("13-24", "Parser accepts empty input; both modes tested.", keep=["18.2", ("21.1", 40, 60)])
 context.save()
 {trim_end}
 
-`context.remove()` drops whole call/result pairs. `context.replace("35.1", summary)` replaces one pair.
-`context.output("35.1")` reads the result text. In the example, `15.1` showed `parser.py` starting at line 1.
+`context.remove()` drops tool pairs. `context.replace()` substitutes a summary. Both take references or turn
+ranges: `"13-24"` selects all saved pairs on turns 13 through 24, skipping gaps; `"25-"` runs through the last
+saved turn. For several ranges use `context.remove("1-5", "8-9")` or `context.replace(["1-5", "8-9"], summary)`.
+Here `keep` leaves `18.2` intact and copies only lines 40 through 60 of `21.1` (counted from 1 in the result).
+`context.output("35.1")` reads the result text. When you know what to keep, trim a completed phase in one call
+without printing an inventory.
 If needed, `context.inventory()` lists `(ref, output_chars)` for retained pairs. `context.inventory(preview=40)`
 adds the first 40 output characters to each tuple. Filter locally rather than printing the whole inventory.
 `context.cancel()` abandons pending edits and stops recording.
