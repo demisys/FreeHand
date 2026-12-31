@@ -336,11 +336,11 @@ def write_records(path, records, tail=""):
     path.write_text("".join(json.dumps(r) + "\n" for r in records) + tail, encoding="utf-8")
 
 
-def cache_trace(session, rows):
+def cache_trace(session, rows, start=1):
     """Use real keep/add encoding, without retaining any blobs for the analyzer."""
     events = []
     trace = calltrace.Trace(calltrace.trace_dir(session))
-    for turn, (ts, items, cached, edit) in enumerate(rows, 1):
+    for turn, (ts, items, cached, edit) in enumerate(rows, start):
         n = trace.request({"model": "private", "input": list(items)}, "input", turn)
         inp = 5000 + len(items) * 1000
         trace.response(n, True, usage={"input_tokens": inp, "input_tokens_details": {"cached_tokens": cached}})
@@ -377,6 +377,33 @@ def test_trim_boundaries_are_whole_prior_inputs_last_used_before_the_prediction(
     assert "private" not in output + report.stderr
 
 
+def test_api_switch_breaks_the_next_comparison_not_a_completed_one(tmp_path):
+    path, rows, events = cache_trace(tmp_path, [
+        (0, "a", 0, False), (5, "abc", 1000, True), (10, "ad", 1000, True),
+        (15, "ae", 1000, True), (20, "af", 1000, False)])
+    events.insert(events.index(trim(3)) + 1, {"kind": "api_switch", "turn": 3})
+    write_records(tmp_path / "log/journal.jsonl", events)
+    write_records(path, rows)
+    report = analyze("--trims", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert "T2 calls=? net=-1000 input=7000 cached=1000 uncached=6000 boundary=#1 expected=1000" in report.stdout
+    assert "T3 calls=? net=? input=? cached=? uncached=? boundary=?" in report.stdout
+    # Measurements resume, but the boundary from before the switch is gone.
+    assert "T4 calls=? net=+0 input=7000 cached=1000 uncached=6000 boundary=?" in report.stdout
+
+
+def test_trim_boundaries_in_a_fork_ignore_parent_request_numbers(tmp_path):
+    path, rows, events = cache_trace(tmp_path, [
+        (0, "a", 0, False), (5, "abc", 1000, True), (10, "ad", 1000, False)], start=4)
+    parent = [model_call(n, 1000, 5000, request=n) for n in range(1, 4)]
+    write_records(tmp_path / "log/journal.jsonl", parent + events)
+    write_records(path, rows)
+    report = analyze("--trims", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert "T5 calls=? net=-1000 input=7000 cached=1000 uncached=6000 boundary=#1 expected=1000" in report.stdout
+    assert "recent_exact=1/1" in report.stdout
+
+
 def test_trim_with_no_changed_prefix_cannot_teach_or_bypass_a_boundary(tmp_path):
     # An edit can leave the whole request intact, e.g. if it only removed the editing cell itself.
     path, records, _ = cache_trace(tmp_path, [
@@ -409,6 +436,7 @@ def test_trim_predictions_abstain_on_ambiguous_histories_and_missing_metering(tm
             events.insert(1, {"kind": "model_call", "turn": 2, "request": 2, "input_tokens": 7000, "cached_tokens": 1})
         elif case == "missing":
             del rows[5]["usage"]["input_tokens_details"]
+            events[-1]["cached_tokens"] = 0  # The journal fills in absent counters.
         elif case == "zero":
             rows[3]["usage"]["input_tokens_details"]["cached_tokens"] = events[1]["cached_tokens"] = 0
         elif case == "chat":
@@ -439,8 +467,21 @@ def test_trim_predictions_abstain_on_ambiguous_histories_and_missing_metering(tm
     assert report.returncode == 0, report.stderr
     assert f"recent_exact=0/0 stale_exact=0/0 unknown={len(cases)}" in report.stdout
     assert "boundary=#" not in report.stdout and "private" not in report.stdout + report.stderr
-    # Aggregated usage does not measure one context; do not report it as a net change.
-    assert report.stdout.count("T2 calls=? net=?") == 1
+    # Neither aggregated usage nor a missing cache split measures one complete pair.
+    assert report.stdout.count("T2 calls=? net=?") == 2
+    assert "T2 calls=? net=-1000 input=7000 cached=0" not in report.stdout
+
+
+def test_multiple_saves_in_one_turn_share_the_earliest_begin(tmp_path):
+    record(tmp_path, [
+        model_call(3, 1, 1), *cell(3, "context.beginTrim(); context.remove('1.1')"),
+        model_call(4, 1, 1), *cell(4, "context.save()", reused_worker=True),
+        *cell(4, "context.beginTrim(); context.remove('2.1'); context.save()", reused_worker=True), trim(4),
+    ])
+    report = analyze("--trims", tmp_path)
+    assert report.returncode == 0, report.stderr
+    assert "T4 calls=2" in report.stdout
+    assert "trims=1 single=0 multi=1 extra_calls=1" in report.stdout
 
 
 def test_trim_report_counts_only_direct_saves_without_crossing_a_reset(tmp_path):

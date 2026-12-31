@@ -293,14 +293,16 @@ uv run python scripts/analyze-sessions.py --trims ~/.freehand/sessions/SESSION_I
 
 Each `T` row is a model turn with a mid-turn transcript edit, excluding image views and rewinds. Direct file
 edits count too. `calls` estimates the number of model calls from `context.beginTrim()` through `context.save()`,
-inclusive. It recognizes direct top-level calls in successful Python cells and the documented `$FREEHAND_CONTEXT`
-Bash example. It does not execute code or infer what a helper did. `single` and `multi` count known spans;
+inclusive. Multiple saves in one turn count as one edit, from the earliest matched `beginTrim()`. The report
+recognizes direct top-level calls in successful Python cells and the documented `$FREEHAND_CONTEXT` Bash
+example. It does not execute code or infer what a helper did. `single` and `multi` count known spans;
 `extra_calls` counts calls beyond one in each. A `?` means there wasn't enough evidence.
 
 `input`, `cached` and `uncached` are journal tokens on the next metered call. `net` is its input minus the input
 on the editing turn (negative means smaller). `measured` counts comparable pairs; these columns sum over those
 pairs only. They include new work and harness notes, not just the effect of the edit. Uncached input isn't a
-measure of avoidable cost or of subscription usage.
+measure of avoidable cost or of subscription usage. Pairs are excluded if the Responses trace shows a missing
+cache count. Without that evidence, `cached=0` can mean the provider omitted the count rather than a cache miss.
 
 For Responses, the report also looks for the session's `requests.jsonl` trace, not the content blobs.
 `boundary=#N` identifies the longest intact earlier request in an uninterrupted chain with the same request frame.

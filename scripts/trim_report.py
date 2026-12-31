@@ -17,12 +17,13 @@ class Call:
     event: dict
     trimmed: bool = False
     span: int | None = None
-    interrupted: bool = False
+    comparable: bool = True
+    break_after: bool = False
     request: dict | None = None
 
     def usage(self) -> tuple[int, int] | None:
         inp, cached = self.event.get("input_tokens"), self.event.get("cached_tokens")
-        if (not self.event.get("purpose") and not self.interrupted and type(inp) is int and inp > 0
+        if (not self.event.get("purpose") and self.comparable and type(inp) is int and inp > 0
                 and type(cached) is int and 0 <= cached <= inp):
             return inp, cached
         return None
@@ -46,16 +47,18 @@ class Trace:
                         and event.get("rewound_to") is None):
                     call.trimmed = True
                 elif not event.get("viewed"):
-                    call.interrupted = True
+                    call.break_after = True
                 self.start = None
-            elif kind in ("input_transformations", "transcript_revert", "compaction", "rewind", "image_strip",
-                          "reasoning_strip", "api_switch"):
-                call.interrupted = True
+            elif kind == "input_transformations":
+                call.comparable = False  # The provider changed the input of the call just recorded.
+                self.start = None
+            elif kind in ("transcript_revert", "compaction", "rewind", "image_strip", "reasoning_strip", "api_switch"):
+                call.break_after = True
                 self.start = None
             elif kind in ("user", "interrupt", "tool_error"):
                 self.start = None
                 if call.trimmed:
-                    call.interrupted = True
+                    call.break_after = True
 
     def cell(self, tree: ast.Module | None, result: dict) -> None:
         """Estimate model calls per trim from direct top-level Python calls, not mentions or function bodies."""
@@ -75,7 +78,10 @@ class Trace:
             elif func.attr == "cancel":
                 self.start = None
             elif func.attr == "save" and self.start is not None:
-                self.calls[-1].span = len(self.calls) - self.start + 1
+                # All saves in a turn produce one edit, starting at the earliest matched begin.
+                call = self.calls[-1]
+                if call.span is None:
+                    call.span = len(self.calls) - self.start + 1
                 self.start = None
 
 
@@ -89,37 +95,46 @@ def valid_request(row: dict) -> bool:
 
 def match_requests(directory: Path, calls: list[Call]) -> None:
     """Attach only unambiguous, metered Responses requests. Aggregated usage isn't a context size."""
-    journal: dict[int, Call | None] = {}
+    # A fork inherits the journal and turn counter but starts its own trace at request 1.
+    journal: dict[tuple[int, int], Call | None] = {}
     for call in calls:
         n = call.event.get("request")
         if type(n) is int:
-            journal[n] = call if n not in journal else None
-    pending: dict[int, dict | None] = {}
+            key = call.turn, n
+            journal[key] = call if key not in journal else None
+
+    # Only request rows carry a turn. Duplicate requests or outcomes make the number ambiguous.
+    requests: dict[int, dict | None] = {}
+    usages: dict[int, dict | None] = {}
     for row in calltrace._lines(calltrace.trace_dir(directory) / "requests.jsonl"):
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or type(row.get("n")) is not int:
             continue
-        n = row.get("n")
-        if type(n) is not int or not (call := journal.get(n)):
-            continue
+        n = row["n"]
         if row.get("kind") == "request":
-            call.request = None
-            pending[n] = row if n not in pending and valid_request(row) else None
+            requests[n] = row if n not in requests else None
         elif row.get("kind") == "response":
-            request = pending.get(n)
-            pending[n] = None  # A duplicate request or outcome invalidates the match.
-            call.request = None
-            usage = row.get("usage")
-            if row.get("ok") is not True or not isinstance(usage, dict):
-                continue
-            if usage.get("requests") or usage.get("last_request"):
-                parts = usage.get("requests")
-                if not isinstance(parts, list) or len(parts) != 1:
-                    call.interrupted = True
-                continue
-            details = usage.get("input_tokens_details")
-            if (request and request.get("turn") == call.turn and isinstance(details, dict)
-                    and call.usage() == (usage.get("input_tokens"), details.get("cached_tokens"))):
-                call.request = request
+            ok = row.get("ok") is True and n in requests and n not in usages
+            usages[n] = row.get("usage") if ok else None
+
+    for n, request in requests.items():
+        usage = usages.get(n)
+        if not request or type(request.get("turn")) is not int or not isinstance(usage, dict):
+            continue
+        call = journal.get((request["turn"], n))
+        if not call:
+            continue
+        if usage.get("requests") or usage.get("last_request"):
+            parts = usage.get("requests")
+            if not isinstance(parts, list) or len(parts) != 1:
+                call.comparable = False
+            continue
+        if not valid_request(request):
+            continue
+        details = usage.get("input_tokens_details")
+        if not isinstance(details, dict) or type(details.get("cached_tokens")) is not int:
+            call.comparable = False  # The journal alone can't distinguish a missing count from zero.
+        elif call.usage() == (usage.get("input_tokens"), details["cached_tokens"]):
+            call.request = request
 
 
 @dataclass
@@ -136,8 +151,9 @@ def predictions(calls: list[Call]) -> dict[int, tuple[int, int, int]]:
     predicted = {}
     for i, (prior, current) in enumerate(pairwise(calls)):
         previous, row = prior.request, current.request
-        if (not previous or not row or row["n"] != previous["n"] + 1 or row["frame"] != previous["frame"]
-                or row["ts"] < previous["ts"] or row["keep"] > previous["items"]):
+        if (prior.break_after or not previous or not row or row["n"] != previous["n"] + 1
+                or row["frame"] != previous["frame"] or row["ts"] < previous["ts"]
+                or row["keep"] > previous["items"]):
             live.clear()
             continue
         keep, ts = row["keep"], row["ts"]
@@ -176,9 +192,8 @@ def report(directory: Path, trace: Trace) -> Counter:
             counts["single" if call.span == 1 else "multi"] += 1
             counts["extra_calls"] += call.span - 1
         prefix = f"  T{call.turn} calls={call.span or '?'}"
-        following = calls[i + 1] if i + 1 < len(calls) else None
         before = call.usage()
-        after = following.usage() if following else None
+        after = calls[i + 1].usage() if not call.break_after and i + 1 < len(calls) else None
         if before and after:
             inp, cached = after
             net = inp - before[0]
