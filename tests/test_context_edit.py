@@ -195,6 +195,28 @@ def test_invalid_range_trim_is_atomic(range_trim, refs, keep):
     assert [ref for ref, _ in editor.inventory()] == ["6.1", "8.1"]
 
 
+@pytest.mark.parametrize("turn", ["3", 3])
+def test_bare_turn_rejected_before_staging_even_among_ranges(range_trim, turn):
+    editor, path = range_trim
+    before = path.read_bytes()
+    editor.beginTrim()
+    editor.remove("8.1")
+    for selection in (turn, ["1-1", turn, "6"]):
+        with pytest.raises(ValueError, match=r'3\.1.*3-3'):
+            editor.replace(selection, "invalid")
+    with pytest.raises(ValueError, match=r'3\.1.*3-3'):
+        editor.remove(turn)
+    assert path.read_bytes() == before
+
+    # Retry without cancelling. Only the earlier valid edit should still be staged.
+    editor._start_cell("10.1")
+    editor.beginTrim()
+    editor.replace(["1-1", "3.1", "6-6"], "corrected")
+    editor.save()
+    assert [ref for ref, _ in editor.inventory()] == ["3.2"]
+    assert path.read_text().count("[Tool summary] corrected") == 1
+
+
 def test_range_trim_checks_kept_results_and_overlap_even_between_cells(range_trim):
     editor, path = range_trim
     editor.remove("1-3", keep="3.1")
@@ -206,9 +228,11 @@ def test_range_trim_checks_kept_results_and_overlap_even_between_cells(range_tri
     del items[2:4]  # Another edit dropped 3.1 before save.
     path.write_text(json.dumps({"items": items}))
     before = path.read_bytes()
-    with pytest.raises(ValueError, match="3.1"):
+    with pytest.raises(ValueError, match=r"3\.1.*still pending.*context\.cancel\(\)"):
         editor.save()
     assert path.read_bytes() == before
+    with pytest.raises(ValueError, match="twice"):
+        editor.remove("1.1")
 
 
 def test_range_trim_from_bash_and_stateful_cells_uses_saved_refs_only(tmp_path):
@@ -378,6 +402,7 @@ def test_bad_reference_does_not_partially_edit_or_hide_errors(tmp_path):
     a = submit(tmp_path, srv)
     original, error = results(srv.requests[2]["input"])
     assert "original" in original and "99.9" in error and "[exit 1" in error
+    assert "still pending" in error and "context.cancel()" in error
     assert results(srv.requests[3]["input"]) == [error]
     assert json.dumps(srv.requests[3]["input"]).count("retained fact") == 1
     assert a.meta["transcript_edits"] == 1

@@ -262,7 +262,11 @@ def _trim_images(items: list[Item], owners: set[str], remove: set[str], keep: se
 
 def _expand_ranges(refs: list[str], items: list[Item]) -> list[str]:
     """Resolve ranges now, not at save: an open end must not swallow later turns."""
-    if not refs or not all(isinstance(r, str) for r in refs):
+    if not refs or not all(isinstance(r, str) and not r.isdecimal() for r in refs):
+        for ref in refs:
+            if isinstance(ref, (str, int)) and re.fullmatch(r"[1-9][0-9]*", str(ref)):
+                raise ValueError(f'Invalid reference "{ref}". Use "{ref}.1" for the first tool call '
+                                 f'or "{ref}-{ref}" for all tool calls on turn {ref}.')
         raise ValueError('Use tool references like "35.1", turn ranges like "12-34" or images like "35.1.2"')
     if not any("-" in r for r in refs):
         return refs
@@ -475,13 +479,12 @@ class Context:
                 keep_images: Iterable[str] = ()) -> None:
         if not isinstance(summary, str) or not summary.strip():
             raise ValueError("Supply summary text or use context.remove()")
-        tools = [refs] if isinstance(refs, str) else list(refs)
+        tools = [refs] if isinstance(refs, (str, int)) else list(refs)
         if any(isinstance(r, str) and _IMAGE_REF.fullmatch(r) for r in tools):
             raise ValueError("Replace tool pairs or use context.remove() for individual images")
         self._stage(tools, summary, keep, keep_images)
 
-    def save(self) -> None:
-        data = self._read()
+    def _apply_trim(self, data: Item) -> None:
         pending = data.get("_context_views", [])
         if any(p["_context_image"]["ref"].startswith(self._ref + ".") for p in pending):
             raise ValueError("View images in a separate call from trimming")
@@ -496,6 +499,16 @@ class Context:
         turn = self._ref.split(".")[0]
         editors = self._editors | {self._ref} | set(data.get("_context_editors", []))
         data["_context_editors"] = sorted(r for r in editors if r.startswith(turn + "."))
+
+    def save(self) -> None:
+        data = self._read()
+        try:
+            self._apply_trim(data)
+        except ValueError as exc:
+            if not self._changes:
+                raise
+            raise ValueError(f"{exc}. Edits are still pending in this interpreter. "
+                             "Use context.cancel() before starting over.") from None
         self._write(data)
         self.cancel()
 

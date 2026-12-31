@@ -605,7 +605,8 @@ List selectors chronologically to keep the summary after all the work it describ
 inclusive turn ranges: `"13-24"` selects all saved pairs on those turns, including parallel calls and skipping
 gaps from earlier edits. `"25-"` runs through the last saved turn **when staged**, not through subsequent calls
 before `save()`. Combine selectors as `context.remove("1-5", "8-9", "10.1")` or
-`context.replace(["1-5", "8-9", "10.1"], summary)`. User messages and assistant text stay in place.
+`context.replace(["1-5", "8-9", "10.1"], summary)`. For one turn, use `"10.1"` for the first call or `"10-10"`
+for all its calls. A bare `"10"` is rejected before staging. User messages and assistant text stay in place.
 
 Both methods take `keep` exceptions within the selection. Here `18.2` stays intact, including its images.
 For `21.1` only lines 40 through 60 remain as a labelled copy in an assistant summary. Count from 1 in
@@ -614,8 +615,10 @@ and can't be referenced again. Use `keep_images` on `replace` to retain individu
 
 Each range must match a saved pair. Do not repeat references or overlap selections, even across staged edits.
 `save` checks references and line bounds against the latest transcript before writing. Errors leave the file
-unchanged; `context.cancel()` clears staged edits. The next request includes the usual edit notice, not the
-successful calls that staged or saved edits. The journal, tool logs and request trace are not pruned.
+unchanged. In stateful Python, a failed save leaves edits pending. Use `context.cancel()` to start over;
+`context.beginTrim()` does not clear earlier edits. After a successful save, the next request includes the
+usual edit notice, not the successful calls that staged or saved edits. The journal, tool logs and request
+trace are not pruned.
 
 `context.inventory()` reads the saved transcript once and returns `(ref, output_chars)` tuples in result order.
 The length is `len(context.output(ref))`, not a token count. `context.inventory(preview=40)` adds the first
